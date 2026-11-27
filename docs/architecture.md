@@ -323,12 +323,16 @@ remain available.
 
 ### 5.2 Attach (`hegn attach`, `hegn a`, `hegn open`)
 
-1. Resolve a VM name, or a project name to its VM. Read `session.json`; fail if
+1. Resolve a VM name (`--vm`), or a project name to its VM. A project also
+   selects the guest working directory; with `--vm` alone the VM's primary
+   project is used, falling back to `/workspace`. Read `session.json`; fail if
    missing.
 2. Verify the recorded VMM pid is alive **and** still runs the configured
    Cloud Hypervisor binary (`/proc/<pid>/cmdline`).
 3. Choose the transport. SSH is the default; `--serial` selects the serial
-   console. There is no automatic fallback in either direction.
+   console. There is no automatic fallback in either direction. `hegn attach`
+   always runs in the current terminal and never spawns a multiplexer; only the
+   TUI (and `hegn launch --integration`) open a new herdr tab or tmux window.
 4. **SSH path:** require a running VM, `guest_ip` and `ssh_user` in the session
    record, the `ssh` binary and the per-VM key. Build the target
    `<ssh_user>@<guest_ip>:22` with the fixed OpenSSH argv (`-F /dev/null`,
@@ -908,7 +912,7 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Import project | `h` / `←` | `hegn project import` |
 | Delete project | `d` on the dashboard | `hegn project delete` |
 | Restore a kept project | — | `hegn project restore` |
-| Open/attach VM | `Enter` (SSH), embedded terminal (serial) | `hegn open`, `hegn attach` (SSH default; `--serial`) |
+| Open/attach VM | `Enter` (SSH; new herdr tab or tmux window when inside one), embedded terminal (serial) | `hegn open`, `hegn attach` (SSH default; `--serial`, `--vm <name>`) |
 | Assign project | assign modal | `hegn project assign` |
 | Detach project | project/VM section | `hegn project unassign` |
 | Start/stop VM | VM screen | `hegn vm start`, `hegn vm stop` |
@@ -921,7 +925,7 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Security check | modal + insert-mode input | `hegn check` |
 | Fork workspace | fork modal | `hegn project fork` |
 | Launch agent/command | `L` (uses project settings) | `hegn launch`, `hegn open --command` |
-| Launch in tmux/herdr | `F6` integration → `r` | `hegn launch --integration tmux\|herdr` |
+| Launch in tmux/herdr | `F6` integration → `r`; plain attach opens a tab/window in herdr/tmux | `hegn launch --integration tmux\|herdr` |
 | Project settings | `F6` (`hegn.toml`) | edit `hegn.toml` |
 | Doctor | `F3` + automatic on first launch/failure | `hegn doctor` |
 | Automatic setup | doctor modal `s` (confirmed) | `hegn doctor --fix` (also repairs root-owned state) |
