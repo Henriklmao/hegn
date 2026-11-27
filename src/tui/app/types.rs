@@ -677,6 +677,13 @@ pub struct VmSectionHit {
     pub section: VmSection,
 }
 
+/// Clickable dashboard pane (title, border or body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneHit {
+    pub rect: Rect,
+    pub pane: Focus,
+}
+
 /// Scrollbar geometry and bounds recorded by the renderer for the open modal.
 /// The rectangle is the full track, so clicks and drags map to offsets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1224,11 +1231,17 @@ impl HelpState {
     /// Case-insensitive search across the section title, keybinding and
     /// description. Every whitespace-separated term must match somewhere.
     pub fn matches(&self, section: &str, key: &str, description: &str) -> bool {
+        self.matches_fields(&[section, key, description])
+    }
+
+    /// Case-insensitive search across every visible help column. Every
+    /// whitespace-separated term must match somewhere.
+    pub fn matches_fields(&self, fields: &[&str]) -> bool {
         let query = self.query.trim().to_lowercase();
         if query.is_empty() {
             return true;
         }
-        let haystack = format!("{section} {key} {description}").to_lowercase();
+        let haystack = fields.join(" ").to_lowercase();
         query.split_whitespace().all(|term| haystack.contains(term))
     }
 }
@@ -1332,6 +1345,8 @@ pub struct App {
     pub dashboard_vm_selected: usize,
     /// Clickable rows in the dashboard's all-VM pane.
     pub dashboard_vm_rows: Vec<RowHit>,
+    /// Clickable dashboard panes for focus and wheel routing.
+    pub dashboard_panes: Vec<PaneHit>,
     pub(super) vm_project: Option<PathBuf>,
     pub vm_rows: Vec<RowHit>,
     /// Projects assigned to [`App::vm_open`].
@@ -1386,7 +1401,7 @@ pub struct App {
     pub(super) pending_clone: Option<(crate::project::ClonePlan, AddProjectForm)>,
     /// Cached zoxide database: outer `None` means not queried yet.
     pub(super) zoxide_cache: Option<Option<Vec<PathBuf>>>,
-    pub(super) last_click: Option<(Instant, PathBuf)>,
+    pub(super) last_click: Option<(Instant, String)>,
 }
 
 #[cfg(test)]

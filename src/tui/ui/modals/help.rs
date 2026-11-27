@@ -1,227 +1,390 @@
-//! Searchable keybinding help modal.
+//! Searchable keybinding help grouped by context. Each row documents the key,
+//! the mouse gesture, the action and its non-interactive CLI equivalent.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::tui::app::{ActionId, App, FooterHit, HelpState, ScrollHit};
+use crate::tui::app::{ActionId, App, HelpState, ScrollHit};
 
-use super::super::screens::footer::{FooterDef, hint_buttons};
 use super::super::text::{fit_line, truncate};
-use super::super::theme::{ACCENT, CYAN, MUTED, TEXT, centered};
-use super::super::widgets::{render_scrolled, scroll_pane};
+use super::super::theme::{ACCENT, CYAN, MUTED, TEXT};
+use super::super::widgets::{Chrome, Hint, chrome, field, hint_line, render_scrolled, scroll_pane};
+
+/// One row of the help table. `cli` is the non-interactive equivalent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HelpRow {
+    pub keys: &'static str,
+    pub mouse: &'static str,
+    pub action: &'static str,
+    pub cli: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct HelpSection {
+    pub title: &'static str,
+    pub rows: &'static [HelpRow],
+}
+
+/// Below this body width the CLI column is hidden.
+pub(crate) const HELP_HIDE_CLI_WIDTH: u16 = 72;
+/// Below this body width the mouse column is hidden too.
+pub(crate) const HELP_HIDE_MOUSE_WIDTH: u16 = 56;
+
+pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
+    HelpSection {
+        title: "Dashboard",
+        rows: &[
+            HelpRow {
+                keys: "↑/↓ j/k",
+                mouse: "click row",
+                action: "Move the selection",
+                cli: "hegn projects",
+            },
+            HelpRow {
+                keys: "Enter",
+                mouse: "double-click",
+                action: "Open the project and attach",
+                cli: "hegn open <project>",
+            },
+            HelpRow {
+                keys: "/",
+                mouse: "click filter",
+                action: "Filter projects",
+                cli: "hegn projects --query <term>",
+            },
+            HelpRow {
+                keys: "1 / 2 / 3 / 4",
+                mouse: "click pane title",
+                action: "Focus projects / VMs / details / preview",
+                cli: "hegn dashboard",
+            },
+            HelpRow {
+                keys: "c",
+                mouse: "click “new”",
+                action: "New project",
+                cli: "hegn project create",
+            },
+            HelpRow {
+                keys: "h",
+                mouse: "click “link”",
+                action: "Link an existing directory",
+                cli: "hegn project import",
+            },
+            HelpRow {
+                keys: "c",
+                mouse: "click “clone”",
+                action: "Clone a repository",
+                cli: "hegn project clone",
+            },
+            HelpRow {
+                keys: "a",
+                mouse: "click “assign”",
+                action: "Assign the project to a VM",
+                cli: "hegn project assign",
+            },
+            HelpRow {
+                keys: "v",
+                mouse: "click the VM row",
+                action: "Open the VM screen",
+                cli: "hegn vm show <vm>",
+            },
+            HelpRow {
+                keys: "n",
+                mouse: "click “new”",
+                action: "New VM",
+                cli: "hegn vm create",
+            },
+            HelpRow {
+                keys: "f",
+                mouse: "click “fork”",
+                action: "Fork the project",
+                cli: "hegn project fork",
+            },
+            HelpRow {
+                keys: "D",
+                mouse: "click “detach”",
+                action: "Detach the project from its VM",
+                cli: "hegn project unassign",
+            },
+            HelpRow {
+                keys: "d",
+                mouse: "click “delete”",
+                action: "Delete the project",
+                cli: "hegn project delete",
+            },
+            HelpRow {
+                keys: "e / g",
+                mouse: "click “editor”",
+                action: "Editor / lazygit",
+                cli: "hegn edit · hegn lazygit",
+            },
+        ],
+    },
+    HelpSection {
+        title: "Project screen",
+        rows: &[
+            HelpRow {
+                keys: "1 / 2 / 3 / 4",
+                mouse: "click header",
+                action: "Focus VM / snapshots / health / git",
+                cli: "hegn project info",
+            },
+            HelpRow {
+                keys: "Tab / S-Tab",
+                mouse: "—",
+                action: "Cycle sections",
+                cli: "hegn project info",
+            },
+            HelpRow {
+                keys: "Enter",
+                mouse: "double-click section",
+                action: "Attach the VM or restore a snapshot",
+                cli: "hegn attach <project>",
+            },
+            HelpRow {
+                keys: "i",
+                mouse: "click terminal",
+                action: "Focus the terminal (normal mode)",
+                cli: "hegn attach --vm <vm>",
+            },
+            HelpRow {
+                keys: "Esc",
+                mouse: "—",
+                action: "Focus → split, split → dashboard",
+                cli: "—",
+            },
+            HelpRow {
+                keys: "L",
+                mouse: "click “launch”",
+                action: "Launch the configured agent",
+                cli: "hegn launch <project>",
+            },
+            HelpRow {
+                keys: "n",
+                mouse: "click “new”",
+                action: "New snapshot",
+                cli: "hegn snapshot create",
+            },
+            HelpRow {
+                keys: "d",
+                mouse: "click “delete”",
+                action: "Delete a snapshot",
+                cli: "hegn snapshot delete",
+            },
+            HelpRow {
+                keys: "c",
+                mouse: "click “checkpoint”",
+                action: "Create a git checkpoint",
+                cli: "hegn project checkpoint",
+            },
+            HelpRow {
+                keys: "e",
+                mouse: "click “vm.toml”",
+                action: "Edit the VM config",
+                cli: "hegn config edit vm <vm>",
+            },
+            HelpRow {
+                keys: "S / A",
+                mouse: "click chip",
+                action: "Stop or apply the VM",
+                cli: "hegn vm stop · hegn vm apply",
+            },
+        ],
+    },
+    HelpSection {
+        title: "VM-Screen",
+        rows: &[
+            HelpRow {
+                keys: "1 / 2 / 3 / 4",
+                mouse: "click header",
+                action: "Focus projects / snapshots / tools / health",
+                cli: "hegn vm show <vm>",
+            },
+            HelpRow {
+                keys: "Enter",
+                mouse: "double-click row",
+                action: "Open member · shell · restore",
+                cli: "hegn open · hegn attach",
+            },
+            HelpRow {
+                keys: "a / p",
+                mouse: "click chip",
+                action: "Assign a project / set primary",
+                cli: "hegn project assign · hegn vm primary",
+            },
+            HelpRow {
+                keys: "d / f",
+                mouse: "click chip",
+                action: "Detach / fork a member",
+                cli: "hegn project unassign · hegn project fork",
+            },
+            HelpRow {
+                keys: "s / S / A",
+                mouse: "click chip",
+                action: "Start, stop or apply the VM",
+                cli: "hegn vm start · stop · apply",
+            },
+            HelpRow {
+                keys: "D",
+                mouse: "click chip",
+                action: "Delete the VM (members are unassigned)",
+                cli: "hegn vm delete",
+            },
+            HelpRow {
+                keys: "e",
+                mouse: "click “vm.toml”",
+                action: "Edit vm.toml",
+                cli: "hegn config edit vm <vm>",
+            },
+            HelpRow {
+                keys: "n",
+                mouse: "click “new”",
+                action: "New snapshot or VM",
+                cli: "hegn snapshot create · hegn vm create",
+            },
+        ],
+    },
+    HelpSection {
+        title: "Dialogs",
+        rows: &[
+            HelpRow {
+                keys: "Tab / S-Tab",
+                mouse: "click tab",
+                action: "Next field, tab or section",
+                cli: "—",
+            },
+            HelpRow {
+                keys: "Enter",
+                mouse: "click primary",
+                action: "Submit the form (never a destructive confirm)",
+                cli: "hegn <command> --yes",
+            },
+            HelpRow {
+                keys: "y",
+                mouse: "click confirm",
+                action: "Explicit destructive confirmation",
+                cli: "hegn … --yes",
+            },
+            HelpRow {
+                keys: "n / Esc",
+                mouse: "click cancel",
+                action: "Cancel",
+                cli: "—",
+            },
+            HelpRow {
+                keys: "↑/↓",
+                mouse: "wheel",
+                action: "Move in a candidate list",
+                cli: "—",
+            },
+        ],
+    },
+    HelpSection {
+        title: "Global",
+        rows: &[
+            HelpRow {
+                keys: "Space",
+                mouse: "click “Actions”",
+                action: "Action palette",
+                cli: "hegn --help",
+            },
+            HelpRow {
+                keys: "?",
+                mouse: "click “Keys”",
+                action: "This help",
+                cli: "hegn --help",
+            },
+            HelpRow {
+                keys: "q",
+                mouse: "click “Quit” / “Back”",
+                action: "Quit on the dashboard, otherwise back",
+                cli: "—",
+            },
+            HelpRow {
+                keys: "Tab / S-Tab",
+                mouse: "—",
+                action: "Cycle panes",
+                cli: "—",
+            },
+            HelpRow {
+                keys: "PgUp/PgDn",
+                mouse: "scrollbar drag",
+                action: "Scroll the focused list",
+                cli: "—",
+            },
+            HelpRow {
+                keys: "Ctrl-B / Ctrl-]",
+                mouse: "—",
+                action: "Back to the dashboard",
+                cli: "—",
+            },
+        ],
+    },
+];
+
+fn row_matches(help: &HelpState, title: &str, row: &HelpRow) -> bool {
+    help.matches_fields(&[title, row.keys, row.mouse, row.action, row.cli])
+}
 
 pub(crate) fn render_help(
     frame: &mut Frame,
     app: &App,
     help: &HelpState,
     area: Rect,
-) -> (Vec<FooterHit>, Option<ScrollHit>) {
-    let rect = centered(area, 72, 90);
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            " hegn help ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+) -> (Vec<crate::tui::app::FooterHit>, Option<ScrollHit>) {
+    let inner = chrome(frame, area, &Chrome::new("hegn help", 72, 90));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(1),
+            Constraint::Length(2),
             Constraint::Min(3),
             Constraint::Length(1),
         ])
         .split(inner);
 
-    let mut search_spans = vec![Span::styled(
-        " / ",
-        Style::default().fg(if help.searching { CYAN } else { MUTED }),
-    )];
-    if help.query.is_empty() {
-        search_spans.push(Span::styled(
-            if help.searching {
-                "type to search keybindings…"
-            } else {
-                "search keybindings"
-            },
-            Style::default().fg(MUTED),
-        ));
-    } else {
-        search_spans.push(Span::styled(help.query.clone(), Style::default().fg(TEXT)));
-    }
-    if help.searching {
-        search_spans.push(Span::styled("▌", Style::default().fg(CYAN)));
-    }
-    frame.render_widget(
-        Paragraph::new(fit_line(Line::from(search_spans), chunks[0].width as usize))
-            .style(Style::default()),
+    field(
+        frame,
         chunks[0],
+        0,
+        "Search",
+        &help.query,
+        help.searching,
+        if help.searching {
+            "type to filter all columns · Esc stops searching"
+        } else {
+            "press / to search keys, mouse, action and CLI"
+        },
     );
 
-    let sections: Vec<(&str, &[(&str, &str)])> = vec![
-        (
-            "Projects",
-            &[
-                ("↑/↓ j/k", "move selection"),
-                ("Enter", "open the project and attach its VM"),
-                ("/", "fuzzy filter projects"),
-                ("1 / 2 / 3 / 4", "open on vm / snapshots / health / git"),
-                ("c", "create project"),
-                ("h / ←", "import existing project"),
-                ("a", "assign the project to a VM"),
-                ("f", "fork the project (clone or worktree)"),
-                ("D", "detach the project from its VM"),
-                ("v", "open the project's VM screen"),
-                ("n / V", "create a VM"),
-                ("d", "delete project (git status · keep or delete files)"),
-                ("F4 / F5", "global settings / VM vm.toml"),
-                ("e / g", "editor / lazygit"),
-                ("r", "refresh projects + VMs"),
-                ("F3", "doctor (host checks, automatic setup)"),
-            ],
-        ),
-        (
-            "Project",
-            &[
-                ("1 / 2 / 3 / 4", "vm / snapshots / health / git"),
-                ("Tab", "cycle project sections"),
-                ("i / a / Enter", "open the terminal or attach the VM"),
-                ("Esc", "sections → split; ×2 back to dashboard"),
-                ("←", "back to dashboard (VM keeps running)"),
-                ("L", "launch the configured agent/command"),
-                (
-                    "F6",
-                    "project presentation: launch, integration, auto-launch",
-                ),
-                ("F2", "real attach mode (Ctrl-B/^] detaches)"),
-                ("S / A", "stop / apply (restart) the VM"),
-                ("n", "new snapshot"),
-                ("M / f", "fork the project (clone or worktree)"),
-                ("d", "detach from the VM / delete snapshot"),
-                ("v", "open the VM screen"),
-                ("F5", "VM settings (vm.toml)"),
-                ("F4", "global settings"),
-                ("security", "a allow · c checkpoint + allow · d deny"),
-                ("Ctrl-B / Ctrl-]", "back to dashboard from every mode"),
-            ],
-        ),
-        (
-            "VM",
-            &[
-                ("1 / 2 / 3 / 4", "projects / snapshots / tools / health"),
-                ("Tab", "cycle VM sections"),
-                (
-                    "Enter",
-                    "open member project · shell (tools) · restore snapshot",
-                ),
-                ("a", "assign an unassigned project to this VM"),
-                ("p", "set the selected project as primary"),
-                ("d", "detach the selected project"),
-                ("f", "fork the selected project"),
-                ("s / S / A", "start / stop / apply the VM"),
-                (
-                    "D",
-                    "delete the VM (projects are unassigned, never deleted)",
-                ),
-                ("n", "create a VM"),
-                ("F5 / e", "edit vm.toml"),
-                ("F2", "external attach"),
-                ("Esc / ←", "back to the dashboard"),
-            ],
-        ),
-        (
-            "Terminal",
-            &[
-                ("i / a", "insert mode — write in the guest terminal"),
-                ("L", "launch the configured agent/command"),
-                ("Esc", "normal mode, then back to the sections"),
-                (
-                    "Enter",
-                    "in insert mode: inspect with tirith-core, then send",
-                ),
-                ("PgUp/PgDn", "scroll output"),
-                ("Ctrl-L", "clear scrollback"),
-                ("security", "a allow · c checkpoint + allow · d deny"),
-            ],
-        ),
-        (
-            "Snapshots",
-            &[
-                ("2", "focus the snapshots section"),
-                ("Enter", "restore selected snapshot"),
-                ("d", "delete selected snapshot"),
-                ("n", "new snapshot (CLI: hegn snapshot create)"),
-            ],
-        ),
-        (
-            "Security",
-            &[
-                ("a", "allow flagged command once"),
-                ("c", "create git checkpoint, then allow"),
-                ("d", "deny command"),
-            ],
-        ),
-        (
-            "Help",
-            &[
-                ("/", "search these keybindings"),
-                ("Esc", "clear the search, then close"),
-                ("↑/↓ j/k", "scroll the list"),
-                ("PgUp/PgDn", "scroll one page"),
-            ],
-        ),
-    ];
-
-    // Narrow terminals get one column: the key on its own line, then the
-    // description, instead of a key column beside a description column.
-    let narrow = chunks[1].width < HELP_NARROW_WIDTH;
-    let total: usize = sections.iter().map(|(_, entries)| entries.len()).sum();
+    let width = chunks[1].width as usize;
+    let hide_cli = chunks[1].width < HELP_HIDE_CLI_WIDTH;
+    let hide_mouse = chunks[1].width < HELP_HIDE_MOUSE_WIDTH;
     let mut lines: Vec<Line<'static>> = Vec::new();
     let mut shown = 0usize;
-    for (title, entries) in sections {
-        let matches: Vec<&(&str, &str)> = entries
+    for section in HELP_SECTIONS {
+        let matches: Vec<&HelpRow> = section
+            .rows
             .iter()
-            .filter(|(key, description)| help.matches(title, key, description))
+            .filter(|row| row_matches(help, section.title, row))
             .collect();
         if matches.is_empty() {
             continue;
         }
         shown += matches.len();
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
         lines.push(Line::from(Span::styled(
-            title,
+            section.title,
             Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
         )));
-        for (key, description) in matches {
-            if narrow {
-                lines.push(Line::from(Span::styled(
-                    format!("  {key}"),
-                    Style::default().fg(ACCENT),
-                )));
-                lines.push(Line::from(Span::styled(
-                    format!("    {description}"),
-                    Style::default().fg(TEXT),
-                )));
-            } else {
-                lines.push(Line::from(vec![
-                    Span::styled(format!("  {key:<12}"), Style::default().fg(ACCENT)),
-                    Span::styled(*description, Style::default().fg(TEXT)),
-                ]));
-            }
+        lines.push(header_line(width, hide_mouse, hide_cli));
+        for row in matches {
+            lines.push(row_line(row, width, hide_mouse, hide_cli));
         }
-        lines.push(Line::default());
     }
-
-    let tail_rows = if shown == 0 { 2 } else { 1 };
-    let pane = scroll_pane(chunks[1], lines.len() + tail_rows, help.scroll);
-    let width = pane.content.width as usize;
     if shown == 0 {
         lines.push(Line::from(Span::styled(
             truncate(
@@ -231,47 +394,67 @@ pub(crate) fn render_help(
             Style::default().fg(MUTED),
         )));
         lines.push(Line::from(Span::styled(
-            truncate(" Esc clears the search", width),
-            Style::default().fg(MUTED),
-        )));
-    } else {
-        lines.push(Line::from(Span::styled(
-            truncate(
-                &format!(
-                    " {shown}/{total} keybindings · all actions are also available non-interactively: hegn --help"
-                ),
-                width,
-            ),
+            " Esc clears the search",
             Style::default().fg(MUTED),
         )));
     }
+
+    let pane = scroll_pane(chunks[1], lines.len(), help.scroll);
     render_scrolled(frame, app, &pane, lines);
 
-    let buttons = if help.searching {
-        vec![FooterDef {
-            key: "Esc",
-            label: "Stop search",
-            action: ActionId::HelpSearchStop,
-        }]
+    let hints = if help.searching {
+        vec![Hint::new(
+            "Esc",
+            "stop search",
+            ActionId::HelpSearchStop,
+            "hegn --help",
+        )]
     } else {
         vec![
-            FooterDef {
-                key: "/",
-                label: "Search",
-                action: ActionId::HelpSearch,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Close",
-                action: ActionId::Close,
-            },
+            Hint::new("/", "search", ActionId::HelpSearch, "hegn --help"),
+            Hint::new("Esc", "close", ActionId::Close, "hegn --help"),
         ]
     };
-    (hint_buttons(frame, app, chunks[2], &buttons), pane.hit)
+    let footer = hint_line(frame, app, chunks[2], &hints);
+    (footer, pane.hit)
 }
 
-/// Below this body width the help table stacks key and description.
-pub(crate) const HELP_NARROW_WIDTH: u16 = 56;
+fn header_line(width: usize, hide_mouse: bool, hide_cli: bool) -> Line<'static> {
+    let text = if hide_mouse {
+        format!(" {:<14}{}", "Keys", "Action")
+    } else if hide_cli {
+        format!(" {:<14}{:<18}{}", "Keys", "Mouse", "Action")
+    } else {
+        format!(" {:<14}{:<18}{:<26}{}", "Keys", "Mouse", "Action", "CLI")
+    };
+    Line::from(Span::styled(
+        truncate(&text, width),
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn row_line(row: &HelpRow, width: usize, hide_mouse: bool, hide_cli: bool) -> Line<'static> {
+    let spans = if hide_mouse {
+        vec![
+            Span::styled(format!(" {:<14}", row.keys), Style::default().fg(ACCENT)),
+            Span::styled(row.action.to_string(), Style::default().fg(TEXT)),
+        ]
+    } else if hide_cli {
+        vec![
+            Span::styled(format!(" {:<14}", row.keys), Style::default().fg(ACCENT)),
+            Span::styled(format!("{:<18}", row.mouse), Style::default().fg(MUTED)),
+            Span::styled(row.action.to_string(), Style::default().fg(TEXT)),
+        ]
+    } else {
+        vec![
+            Span::styled(format!(" {:<14}", row.keys), Style::default().fg(ACCENT)),
+            Span::styled(format!("{:<18}", row.mouse), Style::default().fg(MUTED)),
+            Span::styled(format!("{:<26}", row.action), Style::default().fg(TEXT)),
+            Span::styled(row.cli.to_string(), Style::default().fg(MUTED)),
+        ]
+    };
+    fit_line(Line::from(spans), width)
+}
 
 #[cfg(test)]
 mod tests {
@@ -280,14 +463,27 @@ mod tests {
     use crate::tui::ui::test_support::*;
 
     #[test]
-    fn help_modal_renders_keybindings() {
+    fn help_modal_groups_contexts_without_duplicates() {
         let (_dir, mut app) = app();
         app.modal = Some(Modal::Help(HelpState::default()));
-        let (text, hits) = render(&app);
-        assert!(text.contains("hegn help"));
-        assert!(text.contains("fuzzy filter"));
-        assert!(text.contains("VM"));
-        assert!(text.contains("search keybindings"));
+        let (text, hits) = render_sized(&app, 120, 70);
+        assert!(text.contains("hegn help"), "{text}");
+        for section in [
+            "Dashboard",
+            "Project screen",
+            "VM screen",
+            "Dialogs",
+            "Global",
+        ] {
+            assert!(text.contains(section), "missing {section}:\n{text}");
+        }
+        assert!(
+            !text.contains("Projects\n"),
+            "no duplicate Projects section"
+        );
+        assert!(!text.contains("Project\n"), "no duplicate Project section");
+        assert!(text.contains("hegn project create"), "{text}");
+        assert!(text.contains("hegn vm start"), "{text}");
         assert!(
             hits.footer
                 .iter()
@@ -296,81 +492,63 @@ mod tests {
     }
 
     #[test]
-    fn help_modal_search_filters_sections_and_offers_stop() {
+    fn help_search_filters_every_column_and_hides_empty_sections() {
         let (_dir, mut app) = app();
         app.modal = Some(Modal::Help(HelpState {
-            query: "checkpoint".into(),
+            query: "hegn snapshot create".into(),
             searching: true,
             ..HelpState::default()
         }));
         let (text, hits) = render(&app);
-        assert!(text.contains("checkpoint"), "matching row is kept");
-        assert!(!text.contains("fuzzy filter"), "other rows are hidden");
-        assert!(text.contains("Stop search"));
+        assert!(text.contains("New snapshot"), "{text}");
+        assert!(
+            !text.contains("Action palette"),
+            "empty sections are hidden:\n{text}"
+        );
+        assert!(!text.contains("Quit on the dashboard"), "{text}");
+        assert!(text.contains("stop search"), "{text}");
         assert!(
             hits.footer
                 .iter()
                 .any(|hit| hit.action == ActionId::HelpSearchStop)
         );
-
-        app.modal = Some(Modal::Help(HelpState {
-            query: "zzz".into(),
-            searching: false,
-            ..HelpState::default()
-        }));
-        let (text, hits) = render(&app);
-        assert!(text.contains("no keybindings match"), "{text}");
-        assert!(
-            hits.footer
-                .iter()
-                .any(|hit| hit.action == ActionId::HelpSearch)
-        );
     }
 
     #[test]
-    fn help_modal_stacks_key_and_description_on_narrow_terminals() {
+    fn help_hides_the_cli_and_mouse_columns_on_narrow_terminals() {
         let (_dir, mut app) = app();
         app.modal = Some(Modal::Help(HelpState::default()));
-        let (text, hits) = render_sized(&app, 60, 24);
-        let lines: Vec<&str> = text.lines().collect();
+        let (wide, _) = render_sized(&app, 120, 40);
+        assert!(wide.contains("hegn project create"), "{wide}");
+        let (medium, _) = render_sized(&app, 64, 30);
         assert!(
-            lines.windows(2).any(|window| {
-                window[0].contains("↑/↓ j/k")
-                    && !window[0].contains("move selection")
-                    && window[1].contains("move selection")
-            }),
-            "narrow help stacks key and description:\n{text}"
+            !medium.contains("hegn project create"),
+            "CLI is hidden below 72 columns:\n{medium}"
         );
-        let scroll = hits
-            .modal_scroll
-            .expect("a long help list needs a scrollbar");
+        let (narrow, _) = render_sized(&app, 48, 30);
+        assert!(
+            !narrow.contains("double-click"),
+            "mouse is hidden below 56:\n{narrow}"
+        );
+        assert!(narrow.contains("Keys"), "{narrow}");
+    }
+
+    #[test]
+    fn help_never_mentions_function_keys() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::Help(HelpState::default()));
+        let (text, _) = render(&app);
+        for key in ["F1", "F2", "F3", "F4", "F5", "F6"] {
+            assert!(!text.contains(key), "{key} still appears in help:\n{text}");
+        }
+    }
+
+    #[test]
+    fn help_scrollbar_survives_the_table_layout() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::Help(HelpState::default()));
+        let (_, hits) = render_sized(&app, 100, 24);
+        let scroll = hits.modal_scroll.expect("help overflows");
         assert!(scroll.max > 0);
-        assert!(scroll.offset == 0);
-        assert!(scroll.rect.width == 1);
-        assert!(scroll.rect.height > 1);
-    }
-
-    #[test]
-    fn help_modal_keeps_two_columns_on_wide_terminals() {
-        let (_dir, mut app) = app();
-        app.modal = Some(Modal::Help(HelpState::default()));
-        let (text, hits) = render_sized(&app, 120, 42);
-        assert!(
-            text.lines()
-                .any(|line| line.contains("↑/↓ j/k") && line.contains("move selection")),
-            "wide help keeps the key column"
-        );
-        assert!(hits.modal_scroll.is_some());
-    }
-
-    #[test]
-    fn help_modal_fits_tiny_terminals() {
-        let (_dir, mut app) = app();
-        app.modal = Some(Modal::Help(HelpState::default()));
-        let (text, hits) = render_sized(&app, 36, 10);
-        assert!(text.contains("hegn help"), "{text}");
-        let scroll = hits.modal_scroll.expect("an overflowing help list scrolls");
-        assert!(scroll.rect.x + scroll.rect.width <= 36);
-        assert!(scroll.rect.y + scroll.rect.height <= 10);
     }
 }

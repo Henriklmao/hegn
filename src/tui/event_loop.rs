@@ -54,6 +54,7 @@ pub(super) fn run_loop(
         app.footer_hits = clickable;
         app.project_rows = hits.projects;
         app.dashboard_vm_rows = hits.vms.clone();
+        app.dashboard_panes = hits.dashboard_panes;
         app.vm_rows = hits.vms;
         app.vm_member_rows = hits.vm_members;
         app.snapshot_rows = hits.snapshots;

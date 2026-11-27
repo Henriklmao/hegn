@@ -1,7 +1,7 @@
 //! Assign-project and detach-project prompts.
 
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
@@ -9,8 +9,8 @@ use ratatui::widgets::Paragraph;
 use crate::tui::app::{ActionId, App, AssignProjectForm, DetachProjectModal};
 
 use super::super::ModalHits;
-use super::super::screens::footer::{FooterDef, hint_buttons};
-use super::super::theme::{ACCENT, CYAN, MUTED, ON_ACCENT, RED, TEXT, YELLOW, centered};
+use super::super::theme::{CYAN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::widgets::{Chrome, Hint, chrome, hint_line};
 use super::message::render_message;
 
 pub(crate) fn render_assign_project(
@@ -19,20 +19,11 @@ pub(crate) fn render_assign_project(
     form: &AssignProjectForm,
     area: Rect,
 ) -> ModalHits {
-    let rect = centered(area, 76, 62);
-    frame.render_widget(ratatui::widgets::Clear, rect);
-    let block = ratatui::widgets::Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .border_type(ratatui::widgets::BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            " assign project ",
-            Style::default()
-                .fg(ACCENT)
-                .add_modifier(ratatui::style::Modifier::BOLD),
-        ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(frame, area, &Chrome::new("assign project", 76, 62));
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(3), Constraint::Length(1)])
+        .split(inner);
 
     let heading = match (&form.project, &form.vm) {
         (Some(project), None) => format!("Project {project} joins which VM?"),
@@ -79,40 +70,26 @@ pub(crate) fn render_assign_project(
             Style::default().fg(RED),
         )));
     }
-    let body_area = Rect {
-        height: inner.height.saturating_sub(2),
-        ..inner
-    };
-    frame.render_widget(Paragraph::new(lines), body_area);
-    let footer = hint_buttons(
+    frame.render_widget(Paragraph::new(lines), chunks[0]);
+    let footer = hint_line(
         frame,
         app,
-        Rect {
-            y: inner.y + inner.height.saturating_sub(1),
-            height: 1,
-            ..inner
-        },
+        chunks[1],
         &[
-            FooterDef {
-                key: "←/→",
-                label: "Choose",
-                action: ActionId::NextField,
-            },
-            FooterDef {
-                key: "r",
-                label: "Read-only",
-                action: ActionId::ToggleReadOnly,
-            },
-            FooterDef {
-                key: "Enter",
-                label: "Assign",
-                action: ActionId::SubmitAssign,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Close,
-            },
+            Hint::new("←/→", "choose", ActionId::NextField, "—"),
+            Hint::new(
+                "r",
+                "read-only",
+                ActionId::ToggleReadOnly,
+                "hegn project assign --read-only",
+            ),
+            Hint::new(
+                "Enter",
+                "assign",
+                ActionId::SubmitAssign,
+                "hegn project assign",
+            ),
+            Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
     );
     ModalHits::buttons(footer)
@@ -141,16 +118,8 @@ pub(crate) fn render_detach_project(
         YELLOW,
         modal.scroll,
         &[
-            FooterDef {
-                key: "y",
-                label: "Detach",
-                action: ActionId::Confirm,
-            },
-            FooterDef {
-                key: "n",
-                label: "Cancel",
-                action: ActionId::Cancel,
-            },
+            Hint::new("y", "Detach", ActionId::Confirm, "hegn project unassign"),
+            Hint::new("n", "Cancel", ActionId::Cancel, "hegn project unassign"),
         ],
     );
     ModalHits {

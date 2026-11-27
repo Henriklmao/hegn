@@ -4,19 +4,16 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::form::{ConfigField, ConfigForm, ConfigRow, FieldKind};
 use crate::tui::app::{ActionId, App, ConfigStepHit, ConfigTabHit, FooterHit, RowHit, ScrollHit};
 
 use super::super::ModalHits;
-use super::super::screens::footer::{FooterDef, hint_buttons};
 use super::super::text::{fit_line, tail, truncate};
-use super::super::theme::{
-    ACCENT, BORDER, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW, centered,
-};
-use super::super::widgets::{render_scrollbar, scroll_pane};
+use super::super::theme::{ACCENT, BORDER, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::widgets::{Chrome, Hint, chrome, hint_line, render_scrollbar, scroll_pane};
 use super::message::render_message;
 
 pub(crate) const CONFIG_LABEL_WIDTH: usize = 20;
@@ -31,25 +28,12 @@ pub(crate) fn render_config_form(
     form: &ConfigForm,
     area: Rect,
 ) -> ModalHits {
-    let rect = centered(area, 84, 88);
-    frame.render_widget(Clear, rect);
     let title = if form.dirty() {
-        format!(" {} · unsaved ", form.title)
+        format!("{} · unsaved", form.title)
     } else {
-        format!(" {} ", form.title)
+        form.title.clone()
     };
-    let border = if form.error.is_some() { RED } else { ACCENT };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border))
-        .title(Span::styled(
-            title,
-            Style::default().fg(border).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(frame, area, &Chrome::new(&title, 84, 88));
     if inner.width < 24 || inner.height < 4 {
         return ModalHits::default();
     }
@@ -235,31 +219,15 @@ pub(crate) fn render_config_form(
         chunks[3],
     );
 
-    let footer = hint_buttons(
+    let footer = hint_line(
         frame,
         app,
         chunks[4],
         &[
-            FooterDef {
-                key: "Ctrl-S",
-                label: "Save",
-                action: ActionId::SaveConfig,
-            },
-            FooterDef {
-                key: "e",
-                label: "Edit file",
-                action: ActionId::EditConfig,
-            },
-            FooterDef {
-                key: "r",
-                label: "Revert",
-                action: ActionId::ReloadConfig,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Close",
-                action: ActionId::Close,
-            },
+            Hint::new("Ctrl-S", "save", ActionId::SaveConfig, "hegn config set"),
+            Hint::new("e", "edit file", ActionId::EditConfig, "hegn config edit"),
+            Hint::new("r", "revert", ActionId::ReloadConfig, "hegn config show"),
+            Hint::new("Esc", "close", ActionId::Close, "—"),
         ],
     );
 
@@ -494,21 +462,19 @@ pub(crate) fn render_project_config(
         CYAN,
         0,
         &[
-            FooterDef {
-                key: "Enter",
-                label: "Save",
-                action: ActionId::ProjectConfigSave,
-            },
-            FooterDef {
-                key: "r",
-                label: "Save + launch",
-                action: ActionId::ProjectConfigLaunch,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Cancel,
-            },
+            Hint::new(
+                "Enter",
+                "Save",
+                ActionId::ProjectConfigSave,
+                "hegn project info",
+            ),
+            Hint::new(
+                "r",
+                "Save + launch",
+                ActionId::ProjectConfigLaunch,
+                "hegn project info",
+            ),
+            Hint::new("Esc", "Cancel", ActionId::Cancel, "hegn project info"),
         ],
     );
     (footer, scroll)

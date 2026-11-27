@@ -75,7 +75,27 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         .spacing(1)
         .split(columns[1]);
 
-    let mut hits = RenderHits::default();
+    let mut hits = RenderHits {
+        dashboard_panes: vec![
+            crate::tui::app::PaneHit {
+                rect: left[0],
+                pane: Focus::Projects,
+            },
+            crate::tui::app::PaneHit {
+                rect: left[1],
+                pane: Focus::Vms,
+            },
+            crate::tui::app::PaneHit {
+                rect: right[0],
+                pane: Focus::Details,
+            },
+            crate::tui::app::PaneHit {
+                rect: right[1],
+                pane: Focus::Preview,
+            },
+        ],
+        ..RenderHits::default()
+    };
     let (projects, project_chips) = render_pane(
         frame,
         app,

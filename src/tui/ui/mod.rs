@@ -12,7 +12,7 @@ use ratatui::style::Style;
 use ratatui::widgets::Block;
 
 use crate::tui::app::{
-    App, ConfigStepHit, ConfigTabHit, FooterHit, RowHit, Screen, ScrollHit, SectionHit,
+    App, ConfigStepHit, ConfigTabHit, FooterHit, PaneHit, RowHit, Screen, ScrollHit, SectionHit,
     VmSectionHit,
 };
 
@@ -34,6 +34,7 @@ pub struct UiHits {
     pub hints: Vec<FooterHit>,
     pub projects: Vec<RowHit>,
     pub vms: Vec<RowHit>,
+    pub dashboard_panes: Vec<PaneHit>,
     /// Project rows inside the VM screen.
     pub vm_members: Vec<RowHit>,
     pub snapshots: Vec<RowHit>,
@@ -111,6 +112,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
         hints,
         projects: hits.projects,
         vms: hits.vms,
+        dashboard_panes: hits.dashboard_panes,
         vm_members: hits.vm_members,
         snapshots: hits.snapshots,
         sections: hits.sections,
@@ -128,6 +130,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
 pub(crate) struct RenderHits {
     pub(crate) projects: Vec<RowHit>,
     pub(crate) vms: Vec<RowHit>,
+    pub(crate) dashboard_panes: Vec<PaneHit>,
     pub(crate) hints: Vec<FooterHit>,
     pub(crate) vm_members: Vec<RowHit>,
     pub(crate) snapshots: Vec<RowHit>,

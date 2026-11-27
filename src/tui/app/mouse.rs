@@ -36,34 +36,11 @@ impl App {
                 Vec::new()
             }
             MouseEventKind::ScrollUp => {
-                if let Some(Modal::Config(form)) = self.modal.as_mut() {
-                    form.select_delta(-1);
-                } else if let Some(Modal::CreateVm(form)) = self.modal.as_mut() {
-                    form.config_cursor = form.config_cursor.saturating_sub(1);
-                } else if self.modal.is_some() {
-                    self.scroll_modal(-3);
-                } else if self.screen == Screen::Project && self.project_view == ProjectView::Split
-                {
-                    self.scroll = self.scroll.saturating_add(3).min(self.terminal.len());
-                } else {
-                    self.select_next(-1);
-                }
+                self.scroll_at((mouse.column, mouse.row), -1);
                 Vec::new()
             }
             MouseEventKind::ScrollDown => {
-                if let Some(Modal::Config(form)) = self.modal.as_mut() {
-                    form.select_delta(1);
-                } else if let Some(Modal::CreateVm(form)) = self.modal.as_mut() {
-                    form.config_cursor =
-                        (form.config_cursor + 1).min(form.configs.len().saturating_sub(1));
-                } else if self.modal.is_some() {
-                    self.scroll_modal(3);
-                } else if self.screen == Screen::Project && self.project_view == ProjectView::Split
-                {
-                    self.scroll = self.scroll.saturating_sub(3);
-                } else {
-                    self.select_next(1);
-                }
+                self.scroll_at((mouse.column, mouse.row), 1);
                 Vec::new()
             }
             MouseEventKind::Drag(MouseButton::Left) => {
@@ -95,6 +72,20 @@ impl App {
                     self.jump_modal_scroll(pos.1);
                     return Vec::new();
                 }
+                if matches!(self.modal, Some(Modal::Palette(_))) {
+                    if let Some(row) = self
+                        .config_rows
+                        .iter()
+                        .find(|row| rect_contains(row.rect, pos))
+                        .copied()
+                    {
+                        if let Some(Modal::Palette(state)) = self.modal.as_mut() {
+                            state.cursor = row.index;
+                        }
+                        return self.run_palette_entry();
+                    }
+                    return Vec::new();
+                }
                 if matches!(self.modal, Some(Modal::Config(_))) {
                     return self.click_config_row(pos);
                 }
@@ -122,16 +113,31 @@ impl App {
                     self.focus = Focus::Projects;
                     self.selected = row.index;
                     self.refresh_vm_filter();
-                    let path = self.selected_project().map(|p| p.path.clone());
-                    if let Some(path) = path {
-                        let now = Instant::now();
-                        let double = self.last_click.as_ref().is_some_and(|(at, p)| {
-                            p == &path && now.duration_since(*at) < DOUBLE_CLICK
-                        });
-                        self.last_click = Some((now, path));
-                        if double {
-                            return self.open_selected();
-                        }
+                    let key = self
+                        .selected_project()
+                        .map(|project| format!("project:{}", project.path.display()))
+                        .unwrap_or_default();
+                    if self.is_double_click(key) {
+                        return self.open_selected();
+                    }
+                }
+                if let Some(row) = self
+                    .dashboard_vm_rows
+                    .iter()
+                    .find(|row| rect_contains(row.rect, pos))
+                    .copied()
+                {
+                    self.focus = Focus::Vms;
+                    self.dashboard_vm_selected = row.index;
+                    let key = self
+                        .vms
+                        .get(row.index)
+                        .map(|vm| format!("vm:{}", vm.name))
+                        .unwrap_or_default();
+                    if self.is_double_click(key)
+                        && let Some(vm) = self.vms.get(row.index).map(|vm| vm.name.clone())
+                    {
+                        return self.open_vm_screen(vm);
                     }
                 }
                 if let Some(row) = self
@@ -142,19 +148,13 @@ impl App {
                 {
                     self.focus = Focus::Projects;
                     self.vm_member_selected = row.index;
-                    let path = self
+                    let key = self
                         .vm_members
                         .get(row.index)
-                        .map(|member| member.path.clone());
-                    if let Some(path) = path {
-                        let now = Instant::now();
-                        let double = self.last_click.as_ref().is_some_and(|(at, p)| {
-                            p == &path && now.duration_since(*at) < DOUBLE_CLICK
-                        });
-                        self.last_click = Some((now, path.clone()));
-                        if double {
-                            return self.open_project_via_member(row.index);
-                        }
+                        .map(|member| format!("member:{}", member.path.display()))
+                        .unwrap_or_default();
+                    if self.is_double_click(key) {
+                        return self.open_project_via_member(row.index);
                     }
                 }
                 if let Some(row) = self
@@ -166,8 +166,14 @@ impl App {
                     self.focus = Focus::Snapshots;
                     if self.screen == Screen::Project {
                         self.project_snapshot_selected = row.index;
+                    } else if self.screen == Screen::Vm {
+                        self.vm_snapshot_selected = row.index;
                     } else {
                         self.selected_snapshot = row.index;
+                    }
+                    let key = format!("snapshot:{:?}:{}", self.screen, row.index);
+                    if self.is_double_click(key) {
+                        return self.confirm_restore_snapshot();
                     }
                 }
                 if let Some(hit) = self
@@ -180,6 +186,16 @@ impl App {
                     self.focus = hit.section.focus();
                     self.project_view = ProjectView::Focus;
                     self.terminal_focus = false;
+                    let key = format!("section:{}", hit.section.number());
+                    if self.is_double_click(key) {
+                        return match hit.section {
+                            crate::tui::app::ProjectSection::Vm => self.attach_project_vm(),
+                            crate::tui::app::ProjectSection::Snapshots => {
+                                self.confirm_restore_snapshot()
+                            }
+                            _ => Vec::new(),
+                        };
+                    }
                 }
                 if let Some(hit) = self
                     .vm_section_hits
@@ -188,11 +204,110 @@ impl App {
                     .copied()
                 {
                     self.focus = hit.section.focus();
+                    let key = format!("vmsection:{}", hit.section.number());
+                    if self.is_double_click(key) {
+                        return match hit.section {
+                            crate::tui::app::VmSection::Projects => {
+                                self.open_project_via_member(self.vm_member_selected)
+                            }
+                            crate::tui::app::VmSection::Snapshots => {
+                                self.confirm_restore_snapshot()
+                            }
+                            crate::tui::app::VmSection::Tools => self.attach_active_vm(),
+                            crate::tui::app::VmSection::Health => Vec::new(),
+                        };
+                    }
+                }
+                if let Some(hit) = self
+                    .dashboard_panes
+                    .iter()
+                    .find(|hit| rect_contains(hit.rect, pos))
+                    .copied()
+                {
+                    self.focus = hit.pane;
                 }
                 Vec::new()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// True when the same logical row was clicked twice inside the window.
+    fn is_double_click(&mut self, key: String) -> bool {
+        let now = Instant::now();
+        let double = self.last_click.as_ref().is_some_and(|(at, previous)| {
+            previous == &key && now.duration_since(*at) < DOUBLE_CLICK
+        });
+        self.last_click = Some((now, key));
+        double
+    }
+
+    /// Wheel routing: a modal scrolls itself, a project terminal scrolls its
+    /// buffer, and any other pane under the pointer becomes focused and moves
+    /// its own selection.
+    fn scroll_at(&mut self, pos: (u16, u16), delta: isize) {
+        if let Some(Modal::Config(form)) = self.modal.as_mut() {
+            form.select_delta(delta);
+            return;
+        }
+        if let Some(Modal::CreateVm(form)) = self.modal.as_mut() {
+            if delta < 0 {
+                form.config_cursor = form.config_cursor.saturating_sub(1);
+            } else {
+                form.config_cursor =
+                    (form.config_cursor + 1).min(form.configs.len().saturating_sub(1));
+            }
+            return;
+        }
+        if let Some(Modal::Palette(state)) = self.modal.as_mut() {
+            let len = state.actions().len();
+            if delta < 0 {
+                state.cursor = state.cursor.saturating_sub(1);
+            } else if len > 0 && state.cursor + 1 < len {
+                state.cursor += 1;
+            }
+            state.clamp();
+            return;
+        }
+        if self.modal.is_some() {
+            self.scroll_modal(delta * 3);
+            return;
+        }
+        if self.screen == Screen::Project
+            && self
+                .terminal_hit
+                .is_some_and(|rect| rect_contains(rect, pos))
+        {
+            if delta < 0 {
+                self.scroll = self.scroll.saturating_add(3).min(self.terminal.len());
+            } else {
+                self.scroll = self.scroll.saturating_sub(3);
+            }
+            return;
+        }
+        if let Some(hit) = self
+            .dashboard_panes
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .copied()
+        {
+            self.focus = hit.pane;
+        } else if let Some(hit) = self
+            .section_hits
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .copied()
+        {
+            self.focus = hit.section.focus();
+        } else if let Some(hit) = self
+            .vm_section_hits
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .copied()
+        {
+            self.focus = hit.section.focus();
+        }
+        self.select_next(delta);
     }
 
     fn open_project_via_member(&mut self, index: usize) -> Vec<Effect> {
@@ -436,6 +551,7 @@ mod tests {
         app.set_projects(vec![fake_project("a"), fake_project("b")]);
         app.screen = Screen::Project;
         app.project_view = ProjectView::Split;
+        app.terminal_hit = Some(Rect::new(0, 0, 80, 20));
         app.terminal.push_bytes(b"one\ntwo\nthree\n");
         app.scroll = 0;
         app.selected = 0;
