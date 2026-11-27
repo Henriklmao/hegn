@@ -86,7 +86,9 @@ to trust them with your whole machine. hegn gives every project a boundary:
   `--json` output for scripts.
 - **SSH sessions and a recovery console.** Every VM has a private control TAP for
   SSH. Each attach gets its own guest PTY, so several terminals, tmux panes or
-  full-screen TUIs run in parallel. The serial console stays available with
+  full-screen TUIs run in parallel. Inside herdr or tmux the TUI opens a new
+  tab or window for an attach and keeps running; `hegn attach` itself always
+  uses the current terminal. The serial console stays available with
   `hegn attach <vm> --serial` for boot and recovery; the control link has no
   egress.
 - **Private logs** of every session, with terminal control sequences removed when
