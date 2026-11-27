@@ -37,9 +37,13 @@ impl App {
 
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
-            KeyCode::Char('1') => form.set_tab(AddTab::New),
-            KeyCode::Char('2') => form.set_tab(AddTab::Link),
-            KeyCode::Char('3') => form.set_tab(AddTab::Clone),
+            KeyCode::Char(number @ '1'..='3') if tab_shortcut_allowed(&form, number) => {
+                form.set_tab(match number {
+                    '1' => AddTab::New,
+                    '2' => AddTab::Link,
+                    _ => AddTab::Clone,
+                });
+            }
             KeyCode::Tab => form.cycle_focus(false),
             KeyCode::BackTab => form.cycle_focus(true),
             KeyCode::Char(' ') if control => self.complete_add_path(&mut form),
@@ -461,6 +465,23 @@ impl App {
         self.refresh_project_entries();
         Ok(())
     }
+}
+
+/// Number keys select tabs only when they cannot be part of a typed value.
+///
+/// Otherwise a repository name or path containing `1`, `2` or `3` would switch
+/// tabs in the middle of typing. `←`/`→` always switch tabs from these fields.
+fn tab_shortcut_allowed(form: &AddProjectForm, number: char) -> bool {
+    let text_is_empty = match form.focus {
+        AddFocus::Name => form.name.is_empty(),
+        AddFocus::Path => form.path.is_empty(),
+        AddFocus::Url => form.url.is_empty(),
+        AddFocus::Vm | AddFocus::Submit => true,
+    };
+    if !text_is_empty {
+        return false;
+    }
+    matches!(number, '1' | '2' | '3')
 }
 
 fn edit_text(field: &mut String, key: KeyEvent) {
