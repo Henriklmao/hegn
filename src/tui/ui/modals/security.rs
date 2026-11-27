@@ -109,7 +109,7 @@ pub(crate) fn render_security(
         app,
         chunks[2],
         &[
-            Hint::new("a", "allow", ActionId::Allow, "hegn doctor"),
+            Hint::new("a", "allow", ActionId::Allow, "—"),
             Hint::new(
                 "c",
                 "Checkpoint + allow",

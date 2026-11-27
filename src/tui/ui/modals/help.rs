@@ -73,8 +73,8 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 cli: "hegn project import",
             },
             HelpRow {
-                keys: "c",
-                mouse: "click “clone”",
+                keys: "c → 3",
+                mouse: "click “clone” tab",
                 action: "Clone a repository",
                 cli: "hegn project clone",
             },
