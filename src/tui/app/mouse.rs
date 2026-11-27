@@ -38,8 +38,6 @@ impl App {
             MouseEventKind::ScrollUp => {
                 if let Some(Modal::Config(form)) = self.modal.as_mut() {
                     form.select_delta(-1);
-                } else if let Some(Modal::CreateProject(form)) = self.modal.as_mut() {
-                    form.package_cursor = form.package_cursor.saturating_sub(1);
                 } else if let Some(Modal::CreateVm(form)) = self.modal.as_mut() {
                     form.package_cursor = form.package_cursor.saturating_sub(1);
                 } else if self.modal.is_some() {
@@ -56,9 +54,6 @@ impl App {
             MouseEventKind::ScrollDown => {
                 if let Some(Modal::Config(form)) = self.modal.as_mut() {
                     form.select_delta(1);
-                } else if let Some(Modal::CreateProject(form)) = self.modal.as_mut() {
-                    form.package_cursor =
-                        (form.package_cursor + 1).min(form.packages.len().saturating_sub(1));
                 } else if let Some(Modal::CreateVm(form)) = self.modal.as_mut() {
                     form.package_cursor =
                         (form.package_cursor + 1).min(form.packages.len().saturating_sub(1));

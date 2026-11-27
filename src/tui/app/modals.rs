@@ -83,6 +83,7 @@ impl App {
             Some(Modal::DeleteVm(modal)) => Some(modal.scroll),
             Some(Modal::DeleteProject(modal)) => Some(modal.scroll),
             Some(Modal::DetachProject(modal)) => Some(modal.scroll),
+            Some(Modal::CloneReport(modal)) => Some(modal.scroll),
             Some(Modal::Error { scroll, .. }) => Some(*scroll),
             _ => None,
         }
@@ -97,6 +98,7 @@ impl App {
             Some(Modal::DeleteVm(modal)) => modal.scroll = offset,
             Some(Modal::DeleteProject(modal)) => modal.scroll = offset,
             Some(Modal::DetachProject(modal)) => modal.scroll = offset,
+            Some(Modal::CloneReport(modal)) => modal.scroll = offset,
             Some(Modal::Error { scroll, .. }) => *scroll = offset,
             _ => {}
         }
@@ -131,13 +133,6 @@ impl App {
                 let rows = form.rows().len();
                 if rows > 1 {
                     form.select_row(relative * (rows - 1) / span);
-                }
-            }
-            Some(Modal::CreateProject(form)) => {
-                let rows = form.packages.len();
-                if rows > 1 {
-                    form.package_cursor = relative * (rows - 1) / span;
-                    form.focus = CreateFocus::Packages;
                 }
             }
             Some(Modal::CreateVm(form)) => {
