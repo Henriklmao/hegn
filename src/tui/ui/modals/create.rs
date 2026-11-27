@@ -1,4 +1,4 @@
-//! New-project modal with name, harness and package selection.
+//! New-project modal with name and harness selection.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -9,8 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use crate::tui::app::{ActionId, App, CreateFocus, FooterHit, ScrollHit};
 
 use super::super::screens::footer::{FooterDef, hint_buttons};
-use super::super::theme::{ACCENT, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, centered};
-use super::super::widgets::{render_scrolled, scroll_pane};
+use super::super::theme::{ACCENT, CYAN, MUTED, RED, TEXT, centered};
 
 pub(crate) fn render_create_form(
     frame: &mut Frame,
@@ -37,7 +36,7 @@ pub(crate) fn render_create_form(
         .constraints([
             Constraint::Length(3),
             Constraint::Length(3),
-            Constraint::Min(8),
+            Constraint::Min(6),
             Constraint::Length(2),
         ])
         .spacing(1)
@@ -106,55 +105,30 @@ pub(crate) fn render_create_form(
         chunks[1],
     );
 
-    // Packages.
-    let pkg_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(field_style(form.focus == CreateFocus::Packages))
-        .title(Span::styled(
-            " extra packages (space toggles) ",
-            field_style(form.focus == CreateFocus::Packages),
-        ))
-        .style(Style::default());
-    let pkg_inner = pkg_block.inner(chunks[2]);
-    frame.render_widget(pkg_block, chunks[2]);
-    let visible = pkg_inner.height.max(1) as usize;
-    let pkg_offset = form
-        .package_cursor
-        .saturating_sub(visible.saturating_sub(1));
-    let pkg_pane = scroll_pane(pkg_inner, form.packages.len() + 2, pkg_offset);
-    let mut pkg_lines = Vec::new();
-    for (index, package) in form.packages.iter().enumerate() {
-        let cursor = index == form.package_cursor && form.focus == CreateFocus::Packages;
-        let marker = if package.selected { "[x]" } else { "[ ]" };
-        let style = if cursor {
-            Style::default().fg(ON_ACCENT).bg(CYAN)
-        } else if package.selected {
-            Style::default().fg(GREEN)
-        } else {
-            Style::default().fg(MUTED)
-        };
-        pkg_lines.push(Line::from(Span::styled(
-            format!(" {marker} {}", package.name),
-            style,
-        )));
-    }
-    pkg_lines.push(Line::default());
-    pkg_lines.push(Line::from(Span::styled(
-        format!(
-            " template: {}",
-            if app.config.templates_dir.join("AGENTS.md").is_file() {
-                app.config
-                    .templates_dir
-                    .join("AGENTS.md")
-                    .display()
-                    .to_string()
-            } else {
-                "built-in AGENTS.md".to_string()
-            }
-        ),
-        Style::default().fg(MUTED),
-    )));
-    render_scrolled(frame, app, &pkg_pane, pkg_lines);
+    // Template hint; extra toolchains are configured per VM, not per project.
+    let template = if app.config.templates_dir.join("AGENTS.md").is_file() {
+        app.config
+            .templates_dir
+            .join("AGENTS.md")
+            .display()
+            .to_string()
+    } else {
+        "built-in AGENTS.md".to_string()
+    };
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                format!(" template: {template}"),
+                Style::default().fg(MUTED),
+            )),
+            Line::default(),
+            Line::from(Span::styled(
+                " toolchains are selected on the VM, not the project",
+                Style::default().fg(MUTED),
+            )),
+        ]),
+        chunks[2],
+    );
 
     // Errors + clickable keybinding hints.
     let mut bottom = Vec::new();
@@ -197,7 +171,7 @@ pub(crate) fn render_create_form(
             },
         ],
     );
-    (footer, pkg_pane.hit)
+    (footer, None)
 }
 
 #[cfg(test)]
@@ -207,7 +181,7 @@ mod tests {
     use crate::tui::ui::test_support::*;
 
     #[test]
-    fn create_modal_renders_fields_and_packages() {
+    fn create_modal_renders_fields_and_template_hint() {
         let (_dir, mut app) = app();
         app.modal = Some(Modal::CreateProject(
             crate::tui::app::CreateProjectForm::new(crate::config::Harness::Opencode),
@@ -215,7 +189,7 @@ mod tests {
         let (text, hits) = render(&app);
         assert!(text.contains("new project"));
         assert!(text.contains("OpenCode"));
-        assert!(text.contains("nodejs"));
+        assert!(text.contains("template:"), "{text}");
         assert!(hits.footer.iter().any(|h| h.action == ActionId::Close));
     }
 }
