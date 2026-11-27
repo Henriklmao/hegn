@@ -309,6 +309,15 @@ mod tests {
     }
 
     #[test]
+    fn footer_stays_one_line_at_one_hundred_twenty_columns() {
+        let (_dir, app) = app();
+        let (_, hits) = render_sized(&app, 120, 40);
+        let rows: std::collections::BTreeSet<u16> =
+            hits.footer.iter().map(|hit| hit.rect.y).collect();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
     fn footer_drops_the_tabs_below_fifty_columns() {
         let (_dir, app) = app();
         let (text, hits) = render_sized(&app, 44, 20);

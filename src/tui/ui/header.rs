@@ -161,6 +161,21 @@ mod tests {
     }
 
     #[test]
+    fn header_stays_one_line_at_eighty_and_one_twenty_columns() {
+        let (_dir, app) = app();
+        for (width, height) in [(80, 24), (120, 40)] {
+            let (text, _) = render_sized(&app, width, height);
+            let first = text.lines().next().unwrap();
+            assert!(first.contains("hegn"), "{width}x{height}:\n{text}");
+            assert!(
+                first.contains("cloud-hypervisor"),
+                "{width}x{height}:\n{text}"
+            );
+            assert!(!first.contains('\u{2500}'), "the header has no border");
+        }
+    }
+
+    #[test]
     fn header_hides_the_status_on_a_narrow_terminal() {
         let (_dir, app) = app();
         let (text, _) = render_sized(&app, 38, 16);
