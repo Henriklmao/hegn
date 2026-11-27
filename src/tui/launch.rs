@@ -78,15 +78,63 @@ pub(super) fn launch_agent(
                 Err(err) => app.toast(format!("{program} launch failed: {err}"), ToastLevel::Error),
             }
         }
-        LaunchAction::Herdr { pane_command, cwd } => {
-            app.detach_console();
-            match launch::spawn_herdr(&pane_command, &cwd) {
-                Ok(()) => app.toast(format!("launched {} in herdr", spec.name), ToastLevel::Info),
+        LaunchAction::HerdrTab {
+            command,
+            cwd,
+            label,
+        } => {
+            // The parent TUI keeps running: the new tab takes over.
+            match launch::spawn_herdr_tab(&command, &cwd, &label) {
+                Ok(()) => app.toast(format!("opened tab: {label}"), ToastLevel::Info),
                 Err(err) => app.toast(format!("herdr launch failed: {err:#}"), ToastLevel::Error),
             }
         }
     }
     Ok(())
+}
+
+/// Open a detached multiplexer tab/window that attaches to `vm`.
+///
+/// Used by the TUI's plain attach path when the configured integration is
+/// herdr or tmux. The TUI is not suspended.
+pub(super) fn attach_multiplexed(app: &mut App, vm: &str) -> Result<String> {
+    let registry = crate::vm::registry::VmRegistry::new(app.config.clone());
+    let target = registry.store().load(vm)?;
+    let summary = registry.summary(target);
+    let cwd = if summary.project.as_os_str().is_empty() {
+        app.config.projects_root.clone()
+    } else {
+        summary.project
+    };
+    let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let spec = LaunchSpec {
+        name: "attach".into(),
+        command: String::new(),
+        integration: app.config.launch.integration,
+        bar: true,
+    };
+    let action = launch::action(&spec, vm, &cwd, &hegn)?;
+    match action {
+        LaunchAction::Spawn { program, args } => {
+            let status = Command::new(&program)
+                .args(&args)
+                .status()
+                .with_context(|| format!("failed to run {program}"))?;
+            if !status.success() {
+                anyhow::bail!("{program} attach integration failed");
+            }
+            Ok(format!("opened tmux window: hegn-{vm}"))
+        }
+        LaunchAction::HerdrTab {
+            command,
+            cwd,
+            label,
+        } => {
+            launch::spawn_herdr_tab(&command, &cwd, &label)?;
+            Ok(format!("opened tab: {label}"))
+        }
+        other => anyhow::bail!("integration resolved to an unsupported attach action: {other:?}"),
+    }
 }
 
 /// Type an embedded launch command into the serial console.
