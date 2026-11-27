@@ -417,6 +417,8 @@ pub enum ActionId {
     Help,
     HelpSearch,
     HelpSearchStop,
+    /// Start typing into the dashboard project filter.
+    Filter,
     Quit,
     Back,
     ToggleRaw,

@@ -416,6 +416,12 @@ impl App {
                 self.open_palette();
                 Vec::new()
             }
+            ActionId::Filter => {
+                if self.screen == Screen::Dashboard {
+                    self.searching = true;
+                }
+                Vec::new()
+            }
             ActionId::OpenCloneProject => {
                 self.open_add_project(AddTab::Clone);
                 Vec::new()

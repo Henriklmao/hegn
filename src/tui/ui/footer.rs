@@ -137,12 +137,16 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
     }
     let mut hits = Vec::new();
     let globals = global_actions(app);
+    // The padded chips need up to 89 columns on the VM screen; below that the
+    // compact form keeps every action visible on one line down to 70 columns.
+    let compact = area.width < 89;
     if area.width < FOOTER_GLOBAL_ONLY_WIDTH {
         let mut spans = Vec::new();
         let mut x = area.x;
         for (key, label, action) in globals {
             push_chip(
                 frame, app, &mut spans, &mut hits, area, &mut x, area.y, key, label, action, false,
+                compact,
             );
         }
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
@@ -167,6 +171,7 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
             &label,
             tab.action,
             tab.active,
+            compact,
         );
     }
 
@@ -189,6 +194,7 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
                 label,
                 action,
                 false,
+                compact,
             );
         }
         frame.render_widget(
@@ -203,7 +209,7 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
         // Right-align the globals; keep a gap before the tabs.
         let widths: Vec<u16> = globals
             .iter()
-            .map(|(key, label, _)| chip_text(key, label).width() as u16 + 1)
+            .map(|(key, label, _)| chip_text(key, label, compact).width() as u16 + 1)
             .collect();
         let total: u16 = widths.iter().sum();
         let mut gx = (area.x + area.width).saturating_sub(total).max(x + 1);
@@ -221,6 +227,7 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
                 label,
                 action,
                 false,
+                compact,
             );
         }
         let mut spans = tab_spans;
@@ -233,8 +240,14 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
     hits
 }
 
-fn chip_text(key: &str, label: &str) -> String {
-    if key.is_empty() {
+fn chip_text(key: &str, label: &str, compact: bool) -> String {
+    if compact {
+        if key.is_empty() {
+            label.to_string()
+        } else {
+            format!("{key} {label}")
+        }
+    } else if key.is_empty() {
         format!(" {label} ")
     } else {
         format!(" <{key}> {label} ")
@@ -254,8 +267,9 @@ fn push_chip(
     label: &str,
     action: ActionId,
     active: bool,
+    compact: bool,
 ) {
-    let text = chip_text(key, label);
+    let text = chip_text(key, label, compact);
     let width = text.width() as u16;
     if x.saturating_add(width) > area.x + area.width {
         return;
@@ -344,6 +358,44 @@ mod tests {
                 format!(" <{key}> {label} "),
                 "{action:?} hit does not match the rendered chip:\n{line}"
             );
+        }
+    }
+
+    #[test]
+    fn footer_keeps_every_chip_visible_at_seventy_and_eighty_columns() {
+        let (_dir, app) = app();
+        for width in [70, 80] {
+            let (text, hits) = render_sized(&app, width, 24);
+            for (key, label, action) in [
+                ("", "1 Projects", ActionId::Pane1),
+                ("", "2 VMs", ActionId::Pane2),
+                ("", "3 Details", ActionId::Pane3),
+                ("", "4 Preview", ActionId::Pane4),
+                ("Space", "Actions", ActionId::Palette),
+                ("?", "Keys", ActionId::Help),
+                ("q", "Quit", ActionId::Quit),
+            ] {
+                let hit = hits
+                    .footer
+                    .iter()
+                    .find(|hit| hit.action == action)
+                    .unwrap_or_else(|| panic!("missing {action:?} at {width} cols"));
+                let line = text
+                    .lines()
+                    .nth(hit.rect.y as usize)
+                    .unwrap_or_else(|| panic!("missing footer row {}", hit.rect.y));
+                let rendered: String = line
+                    .chars()
+                    .skip(hit.rect.x as usize)
+                    .take(hit.rect.width as usize)
+                    .collect();
+                let expected = if key.is_empty() {
+                    label.to_string()
+                } else {
+                    format!("{key} {label}")
+                };
+                assert_eq!(rendered, expected, "{action:?} at {width} cols:\n{line}");
+            }
         }
     }
 
