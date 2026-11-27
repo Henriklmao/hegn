@@ -6,6 +6,7 @@ hegn has four configuration layers:
 | --- | --- | --- |
 | `~/.config/hegn/config.toml` | Global defaults for all VMs and projects | `hegn config init` |
 | `~/.config/hegn/profiles/<harness>.toml` | API keys, files and skills per harness | `hegn config init` |
+| `~/.config/hegn/profiles/configs/<slug>.toml` | Optional user override or extra toolchain config | `hegn vm profiles`, then create it by hand or `$EDITOR` |
 | `<vms_dir>/<vm>/vm.toml` | One VM's harness, resources and runtime policy | `hegn vm create` |
 | `hegn.toml` in a project | Presentation preferences for one project | Optional; edited by hand or `F6` |
 
@@ -166,6 +167,7 @@ harness = "opencode"
 vcpus = 8
 memory_mib = 16384
 extra_packages = ["rustup"]
+profiles = ["rust", "svelte"]  # named toolchains; additive to the harness
 # rootfs_image = "/abs/optional.qcow2"   # omit for a private per-VM copy
 primary = "parser"             # picker name; drives /workspace
 security = "enforce"
@@ -216,6 +218,52 @@ still rejected.
 
 An explicit `rootfs_image` must be absolute, must not contain a comma, and must
 be unique across VMs. Two VMs may not boot from the same writable disk.
+
+### Toolchain configs (`profiles`)
+
+`profiles` is a list of named toolchain configs. They are **additive** to the
+harness profile; the harness remains a separate choice. `hegn vm create
+--profile rust,svelte` and the TUI create form write the same list. Repeating
+the flag appends (`--profile rust --profile ml`); a comma separates several
+slugs. Duplicate slugs, invalid names and harness slugs (`shell`, `opencode`, …)
+are rejected.
+
+Built-ins (in display order):
+
+| Slug | Label | Adds |
+| --- | --- | --- |
+| `rust` | Rust | rustup with an apt `rustc`/`cargo` fallback |
+| `python` | Python / uv | Python packages and the uv installer |
+| `node` | Node / TS | Node.js, npm and `corepack enable` |
+| `svelte` | Svelte | Svelte tooling; requires `node` |
+| `go` | Go | Go with `GOFLAGS=-mod=mod` |
+| `cpp` | C / C++ | Clang, lld, CMake, Ninja, gdb and ccache |
+| `java` | Java / JVM | OpenJDK 21, Maven and Gradle |
+| `ml` | ML / Data | Python, uv and OpenBLAS; no frameworks or torch |
+
+Dependencies are resolved before install, so selecting `svelte` also installs
+`node`. Independent configs keep the order in `profiles`.
+
+Any slug may be extended or added through a private user file:
+
+```toml
+# ~/.config/hegn/profiles/configs/rust.toml
+# Adds to the built-in rust config. Use any new slug (for example "zig")
+# for a config that has no built-in preset.
+version = 1
+packages = ["sccache"]
+[environment]
+RUSTC_WRAPPER = "sccache"
+```
+
+`hegn vm profiles [--json]` lists built-ins, user files, paths and the VMs that
+use each slug. A user override is merged on top of the built-in; packages are
+unioned, environment keys override, and files/skills are appended. If a file or
+skill target already exists, the earlier source wins and the provision log
+records a warning instead of silently replacing the harness payload.
+
+An unknown slug is a hard error that lists the available configs. `vm.toml`
+files written before this feature (without `profiles`) still load unchanged.
 
 Harness and package changes do not rewrite an existing rootfs. Install tools
 inside the guest or run `hegn vm rebuild <name>`.

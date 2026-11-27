@@ -222,8 +222,8 @@ All state paths can be overridden in `config.toml` or by environment variables
 | `vm/rootfs/` | Per-VM disk growth | Extends raw images sparsely and grows qcow2 virtual size in place; `qemu-img` fallback for unsupported layouts |
 | `vm/images/` | Upstream asset pins, streaming download, SHA-256 install/verify | HTTPS only, no credentials in the URL, HTTPS-to-HTTP redirects refused; checksum before rename; no overwrite without `--force` |
 | `agent/launch/` | Configurable agent launch commands and terminal integrations | Commands are validated and run in the guest over SSH for external integrations; the embedded terminal stays on the serial relay; `auto` prefers herdr, then tmux, then the current terminal; tmux/herdr run `hegn attach`, never a host agent |
-| `agent/profile/` | Per-harness profile templates, guest payload materialization, skill sync | Source/target/mode/env validation; config files refreshed every start; skills seeded once into a private per-VM copy; a second sandboxed virtiofsd exports only that copy; sync-back copies regular files and skips symlinks/special files |
-| `agent/provision/` | Harness preset install plans and first-boot script | Preset packages are always unioned; package names validated; only static install commands; waits for DNS, retries apt, emits serial progress stages and verifies the CLI before writing the marker |
+| `agent/profile/` | Per-harness profile templates, named toolchain configs, guest payload materialization, skill sync | Source/target/mode/env validation; harness + `vm.profiles` merge (packages union, env override, target conflicts warn); config files refreshed every start; skills seeded once into a private per-VM copy; a second sandboxed virtiofsd exports only that copy; sync-back copies regular files and skips symlinks/special files |
+| `agent/provision/` | Harness preset install plans, toolchain install stages and first-boot script | Preset packages are always unioned; package names validated; only static install commands; waits for DNS, retries apt, emits serial progress stages (including `toolchains`) and verifies the CLI before writing the markers |
 | `vm/virtiofs/` | virtiofsd argv/process construction | One daemon per exported member; shared directory canonicalized; always sandboxed; `--cache=never` by default; indexed sockets scoped to the VM run dir |
 | `vm/config/` | `vm.toml` model and `VmStore` | Version 2; unknown keys rejected; name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes; one config per `<vms_dir>/<name>` |
 | `vm/manager/` | VM lifecycle, registry, lock, boot plan, membership manifest, session record, snapshots | One lifecycle lock per VM; registry validation and member preflight before spawn; one `--fs` per exported member; always a control lease, data only with guarded networking; every error path kills all daemons; duplicate cross-VM export refused; explicit rootfs images unique |
@@ -480,8 +480,12 @@ checked managed path; deleting a worktree uses `git worktree remove`.
    `profile::ProfileStore::write_templates`, which writes one `0600` template per
    agent harness into `profiles_dir` and never overwrites an existing file.
 2. On start, `profile::prepare_for_start` loads `profiles/<harness>.toml`,
-   validates every package, source, guest target, mode and environment entry,
-   and materializes `<vm>/profile/bundle/`.
+   resolves `vm.profiles` (built-in presets plus `profiles/configs/<slug>.toml`
+   overrides, with `requires` resolved topologically), validates every package,
+   source, guest target, mode and environment entry, and materializes
+   `<vm>/profile/bundle/`. Packages union; environment keys override; files and
+   skills append and keep the earlier source on a target conflict (with a
+   warning).
 3. Configuration files are copied fresh on every start. Skills are seeded only
    when their per-VM copy does not exist; later starts keep the copy so
    guest-created skills survive reboots and can be synced back. A bundle
@@ -498,9 +502,12 @@ checked managed path; deleting a worktree uses `git worktree remove`.
    `/etc/profile.d`. The provisioning oneshot runs it on every boot, before its
    install marker check.
 6. The provisioner grows the root partition/filesystem, waits for guest DNS,
-   retries `apt-get`, and emits `hegn-progress:` JSON lines on the serial
-   console. The TUI/`hegn open` tail the session log and render those stages as
-   a progress bar with a rough ETA.
+   retries `apt-get`, installs the selected toolchain configs (stage
+   `toolchains`, after `packages`), and emits `hegn-progress:` JSON lines on the
+   serial console. The TUI/`hegn open` tail the session log and render those
+   stages as a progress bar with a rough ETA. The package marker hashes the
+   sorted package list **and** config slugs, so changing `profiles` re-provisions
+   even when the apt set is unchanged.
 7. `hegn skills sync` merges new/changed host files into the existing skill
    copy. `hegn skills sync-back` walks the copy and writes changed/new regular
    files to the configured host source, refusing symlinks and special files; it
@@ -916,6 +923,9 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Choose primary | VM screen | `hegn vm primary` |
 | Status | header/sidebar | `hegn vm list`, `hegn vm show` |
 | VM settings | `F5` (`vm.toml`) | `hegn vm config` |
+| Select toolchain configs | create-VM form (`Space` toggles) | `hegn vm create --profile <slug>` |
+| Inspect toolchain configs | VM tools pane (`configs` row) | `hegn vm profiles [--json]` |
+| Edit a toolchain config | edit `profiles/configs/<slug>.toml` | same file; `hegn vm profiles` prints its path |
 | Snapshots | snapshot panel | `hegn snapshot list/create/restore/delete` |
 | Logs | — | `hegn logs list/path/show/prune` (`--vm` on list, path and show) |
 | Security check | modal + insert-mode input | `hegn check` |
@@ -1093,10 +1103,10 @@ can build their own rootfs and point `rootfs_image`/`rootfs_*` at it.
 it. Harness binaries are installed *inside* the guest on first boot by the
 NoCloud provisioner (`src/agent/provision/`): apt packages plus a static per-preset
 installer, retried by a oneshot until `/var/lib/hegn/provisioned` exists. The
-same oneshot re-applies the user's `profiles/<harness>.toml` payload on every
-boot; profile skills live in a per-VM copy (`src/agent/profile/`), never in a
-host mount. The host image is never mutated, and a pre-baked custom rootfs
-remains an explicit opt-in.
+same oneshot re-applies the user's `profiles/<harness>.toml` payload and the
+selected `vm.profiles` toolchain configs on every boot; profile skills live in a
+per-VM copy (`src/agent/profile/`), never in a host mount. The host image is
+never mutated, and a pre-baked custom rootfs remains an explicit opt-in.
 
 ### ADR-002: Import by symlink, never copy
 
@@ -1313,7 +1323,7 @@ src/
   lib.rs         module tree and crate documentation
   shared/        dependency-free fs/process/path/text helpers
   cli/           clap commands, per-command modules, output and resolution
-  config/        schema, defaults, env overrides, validation; form/ editor model
+  config/        schema, defaults, env overrides, validation; presets.rs toolchains; form/ editor model
   project/       discovery, create, import, templates, git helpers
                  registry.rs private membership and validation
                  workspace.rs clone/worktree forks
@@ -1328,7 +1338,7 @@ src/
                  rootfs/ sparse raw/qcow2 growth
                  virtiofs/ hardened virtiofsd process construction
   agent/         launch/ named commands + integrations
-                 profile/ per-harness profiles and skill sync
+                 profile/ per-harness profiles, toolchain configs and skill sync
                  provision/ harness preset installers and first-boot script
   session/       ssh/ per-VM identity, known_hosts, OpenSSH client, title
                  relay/ detached serial relay
