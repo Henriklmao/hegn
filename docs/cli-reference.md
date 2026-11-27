@@ -30,6 +30,8 @@ Run `hegn <command> --help` for the full options of each command.
           [--template PATH] [--vm VM | --solo]
   project import PATH [--name N]   Register an existing directory (symlink, no copy)
           [--vm VM | --solo]
+  project clone URL [--name N]     Clone over HTTPS/SSH into the picker, then scan
+          [--vm VM | --solo] [--strict | --yes]
   project info PROJECT             Show metadata, VM membership and guest path
   project assign PROJECT --vm VM   Assign a project to a VM
           [--read-only]

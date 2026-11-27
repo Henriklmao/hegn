@@ -474,6 +474,51 @@ parent, verifies it with `git worktree list`, and registers a non-exported
 `worktree` that inherits the parent's VM. Deleting a clone removes only the
 checked managed path; deleting a worktree uses `git worktree remove`.
 
+### Project clone
+
+`hegn project clone <URL>` (TUI: the **Clone** tab of the add-project modal,
+opened with `→` and selected with `3`) fetches a repository directly into
+`projects_root`. Only `https://`, `ssh://[user@]host[:port]/path` and
+scp-style `user@host:path` URLs are accepted; `file://`, `http://`, `git://`,
+local paths, leading dashes, whitespace/control characters and inputs over 2048
+bytes are rejected before git runs.
+
+Security model:
+
+1. `plan_clone` derives the picker name from the last URL segment (dropping
+   `.git`) and validates it with the same rules as `project create`. The target
+   must not exist.
+2. `SecurityEngine::inspect("git clone -- <url> <target>")` runs first.
+   `Block` is a hard error. `Warn` carries the inspection to the caller: the CLI
+   prints the findings and continues unless `--strict`; the TUI shows the
+   existing security modal and only starts the job on an explicit `a`.
+3. The clone runs as `git -c core.hooksPath=/dev/null -c core.fsmonitor=false
+   -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false
+   -c protocol.file.allow=never clone --no-recurse-submodules -- <url> <temp>`
+   with `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1` and
+   `GIT_OPTIONAL_LOCKS=0`. No repository hook, LFS smudge filter, fsmonitor or
+   local-file transport is executed.
+4. `<temp>` is a sibling `.clone-<name>-<pid>` inside `projects_root`, so the
+   final `rename` to `<root>/<name>` is atomic on one filesystem. Every failure
+   removes the temporary directory; an interrupted clone never appears as a
+   project.
+5. `scan_repo` reads the finished repository without modifying it and reports
+   git hooks (High), `core.hooksPath`/`core.fsmonitor`/filters (High), external
+   includes, `url.*.insteadOf`, credential helpers and `core.sshCommand`
+   (Medium), escaping/absolute symlinks, `.gitattributes` filters, `.lfsconfig`
+   URLs, package install scripts (Medium), files over 100 MiB and a working tree
+   over 1 GiB (Low), devcontainer/editor tasks and existing `AGENTS.md`/`README.md`
+   (Info). Existing `AGENTS.md` and `README.md` files are never overwritten; a
+   clone creates neither.
+6. The project is registered only after the report is accepted. The TUI report
+   modal keeps on `Esc`/`Enter` (register, then optional assignment) and deletes
+   only this fresh clone on `d`. `--strict` aborts and deletes on a security
+   warning or High findings; `--yes` keeps non-interactively; the two flags
+   conflict. Without a TTY the CLI keeps the clone and prints the report.
+
+The scan is heuristic: findings are hints, not a guarantee, which is why
+deletion is always an explicit action and never automatic.
+
 ### 5.6 Harness profiles and skills
 
 1. `hegn config init` and `hegn doctor --fix` call
@@ -904,8 +949,9 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Capability | TUI | CLI |
 | --- | --- | --- |
 | List projects | dashboard | `hegn projects` |
-| Create project | `c` | `hegn project create` |
-| Import project | `h` / `←` | `hegn project import` |
+| Add project (New) | `→`/`c`, add modal tab 1 | `hegn project create` |
+| Add project (Link) | `h`/`←`, add modal tab 2 | `hegn project import` |
+| Clone project | add modal tab 3 | `hegn project clone` |
 | Delete project | `d` on the dashboard | `hegn project delete` |
 | Restore a kept project | — | `hegn project restore` |
 | Open/attach VM | `Enter` (SSH), embedded terminal (serial) | `hegn open`, `hegn attach` (SSH default; `--serial`) |
