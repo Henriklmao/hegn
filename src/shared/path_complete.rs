@@ -101,7 +101,11 @@ fn common_prefix(items: &[PathBuf]) -> String {
 /// Returns `None` when the binary is unavailable, so callers can show an
 /// "not installed" hint instead of treating it as an error.
 pub fn zoxide_dirs(query: &str, limit: usize) -> Option<Vec<PathBuf>> {
-    let output = Command::new("zoxide").args(["query", "-l"]).output().ok()?;
+    query_zoxide("zoxide", query, limit)
+}
+
+fn query_zoxide(program: &str, query: &str, limit: usize) -> Option<Vec<PathBuf>> {
+    let output = Command::new(program).args(["query", "-l"]).output().ok()?;
     if !output.status.success() {
         return Some(Vec::new());
     }
@@ -231,15 +235,8 @@ mod tests {
 
     #[test]
     fn missing_zoxide_binary_returns_none() {
-        // An empty PATH guarantees `zoxide` cannot be resolved.
-        let old = std::env::var_os("PATH");
-        // Safety: this test only manipulates its own process environment.
-        unsafe { std::env::set_var("PATH", "") };
-        let result = zoxide_dirs("", 8);
-        match old {
-            Some(value) => unsafe { std::env::set_var("PATH", value) },
-            None => unsafe { std::env::remove_var("PATH") },
-        }
-        assert_eq!(result, None);
+        // No PATH mutation: a guaranteed-missing program name keeps this test
+        // safe to run concurrently with git/clone tests that spawn commands.
+        assert_eq!(query_zoxide("/definitely/missing/hegn-zoxide", "", 8), None);
     }
 }
