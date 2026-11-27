@@ -397,31 +397,32 @@ impl App {
     }
 
     fn delete_clone_report(&mut self, modal: CloneReportModal) -> Vec<Effect> {
-        let root = match self.config.projects_root.canonicalize() {
-            Ok(root) => root,
-            Err(err) => {
-                self.show_error("could not delete the clone", err.to_string());
-                return Vec::new();
-            }
-        };
-        let target = match modal.path.canonicalize() {
-            Ok(target) => target,
-            Err(err) => {
-                self.show_error("could not delete the clone", err.to_string());
-                return Vec::new();
-            }
-        };
-        if target.parent() != Some(root.as_path()) {
+        let root = self.config.projects_root.clone();
+        if modal.path.parent() != Some(root.as_path()) {
             self.show_error(
                 "could not delete the clone",
                 format!(
                     "{} is not a direct child of the projects root",
-                    target.display()
+                    modal.path.display()
                 ),
             );
             return Vec::new();
         }
-        match std::fs::remove_dir_all(&target) {
+        match std::fs::symlink_metadata(&modal.path) {
+            Ok(metadata) if metadata.file_type().is_dir() => {}
+            Ok(_) => {
+                self.show_error(
+                    "could not delete the clone",
+                    format!("{} is not a directory", modal.path.display()),
+                );
+                return Vec::new();
+            }
+            Err(err) => {
+                self.show_error("could not delete the clone", err.to_string());
+                return Vec::new();
+            }
+        }
+        match std::fs::remove_dir_all(&modal.path) {
             Ok(()) => {
                 self.toast(format!("deleted clone {}", modal.name), ToastLevel::Warn);
             }
