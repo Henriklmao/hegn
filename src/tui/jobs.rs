@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::agent::provision::{ProvisionEvent, ProvisionPlan, ProvisionWatcher};
 use crate::config::{Config, Harness};
 use crate::project::{
-    self, ProjectKind, ProjectRegistry, assign_project_detailed, unassign_project,
+    self, ClonePlan, ProjectKind, ProjectRegistry, assign_project_detailed, unassign_project,
 };
 use crate::project::{ForkMode, WorkspaceService};
 use crate::tui::app::ToastLevel;
@@ -42,6 +42,28 @@ pub(super) fn spawn_scan(config: Config, tx: mpsc::Sender<ScanMessage>) {
     if let Err(err) = spawned {
         let _ = tx.send(ScanMessage::Error(format!(
             "could not start project scanner: {err}"
+        )));
+    }
+}
+
+pub(super) fn spawn_clone(plan: ClonePlan, tx: mpsc::Sender<ScanMessage>) {
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-clone".into())
+        .spawn(move || match project::execute_clone(&plan) {
+            Ok(outcome) => {
+                let _ = thread_tx.send(ScanMessage::CloneReady {
+                    path: outcome.path,
+                    report: outcome.report,
+                });
+            }
+            Err(err) => {
+                let _ = thread_tx.send(ScanMessage::CloneFailed(format!("{err:#}")));
+            }
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::CloneFailed(format!(
+            "could not start the clone worker: {err}"
         )));
     }
 }

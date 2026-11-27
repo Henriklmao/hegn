@@ -83,6 +83,7 @@ impl App {
             Some(Modal::DeleteVm(modal)) => Some(modal.scroll),
             Some(Modal::DeleteProject(modal)) => Some(modal.scroll),
             Some(Modal::DetachProject(modal)) => Some(modal.scroll),
+            Some(Modal::CloneReport(modal)) => Some(modal.scroll),
             Some(Modal::Error { scroll, .. }) => Some(*scroll),
             _ => None,
         }
@@ -97,6 +98,7 @@ impl App {
             Some(Modal::DeleteVm(modal)) => modal.scroll = offset,
             Some(Modal::DeleteProject(modal)) => modal.scroll = offset,
             Some(Modal::DetachProject(modal)) => modal.scroll = offset,
+            Some(Modal::CloneReport(modal)) => modal.scroll = offset,
             Some(Modal::Error { scroll, .. }) => *scroll = offset,
             _ => {}
         }

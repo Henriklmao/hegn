@@ -29,13 +29,11 @@ impl App {
         match action {
             ActionId::Open => self.open_selected(),
             ActionId::Create => {
-                self.modal = Some(Modal::CreateProject(CreateProjectForm::new(
-                    self.config.harness,
-                )));
+                self.open_add_project(AddTab::New);
                 Vec::new()
             }
             ActionId::Import => {
-                self.modal = Some(Modal::ImportProject(ImportProjectForm::new()));
+                self.open_add_project(AddTab::Link);
                 Vec::new()
             }
             ActionId::Confirm => match &self.modal {
@@ -61,6 +59,7 @@ impl App {
                             | Modal::ForkWorkspace(_)
                             | Modal::AssignProject(_)
                             | Modal::ProjectConfig(_)
+                            | Modal::AddProject(_)
                     )
                 ) {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -72,8 +71,7 @@ impl App {
                 if matches!(
                     self.modal,
                     Some(
-                        Modal::CreateProject(_)
-                            | Modal::ImportProject(_)
+                        Modal::AddProject(_)
                             | Modal::CreateVm(_)
                             | Modal::ForkWorkspace(_)
                             | Modal::AssignProject(_)
@@ -84,22 +82,70 @@ impl App {
                     Vec::new()
                 }
             }
-            ActionId::SubmitCreate => match self.modal.take() {
-                Some(Modal::CreateProject(form)) => self.submit_create_project(form),
+            ActionId::SubmitAdd => match self.modal.take() {
+                Some(Modal::AddProject(form)) => self.submit_add_project(form),
                 Some(other) => {
                     self.modal = Some(other);
                     Vec::new()
                 }
                 None => Vec::new(),
             },
-            ActionId::SubmitImport => match self.modal.take() {
-                Some(Modal::ImportProject(form)) => self.submit_import_project(form),
-                Some(other) => {
-                    self.modal = Some(other);
+            ActionId::AddTabNew => {
+                if let Some(Modal::AddProject(form)) = self.modal.as_mut() {
+                    form.set_tab(AddTab::New);
+                }
+                Vec::new()
+            }
+            ActionId::AddTabLink => {
+                if let Some(Modal::AddProject(form)) = self.modal.as_mut() {
+                    form.set_tab(AddTab::Link);
+                }
+                Vec::new()
+            }
+            ActionId::AddTabClone => {
+                if let Some(Modal::AddProject(form)) = self.modal.as_mut() {
+                    form.set_tab(AddTab::Clone);
+                }
+                Vec::new()
+            }
+            ActionId::CloneDelete => {
+                if let Some(Modal::CloneReport(modal)) = self.modal.take() {
+                    self.handle_clone_report_key(
+                        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                        modal,
+                    )
+                } else {
                     Vec::new()
                 }
-                None => Vec::new(),
-            },
+            }
+            ActionId::CloneKeep => {
+                if let Some(Modal::CloneReport(modal)) = self.modal.take() {
+                    self.handle_clone_report_key(
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        modal,
+                    )
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CompletePath => {
+                if let Some(Modal::AddProject(mut form)) = self.modal.take() {
+                    if form.focus == AddFocus::Path {
+                        self.complete_add_path(&mut form);
+                    }
+                    self.modal = Some(Modal::AddProject(form));
+                }
+                Vec::new()
+            }
+            ActionId::Zoxide => {
+                if let Some(Modal::AddProject(mut form)) = self.modal.take() {
+                    if form.focus == AddFocus::Path {
+                        self.toggle_zoxide(&mut form);
+                    }
+                    self.modal = Some(Modal::AddProject(form));
+                }
+                Vec::new()
+            }
             ActionId::SubmitVm => match self.modal.take() {
                 Some(Modal::CreateVm(form)) => self.submit_create_vm(form),
                 Some(other) => {
@@ -409,13 +455,13 @@ mod tests {
     }
 
     #[test]
-    fn footer_create_action_submits_without_discarding_input() {
+    fn footer_add_action_submits_without_discarding_input() {
         let (_dir, mut app) = test_app();
         app.handle_key(key(KeyCode::Char('c')));
         for c in "from-footer".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
-        app.handle_action(ActionId::SubmitCreate);
+        app.handle_action(ActionId::SubmitAdd);
         assert!(app.modal.is_none(), "{:?}", app.modal);
         assert!(app.config.projects_root.join("from-footer").is_dir());
     }

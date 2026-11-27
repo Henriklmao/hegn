@@ -134,6 +134,23 @@ hegn project create my-app --vm dev
 hegn
 ```
 
+Add an existing project in one of three ways:
+
+```bash
+# New: create a seeded directory, git repository, AGENTS.md and README
+hegn project create my-app --vm dev
+
+# Link: keep the project where it is and add a symlink to the picker
+hegn project import ~/code/existing --vm dev
+
+# Clone: fetch over HTTPS or SSH into ~/Projects/hegn, then scan it
+hegn project clone https://github.com/example/project.git --vm dev
+```
+
+In the TUI, press `→` (or `c` for New and `h` for Link) to open the unified
+add-project modal. The Clone tab disables hooks, LFS smudging and local protocol
+access, scans the result and shows a report with an explicit Delete action.
+
 From the command line, the same steps look like this:
 
 ```bash

@@ -24,9 +24,9 @@ use crate::session::ssh::{SshIdentity, SshTarget, TitleGuard};
 use crate::tui::App;
 use crate::tui::app::{Effect, ToastLevel};
 use crate::tui::jobs::{
-    spawn_apply_vm, spawn_assign_project, spawn_attach_vm, spawn_create_vm, spawn_delete_vm,
-    spawn_fork_workspace, spawn_image_download, spawn_scan, spawn_set_primary, spawn_start_vm,
-    spawn_stop_vm, spawn_unassign_project,
+    spawn_apply_vm, spawn_assign_project, spawn_attach_vm, spawn_clone, spawn_create_vm,
+    spawn_delete_vm, spawn_fork_workspace, spawn_image_download, spawn_scan, spawn_set_primary,
+    spawn_start_vm, spawn_stop_vm, spawn_unassign_project,
 };
 use crate::tui::launch::launch_agent;
 use crate::tui::messages::ScanMessage;
@@ -450,6 +450,10 @@ pub(super) fn handle_effects(
             Effect::ForkWorkspace { parent, name, mode } => {
                 app.toast(format!("forking {parent}…"), ToastLevel::Info);
                 spawn_fork_workspace(app.config.clone(), parent, name, mode, scan_tx.clone());
+            }
+            Effect::CloneProject(plan) => {
+                app.toast(format!("cloning {}…", plan.url), ToastLevel::Info);
+                spawn_clone(plan, scan_tx.clone());
             }
             Effect::LaunchAgent { spec, vm, project } => {
                 launch_agent(terminal, app, spec, vm, project)?;

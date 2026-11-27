@@ -46,6 +46,12 @@ pub(super) enum ScanMessage {
         report: DoctorReport,
         note: Option<String>,
     },
+    /// A background clone finished and its repository scan is ready.
+    CloneReady {
+        path: std::path::PathBuf,
+        report: project::RepoReport,
+    },
+    CloneFailed(String),
     /// Byte progress for an in-flight image download.
     DownloadProgress(crate::vm::images::DownloadProgress),
     /// Live first-boot harness provisioning progress.
@@ -145,9 +151,14 @@ mod tests {
             ScanMessage::Provision(ProvisionProgress::new(&plan)),
             ScanMessage::ProvisionReady,
             ScanMessage::ProvisionFailed("no network".into()),
+            ScanMessage::CloneReady {
+                path: PathBuf::from("/projects/demo"),
+                report: project::RepoReport::default(),
+            },
+            ScanMessage::CloneFailed("git clone failed".into()),
             ScanMessage::Error("scan failed".into()),
         ];
-        assert_eq!(messages.len(), 14);
+        assert_eq!(messages.len(), 16);
 
         if let ScanMessage::Started {
             console,
@@ -179,7 +190,9 @@ mod tests {
             matches!(&messages[10], ScanMessage::Provision(_)),
             matches!(&messages[11], ScanMessage::ProvisionReady),
             matches!(&messages[12], ScanMessage::ProvisionFailed(_)),
-            matches!(&messages[13], ScanMessage::Error(_)),
+            matches!(&messages[13], ScanMessage::CloneReady { .. }),
+            matches!(&messages[14], ScanMessage::CloneFailed(_)),
+            matches!(&messages[15], ScanMessage::Error(_)),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }
