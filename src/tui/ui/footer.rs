@@ -20,7 +20,11 @@ pub(crate) const FOOTER_GLOBAL_ONLY_WIDTH: u16 = 50;
 
 /// Height reserved for the footer at `width`.
 pub(crate) fn footer_height(width: u16) -> u16 {
-    if width < FOOTER_WRAP_WIDTH { 2 } else { 1 }
+    if (FOOTER_GLOBAL_ONLY_WIDTH..FOOTER_WRAP_WIDTH).contains(&width) {
+        2
+    } else {
+        1
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +207,7 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
             .collect();
         let total: u16 = widths.iter().sum();
         let mut gx = (area.x + area.width).saturating_sub(total).max(x + 1);
+        let global_start = gx;
         for (key, label, action) in globals {
             push_chip(
                 frame,
@@ -219,6 +224,9 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
             );
         }
         let mut spans = tab_spans;
+        if global_start > x {
+            spans.push(Span::raw(" ".repeat((global_start - x) as usize)));
+        }
         spans.extend(global_spans);
         frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
@@ -309,12 +317,50 @@ mod tests {
     }
 
     #[test]
+    fn global_footer_hits_line_up_with_the_rendered_chips() {
+        let (_dir, app) = app();
+        let (text, hits) = render_sized(&app, 120, 24);
+        for (key, label, action) in [
+            ("Space", "Actions", ActionId::Palette),
+            ("?", "Keys", ActionId::Help),
+            ("q", "Quit", ActionId::Quit),
+        ] {
+            let hit = hits
+                .footer
+                .iter()
+                .find(|hit| hit.action == action)
+                .unwrap_or_else(|| panic!("missing {action:?} hit"));
+            let line = text
+                .lines()
+                .nth(hit.rect.y as usize)
+                .unwrap_or_else(|| panic!("missing footer row {}", hit.rect.y));
+            let rendered: String = line
+                .chars()
+                .skip(hit.rect.x as usize)
+                .take(hit.rect.width as usize)
+                .collect();
+            assert_eq!(
+                rendered,
+                format!(" <{key}> {label} "),
+                "{action:?} hit does not match the rendered chip:\n{line}"
+            );
+        }
+    }
+
+    #[test]
     fn footer_stays_one_line_at_one_hundred_twenty_columns() {
         let (_dir, app) = app();
         let (_, hits) = render_sized(&app, 120, 40);
         let rows: std::collections::BTreeSet<u16> =
             hits.footer.iter().map(|hit| hit.rect.y).collect();
         assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn footer_height_follows_the_rendered_rows() {
+        assert_eq!(super::footer_height(44), 1, "global-only rows fit one line");
+        assert_eq!(super::footer_height(60), 2, "tabs and globals wrap");
+        assert_eq!(super::footer_height(120), 1);
     }
 
     #[test]
