@@ -109,21 +109,38 @@ pub(crate) fn footer_buttons(app: &App) -> Vec<FooterDef> {
                 action: ActionId::Deny,
             },
         ],
-        Some(Modal::CreateProject(_)) => vec![
+        Some(Modal::AddProject(_)) => vec![
             FooterDef {
                 key: "Tab",
                 label: "Next field",
                 action: ActionId::NextField,
             },
             FooterDef {
+                key: "1/2/3",
+                label: "Tabs",
+                action: ActionId::NextField,
+            },
+            FooterDef {
                 key: "Enter",
-                label: "Create",
-                action: ActionId::SubmitCreate,
+                label: "Add",
+                action: ActionId::SubmitAdd,
             },
             FooterDef {
                 key: "Esc",
                 label: "Cancel",
                 action: ActionId::Close,
+            },
+        ],
+        Some(Modal::CloneReport(_)) => vec![
+            FooterDef {
+                key: "d",
+                label: "Delete clone",
+                action: ActionId::CloneDelete,
+            },
+            FooterDef {
+                key: "Esc/Enter",
+                label: "Keep",
+                action: ActionId::CloneKeep,
             },
         ],
         Some(Modal::CreateVm(_)) => vec![
@@ -136,23 +153,6 @@ pub(crate) fn footer_buttons(app: &App) -> Vec<FooterDef> {
                 key: "Enter",
                 label: "Create VM",
                 action: ActionId::SubmitVm,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Close,
-            },
-        ],
-        Some(Modal::ImportProject(_)) => vec![
-            FooterDef {
-                key: "Tab",
-                label: "Next field",
-                action: ActionId::NextField,
-            },
-            FooterDef {
-                key: "Enter",
-                label: "Import",
-                action: ActionId::SubmitImport,
             },
             FooterDef {
                 key: "Esc",

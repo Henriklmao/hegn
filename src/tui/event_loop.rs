@@ -173,6 +173,8 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                 app.clear_download_progress();
                 app.show_doctor(report, note);
             }
+            Ok(ScanMessage::CloneReady { path, report }) => app.finish_clone(path, report),
+            Ok(ScanMessage::CloneFailed(err)) => app.fail_clone(err),
             Ok(ScanMessage::DownloadProgress(progress)) => app.set_download_progress(progress),
             Ok(ScanMessage::Provision(progress)) => {
                 app.set_provision_progress(progress);

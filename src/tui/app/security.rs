@@ -18,6 +18,9 @@ impl App {
         key: KeyEvent,
         prompt: SecurityPrompt,
     ) -> Vec<Effect> {
+        if self.pending_clone.is_some() {
+            return self.handle_clone_security_key(key, prompt);
+        }
         match key.code {
             // Allowing a flagged command is destructive; Enter deliberately
             // falls through to the catch-all and leaves the prompt open.
@@ -54,6 +57,52 @@ impl App {
             }
             KeyCode::Char('d') | KeyCode::Esc => {
                 self.toast("command blocked", ToastLevel::Warn);
+                Vec::new()
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                self.modal = Some(Modal::Security(prompt));
+                self.scroll_modal(1);
+                Vec::new()
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                self.modal = Some(Modal::Security(prompt));
+                self.scroll_modal(-1);
+                Vec::new()
+            }
+            KeyCode::PageDown => {
+                self.modal = Some(Modal::Security(prompt));
+                self.scroll_modal_page(1);
+                Vec::new()
+            }
+            KeyCode::PageUp => {
+                self.modal = Some(Modal::Security(prompt));
+                self.scroll_modal_page(-1);
+                Vec::new()
+            }
+            _ => {
+                self.modal = Some(Modal::Security(prompt));
+                Vec::new()
+            }
+        }
+    }
+
+    /// Security prompt for a clone that tirith rated `Warn`.
+    ///
+    /// Allowing starts the clone worker; denying clears the pending plan. There
+    /// is no checkpoint: the clone has not created a repository yet.
+    fn handle_clone_security_key(&mut self, key: KeyEvent, prompt: SecurityPrompt) -> Vec<Effect> {
+        match key.code {
+            KeyCode::Char('a') | KeyCode::Char('c') => {
+                let Some((plan, mut form)) = self.pending_clone.take() else {
+                    return Vec::new();
+                };
+                form.busy = Some("clone".into());
+                self.modal = Some(Modal::AddProject(form));
+                vec![Effect::CloneProject(plan)]
+            }
+            KeyCode::Char('d') | KeyCode::Esc => {
+                self.pending_clone = None;
+                self.toast("clone cancelled", ToastLevel::Warn);
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {

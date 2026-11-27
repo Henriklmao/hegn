@@ -16,7 +16,7 @@ pub use crate::config::form::{ConfigForm, ConfigKind};
 use crate::config::{Config, Harness};
 use crate::diagnostics::doctor::DoctorReport;
 use crate::project::ForkMode;
-use crate::project::{GitSummary, Project, ProjectEntry, ProjectMeta};
+use crate::project::{GitSummary, Project, ProjectEntry, ProjectMeta, RepoReport};
 use crate::security::{Inspection, SecurityEngine};
 use crate::session::console::TerminalConsole;
 use crate::session::snapshot::SnapshotMeta;
@@ -243,6 +243,8 @@ pub enum Effect {
         project: PathBuf,
         delete_files: bool,
     },
+    /// Clone and scan a repository in a background worker.
+    CloneProject(crate::project::ClonePlan),
     RefreshVms,
 }
 
@@ -400,8 +402,7 @@ pub enum ActionId {
     Confirm,
     Cancel,
     NextField,
-    SubmitCreate,
-    SubmitImport,
+    SubmitAdd,
     SubmitVm,
     SubmitAssign,
     SubmitFork,
@@ -451,6 +452,13 @@ pub enum ActionId {
     ToggleForkMode,
     ToggleReadOnly,
     SaveConfig,
+    AddTabNew,
+    AddTabLink,
+    AddTabClone,
+    CloneDelete,
+    CloneKeep,
+    CompletePath,
+    Zoxide,
     Close,
 }
 
@@ -514,104 +522,187 @@ pub const PACKAGE_CHOICES: [&str; 10] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateFocus {
-    Name,
-    Harness,
-    Packages,
-    Create,
+pub enum AddTab {
+    New,
+    Link,
+    Clone,
 }
 
-#[derive(Debug, Clone)]
-pub struct CreateProjectForm {
-    pub name: String,
-    pub harness: Harness,
-    pub focus: CreateFocus,
-    pub packages: Vec<PackageOption>,
-    pub package_cursor: usize,
-    pub error: Option<String>,
-}
+impl AddTab {
+    pub const ALL: [Self; 3] = [Self::New, Self::Link, Self::Clone];
 
-impl CreateProjectForm {
-    pub fn new(default_harness: Harness) -> Self {
-        Self {
-            name: String::new(),
-            harness: default_harness,
-            focus: CreateFocus::Name,
-            // The harness preset always provides its own runtime and base
-            // tools; these are additive convenience packages.
-            packages: PACKAGE_CHOICES
-                .iter()
-                .map(|name| PackageOption {
-                    name,
-                    selected: false,
-                })
-                .collect(),
-            package_cursor: 0,
-            error: None,
+    pub fn number(self) -> u8 {
+        match self {
+            Self::New => 1,
+            Self::Link => 2,
+            Self::Clone => 3,
         }
     }
 
-    pub fn selected_packages(&self) -> Vec<String> {
-        self.packages
-            .iter()
-            .filter(|p| p.selected)
-            .map(|p| p.name.to_string())
-            .collect()
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Link => "Link",
+            Self::Clone => "Clone",
+        }
     }
 
-    pub(super) fn cycle_focus(&mut self, backwards: bool) {
-        let order = [
-            CreateFocus::Name,
-            CreateFocus::Harness,
-            CreateFocus::Packages,
-            CreateFocus::Create,
-        ];
-        let current = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        let next = if backwards {
-            (current + order.len() - 1) % order.len()
-        } else {
-            (current + 1) % order.len()
-        };
-        self.focus = order[next];
+    pub fn next(self) -> Self {
+        match self {
+            Self::New => Self::Link,
+            Self::Link => Self::Clone,
+            Self::Clone => Self::New,
+        }
+    }
+
+    pub fn previous(self) -> Self {
+        match self {
+            Self::New => Self::Clone,
+            Self::Link => Self::New,
+            Self::Clone => Self::Link,
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportFocus {
-    Path,
+pub enum AddFocus {
     Name,
+    Path,
+    Url,
+    Vm,
+    Submit,
 }
 
 #[derive(Debug, Clone)]
-pub struct ImportProjectForm {
-    pub path: String,
+pub struct AddProjectForm {
+    pub tab: AddTab,
+    pub focus: AddFocus,
     pub name: String,
-    pub focus: ImportFocus,
+    /// Auto-derived names stop updating as soon as the user edits the name.
+    pub name_touched: bool,
+    pub path: String,
+    pub url: String,
+    pub vm: Option<String>,
+    pub suggestions: Vec<PathBuf>,
+    pub suggestion_cursor: Option<usize>,
+    pub zoxide_mode: bool,
+    /// `Some("clone")` or `Some("scan")` while a worker runs.
+    pub busy: Option<String>,
+    pub report: Option<RepoReport>,
     pub error: Option<String>,
 }
 
-impl ImportProjectForm {
-    pub fn new() -> Self {
+impl AddProjectForm {
+    pub fn new(tab: AddTab) -> Self {
+        let focus = match tab {
+            AddTab::New => AddFocus::Name,
+            AddTab::Link => AddFocus::Path,
+            AddTab::Clone => AddFocus::Url,
+        };
         Self {
-            path: String::new(),
+            tab,
+            focus,
             name: String::new(),
-            focus: ImportFocus::Path,
+            name_touched: false,
+            path: String::new(),
+            url: String::new(),
+            vm: None,
+            suggestions: Vec::new(),
+            suggestion_cursor: None,
+            zoxide_mode: false,
+            busy: None,
+            report: None,
             error: None,
         }
     }
 
-    pub(super) fn cycle_focus(&mut self) {
-        self.focus = match self.focus {
-            ImportFocus::Path => ImportFocus::Name,
-            ImportFocus::Name => ImportFocus::Path,
+    pub fn fields(&self) -> &'static [AddFocus] {
+        match self.tab {
+            AddTab::New => &[AddFocus::Name, AddFocus::Vm, AddFocus::Submit],
+            AddTab::Link => &[
+                AddFocus::Path,
+                AddFocus::Name,
+                AddFocus::Vm,
+                AddFocus::Submit,
+            ],
+            AddTab::Clone => &[
+                AddFocus::Url,
+                AddFocus::Name,
+                AddFocus::Vm,
+                AddFocus::Submit,
+            ],
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: AddTab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.focus = self.fields()[0];
+        self.suggestions.clear();
+        self.suggestion_cursor = None;
+        self.zoxide_mode = false;
+        self.error = None;
+    }
+
+    pub fn cycle_tab(&mut self, backwards: bool) {
+        self.set_tab(if backwards {
+            self.tab.previous()
+        } else {
+            self.tab.next()
+        });
+    }
+
+    pub fn cycle_focus(&mut self, backwards: bool) {
+        let fields = self.fields();
+        let current = fields
+            .iter()
+            .position(|field| *field == self.focus)
+            .unwrap_or(0);
+        let next = if backwards {
+            (current + fields.len() - 1) % fields.len()
+        } else {
+            (current + 1) % fields.len()
         };
+        self.focus = fields[next];
+        if self.focus != AddFocus::Vm {
+            self.suggestions.clear();
+            self.suggestion_cursor = None;
+        }
+    }
+
+    pub fn suggestions_open(&self) -> bool {
+        !self.suggestions.is_empty() && self.suggestion_cursor.is_some()
+    }
+
+    pub fn move_suggestion(&mut self, delta: isize) {
+        if self.suggestions.is_empty() {
+            return;
+        }
+        let current = self.suggestion_cursor.unwrap_or(0);
+        let len = self.suggestions.len() as isize;
+        self.suggestion_cursor = Some((current as isize + delta).rem_euclid(len) as usize);
+    }
+
+    pub fn selected_suggestion(&self) -> Option<PathBuf> {
+        let index = self.suggestion_cursor?;
+        self.suggestions.get(index).cloned()
+    }
+
+    pub fn clear_suggestions(&mut self) {
+        self.suggestions.clear();
+        self.suggestion_cursor = None;
     }
 }
 
-impl Default for ImportProjectForm {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug, Clone)]
+pub struct CloneReportModal {
+    pub name: String,
+    pub path: PathBuf,
+    pub vm: Option<String>,
+    pub report: RepoReport,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -938,8 +1029,8 @@ impl HelpState {
 
 #[derive(Debug, Clone)]
 pub enum Modal {
-    CreateProject(CreateProjectForm),
-    ImportProject(ImportProjectForm),
+    AddProject(AddProjectForm),
+    CloneReport(CloneReportModal),
     Doctor(DoctorModal),
     Security(SecurityPrompt),
     Confirm(ConfirmPrompt),
@@ -1056,6 +1147,10 @@ pub struct App {
     pub viewport: (u16, u16),
     pub tick: u64,
     pub(super) security_engine: SecurityEngine,
+    /// Plan and form waiting for the security prompt to allow a clone.
+    pub(super) pending_clone: Option<(crate::project::ClonePlan, AddProjectForm)>,
+    /// Cached zoxide database: outer `None` means not queried yet.
+    pub(super) zoxide_cache: Option<Option<Vec<PathBuf>>>,
     pub(super) last_click: Option<(Instant, PathBuf)>,
 }
 
@@ -1086,24 +1181,34 @@ mod tests {
     }
 
     #[test]
-    fn create_form_focus_cycles_and_only_selected_packages_are_returned() {
-        let mut form = CreateProjectForm::new(Harness::Shell);
-        assert_eq!(form.focus, CreateFocus::Name);
+    fn add_project_tabs_and_focus_follow_the_selected_variant() {
+        let mut form = AddProjectForm::new(AddTab::New);
+        assert_eq!(
+            form.fields(),
+            [AddFocus::Name, AddFocus::Vm, AddFocus::Submit]
+        );
         form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Harness);
+        assert_eq!(form.focus, AddFocus::Vm);
         form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Packages);
+        assert_eq!(form.focus, AddFocus::Submit);
         form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Create);
-        form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Name, "forward cycles wrap");
-        form.cycle_focus(true);
-        assert_eq!(form.focus, CreateFocus::Create, "backward cycles wrap");
-
-        assert!(form.selected_packages().is_empty());
-        form.packages[2].selected = true;
-        form.packages[5].selected = true;
-        assert_eq!(form.selected_packages(), vec!["python3", "fd-find"]);
+        assert_eq!(form.focus, AddFocus::Name, "forward cycles wrap");
+        form.set_tab(AddTab::Link);
+        assert_eq!(
+            form.fields(),
+            [
+                AddFocus::Path,
+                AddFocus::Name,
+                AddFocus::Vm,
+                AddFocus::Submit
+            ]
+        );
+        form.set_tab(AddTab::Clone);
+        assert_eq!(form.focus, AddFocus::Url);
+        form.cycle_tab(false);
+        assert_eq!(form.tab, AddTab::New);
+        form.cycle_tab(true);
+        assert_eq!(form.tab, AddTab::Clone);
     }
 
     #[test]
@@ -1126,14 +1231,7 @@ mod tests {
     }
 
     #[test]
-    fn import_and_project_config_forms_cycle_their_focus() {
-        let mut import = ImportProjectForm::new();
-        assert_eq!(import.focus, ImportFocus::Path);
-        import.cycle_focus();
-        assert_eq!(import.focus, ImportFocus::Name);
-        import.cycle_focus();
-        assert_eq!(import.focus, ImportFocus::Path);
-
+    fn project_config_form_cycles_its_focus() {
         let mut config =
             ProjectConfigForm::new(PathBuf::from("/projects/demo"), &ProjectMeta::default());
         assert_eq!(config.row, 0);
