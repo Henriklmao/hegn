@@ -183,11 +183,11 @@ integration = "herdr"
 auto_start = true
 ```
 
-`F6` in the project screen edits the same three values. Use `←`/`→` to cycle a
+Project settings in the action palette (`Space`) edit the same three values. Use `←`/`→` to cycle a
 value and `↑`/`↓` to select a row. `Enter` saves, and `r` saves and launches the
 command right away. Choose `tmux` or `herdr` here to open an agent in a terminal
 multiplexer. `auto` keeps the default that depends on the host. Harness and
-package choices belong to the VM and are edited with `F5` or
+package choices belong to the VM and are edited with `e` or
 `hegn vm config <vm> --edit`.
 
 TUI auto-launch waits for the first-boot provisioner. The agent is installed

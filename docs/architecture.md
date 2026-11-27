@@ -611,7 +611,7 @@ for `/proc/<pid>/cmdline` verification.
 
 The TUI opens the doctor modal on the first launch when automatic setup is
 available or a required check fails, and from `App::fail_start` (VM
-start/attach failure). `F3` opens it manually.
+start/attach failure). The palette entry “Run doctor” opens it manually.
 `d` triggers a background download through `Effect::DownloadImages`; `r`
 re-runs the checks. The worker streams `images::DownloadProgress` values over
 the scan channel (throttled to 256 KiB), which `App::set_download_progress`
@@ -676,7 +676,7 @@ These are product requirements, not implementation details.
     hegn's own session logs are pruned; the active log is protected.
 12. **Direct input is visible.** `NORMAL` / `INSERT` and `INPUT DIRECT` labels
     are mandatory. The project terminal opens in normal mode and forwards
-    nothing; insert mode is inspected by `tirith-core`; `F2` and `hegn attach`
+    nothing; insert mode is inspected by `tirith-core`; the palette’s external-attach entry and `hegn attach`
     hand the terminal directly to the guest (SSH or serial) as a deliberate
     user action.
 13. **Images are pinned, not trusted blindly.** HTTPS URL + SHA-256; unverified
@@ -824,10 +824,15 @@ and `root_device`; the official qcow2 image uses `/dev/vda1`.
   and footer hit rectangles. Its submodules cover actions, state, modals, keys,
   mouse, config, project, snapshots, launch, doctor, security, provisioning and
   the terminal.
-- `src/tui/ui/mod.rs` is a pure renderer, split into `screens/` and `modals/`.
-  It returns hit rectangles for footer buttons, project/VM/snapshot rows, and
-  the settings modal's rows and `‹ ›` steppers; mouse handling lives in
-  `src/tui/app/`.
+- `src/tui/ui/mod.rs` is a pure renderer, split into `screens/`, `modals/`
+  and `widgets/`. It returns hit rectangles for footer tabs, hint chips,
+  project/VM/snapshot rows, dashboard panes and the settings modal's rows and
+  `‹ ›` steppers; mouse handling lives in `src/tui/app/`.
+- `src/tui/ui/header.rs` draws the single breadcrumb/status line,
+  `src/tui/ui/footer.rs` the adaptive pane tabs plus `Space`/`?`/`q`, and
+  `src/tui/ui/widgets/hints.rs` the clickable chips that each pane defines next
+  to its renderer. `widgets/modal.rs` supplies the shared modal chrome, fields
+  with their hint directly underneath, and one bottom hint line.
 - `src/config/form/` owns settings-modal navigation, inline editing, validation
   and the save (`state.rs`, `edit.rs`, `persist.rs`, `rows.rs`, `parse.rs`). It
   edits a working copy and only writes on `Ctrl-S` (`config::save_to` for
@@ -846,7 +851,7 @@ and `root_device`; the official qcow2 image uses `/dev/vda1`.
 
 Modals: create VM, edit VM, assign project, fork workspace, detach project,
 delete VM, create project, import project, doctor, security prompt, confirm,
-delete project, help and error. Every footer button and every keybinding hint
+delete project, help and error. Every hint chip and every keybinding hint
 drawn inside a modal has an `ActionId` and is clicked through the same
 `handle_action` path as its keybinding. Both invert their colors while
 `MouseEventKind::Moved` reports the pointer inside their rectangle. Destructive
@@ -862,9 +867,12 @@ recorded in the persisted hidden-project list; an import symlink is removed);
 drops the project from the in-memory dashboard immediately, and reloads the
 persisted state so the next scan does not re-add a kept directory.
 
-The help modal filters its keybinding sections with a case-insensitive query
-entered after `/`; section titles, keys and descriptions all match, and every
-whitespace-separated term must occur.
+The help modal is grouped by context (Dashboard, Project screen, VM screen,
+Dialogs, Global). One row carries the key, the mouse gesture, the action and the
+CLI equivalent. A case-insensitive query entered after `/` filters every column,
+empty sections disappear, and narrow terminals drop the CLI column below 72
+columns and the mouse column below 56. There are no duplicate Project/Projects
+sections and no function-key rows.
 
 Modals are responsive. `centered` grows small dialogs to the available width
 and height, the help key/description table and the settings label/value rows
@@ -875,30 +883,43 @@ and drags into offset changes, and the thumb inverts while hovered or dragged.
 Long lines are ellipsized by `fit_line` rather than wrapped, so one logical line
 is always one row and the scrollbar offset stays exact.
 
-The dashboard is a project picker plus a compact preview. Each project row shows
-its VM badge (or `unassigned`). Entering a project does not boot a VM; it opens
-the project screen with a folder-style title bar, the project path, VM state and
-four numbered sections: `1` VM, `2` snapshots, `3` health, `4` git. The VM
-section shows the tool profile, mount path and sibling projects. `v` opens the
-VM screen with `1` projects (assign/detach/set primary), `2` snapshots, `3`
-tools and `4` health.
+The header is one line: a breadcrumb (`hegn ▸ project ▸ VM`) on the left and
+the VM state plus backend on the right. Below 60 columns the breadcrumb is
+ellipsized, below 40 columns the status disappears. The footer is one line with
+four clickable pane tabs on the left and `Space` (action palette), `?` (help)
+and `q` (quit/back) on the right. It wraps onto two rows below 70 columns and
+keeps only the three global actions below 50. There is no second hint row and no
+twelve-button bar.
 
-The terminal starts as a one-line strip. `i`, `Enter` or a click opens it on the
-right at 55%; pressing a section number expands that section on the left and
-shrinks the terminal to 30%. All four sections remain visible in that view: the
-focused one takes the remaining height and the others collapse to a tab-sized
-header plus one content row. Refocusing the terminal restores 55%. `Esc` in
-insert mode returns to normal; `Esc` in normal mode returns focus to the section
-headers while keeping the pane open. `←` and the clickable `← all projects`
-breadcrumb return to the dashboard; `Ctrl-B`/`Ctrl-]` do so from every mode and
-the VM keeps running. `F2` releases the TUI and opens an external SSH session
-through the real `hegn attach` client instead of a raw in-TUI mode. The
-embedded terminal itself remains the serial relay; there are no TUI tabs and no
-VT emulator. `F4` edits global config, `F5` edits
-`vm.toml`, and `F6` edits the project's `hegn.toml` (launch command, terminal
-integration and auto-launch). `Enter` saves and `r` saves and launches
-immediately, which is how the `tmux` and `herdr` integrations are selected
-without hand-editing TOML.
+The dashboard is a 2×2 workspace: `1` projects, `2` all VMs, `3` details and
+`4` preview. The left column takes 40 % (projects `Min(8)`, VMs `Min(6)`); the
+right column uses `Length(9)` for details and `Min(6)` for the preview. Each
+pane renders its own hint chips when it has at least six rows. Enter on the VM
+pane opens the VM screen; Enter on projects/details opens the project and
+attaches. Digits focus panes everywhere.
+
+The project screen has exactly two views. `Split` stacks the four sections on
+the left at 45 % and puts the terminal on the right. `Focus` makes the focused
+section large, collapses the siblings to one-line headers and reduces the
+terminal to a one-line strip. `i` focuses the terminal in normal mode and `Esc`
+returns to the sections or, from Split, to the dashboard. `q` on a project or VM
+screen always returns to the dashboard. The VM screen keeps its 2×2 grid
+(`1` projects, `2` snapshots, `3` tools, `4` health); the tools pane lists
+harness, configs, state, resources and provisioning preset.
+
+`Space` opens the action palette, except in text fields and while the terminal
+is focused. The palette filters a static action list by case-insensitive
+substring; Up/Down, Enter, clicks, the wheel and Esc all work. It contains every
+former function-key and footer action, including settings, doctor, VM config,
+project config, delete, fork, detach, snapshot and image-download actions.
+Function keys no longer exist. `?` is the only help keybinding.
+
+External attach is available as the palette entry “Attach
+external console”; Enter in the focused pane performs the primary action. The
+embedded terminal remains the serial relay; there are no TUI tabs and no VT
+emulator. Settings and `vm.toml`/`hegn.toml` editors open from the palette.
+`Enter` saves and `r` saves and launches immediately, which is how the `tmux`
+and `herdr` integrations are selected without hand-editing TOML.
 
 The VM section is scoped to the open project's VM. Switching projects rebuilds
 the member list from the registry (no extra disk scan). A fork is another member
@@ -960,19 +981,19 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Capability | TUI | CLI |
 | --- | --- | --- |
 | List projects | dashboard | `hegn projects` |
-| Add project (New) | `→`/`c`, add modal tab 1 | `hegn project create` |
-| Add project (Link) | `h`/`←`, add modal tab 2 | `hegn project import` |
+| Add project (New) | `c` or palette, add modal tab 1 | `hegn project create` |
+| Add project (Link) | `h` or palette, add modal tab 2 | `hegn project import` |
 | Clone project | add modal tab 3 | `hegn project clone` |
 | Delete project | `d` on the dashboard | `hegn project delete` |
 | Restore a kept project | — | `hegn project restore` |
 | Open/attach VM | `Enter` (SSH; new herdr tab or tmux window when inside one), embedded terminal (serial) | `hegn open`, `hegn attach` (SSH default; `--serial`, `--vm <name>`) |
-| Assign project | assign modal | `hegn project assign` |
+| Assign project | `a` or palette, assign modal | `hegn project assign` |
 | Detach project | project/VM section | `hegn project unassign` |
-| Start/stop VM | VM screen | `hegn vm start`, `hegn vm stop` |
+| Start/stop VM | `s`/`S` or palette | `hegn vm start`, `hegn vm stop` |
 | Apply membership | VM screen | `hegn vm apply` |
 | Choose primary | VM screen | `hegn vm primary` |
 | Status | header/sidebar | `hegn vm list`, `hegn vm show` |
-| VM settings | `F5` (`vm.toml`) | `hegn vm config` |
+| VM settings | `e` on the VM section or palette (`vm.toml`) | `hegn vm config` |
 | Select toolchain configs | create-VM form (`Space` toggles) | `hegn vm create --profile <slug>` |
 | Inspect toolchain configs | VM tools pane (`configs` row) | `hegn vm profiles [--json]` |
 | Edit a toolchain config | edit `profiles/configs/<slug>.toml` | same file; `hegn vm profiles` prints its path |
@@ -980,12 +1001,13 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Logs | — | `hegn logs list/path/show/prune` (`--vm` on list, path and show) |
 | Security check | modal + insert-mode input | `hegn check` |
 | Fork workspace | fork modal | `hegn project fork` |
+| Git checkpoint | `c` in the git section or palette | `hegn project checkpoint` |
 | Launch agent/command | `L` (uses project settings) | `hegn launch`, `hegn open --command` |
-| Launch in tmux/herdr | `F6` integration → `r`; plain attach opens a tab/window in herdr/tmux | `hegn launch --integration tmux\|herdr` |
-| Project settings | `F6` (`hegn.toml`) | edit `hegn.toml` |
-| Doctor | `F3` + automatic on first launch/failure | `hegn doctor` |
+| Launch in tmux/herdr | Project settings from the palette → `r`; plain attach opens a tab/window in herdr/tmux | `hegn launch --integration tmux\|herdr` |
+| Project settings | palette → Project settings (`hegn.toml`) | edit `hegn.toml` |
+| Doctor | palette → Run doctor + automatic on first launch/failure | `hegn doctor` |
 | Automatic setup | doctor modal `s` (confirmed) | `hegn doctor --fix` (also repairs root-owned state) |
-| Image download | doctor modal `d` | `hegn images download` |
+| Image download | palette or doctor modal `d` | `hegn images download` |
 | Image verification | doctor report | `hegn images verify` |
 
 The TUI is intentionally not required for automation. Anything an operator
