@@ -144,7 +144,7 @@ pub(crate) struct RenderHits {
 mod tests {
     use crate::config::Harness;
     use crate::config::form::ConfigForm;
-    use crate::tui::app::{AddProjectForm, AddTab, CreateVmForm, HelpState, Modal};
+    use crate::tui::app::{AddProjectForm, AddTab, CreateVmForm, HelpState, Modal, PaletteState};
     use crate::tui::ui::test_support::*;
 
     #[test]
@@ -159,6 +159,8 @@ mod tests {
         let (_dir, mut app) = app();
         let path = app.config.state_dir.join("config.toml");
         for (width, height) in [(40, 10), (24, 8), (16, 6)] {
+            app.modal = Some(Modal::Palette(PaletteState::default()));
+            let _ = render_sized(&app, width, height);
             app.modal = Some(Modal::Help(HelpState::default()));
             let _ = render_sized(&app, width, height);
             app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::New)));
