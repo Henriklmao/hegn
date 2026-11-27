@@ -182,9 +182,19 @@ pub(crate) fn render_add_project(
                 action: ActionId::NextField,
             },
             FooterDef {
-                key: "1/2/3",
-                label: "Tabs",
-                action: ActionId::NextField,
+                key: "1",
+                label: "New",
+                action: ActionId::AddTabNew,
+            },
+            FooterDef {
+                key: "2",
+                label: "Link",
+                action: ActionId::AddTabLink,
+            },
+            FooterDef {
+                key: "3",
+                label: "Clone",
+                action: ActionId::AddTabClone,
             },
             FooterDef {
                 key: "Enter",
