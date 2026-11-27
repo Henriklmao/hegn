@@ -79,8 +79,11 @@ pub enum Commands {
     /// VM pid and persistent serial log, and Ctrl-B detaches.
     #[command(visible_alias = "a")]
     Attach {
-        /// VM name, or a project that names its VM.
+        /// Project to attach to (guest working directory); names its VM.
         project: Option<String>,
+        /// VM to attach to; conflicts with `project`.
+        #[arg(long, value_name = "VM", conflicts_with = "project")]
+        vm: Option<String>,
         /// Use the serial console instead of SSH.
         #[arg(long)]
         serial: bool,
@@ -723,11 +726,13 @@ mod tests {
         match cli.command {
             Some(Commands::Attach {
                 project,
+                vm,
                 serial,
                 no_bar,
                 command,
             }) => {
                 assert_eq!(project.as_deref(), Some("demo"));
+                assert!(vm.is_none());
                 assert!(!serial);
                 assert!(!no_bar);
                 assert!(command.is_none());
@@ -739,6 +744,24 @@ mod tests {
             Some(Commands::Attach { project, .. }) => assert!(project.is_none()),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn attach_accepts_a_vm_flag_and_rejects_a_project_conflict() {
+        let cli = Cli::try_parse_from(["hegn", "attach", "--vm", "main"]).unwrap();
+        match cli.command {
+            Some(Commands::Attach { project, vm, .. }) => {
+                assert!(project.is_none());
+                assert_eq!(vm.as_deref(), Some("main"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hegn", "a", "--vm", "main"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Attach { vm: Some(vm), .. }) if vm == "main"
+        ));
+        assert!(Cli::try_parse_from(["hegn", "attach", "demo", "--vm", "main"]).is_err());
     }
 
     #[test]

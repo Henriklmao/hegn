@@ -90,10 +90,11 @@ fn dispatch(command: Commands, config: Config, json: bool) -> Result<i32> {
         ),
         Commands::Attach {
             project,
+            vm,
             serial,
             no_bar,
             command,
-        } => attach(project, serial, no_bar, command, config),
+        } => attach(project, vm, serial, no_bar, command, config),
         Commands::Launch {
             selector,
             command,
