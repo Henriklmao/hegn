@@ -16,6 +16,7 @@
 //! * [`util`] contains the small pure helpers.
 
 mod actions;
+mod add_project;
 mod config;
 mod doctor;
 mod keys;
