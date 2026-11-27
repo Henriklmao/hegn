@@ -309,6 +309,30 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 cli: "—",
             },
             HelpRow {
+                keys: "Space → Doctor",
+                mouse: "click entry",
+                action: "Run host checks and setup",
+                cli: "hegn doctor",
+            },
+            HelpRow {
+                keys: "Space → Settings",
+                mouse: "click entry",
+                action: "Edit the global config",
+                cli: "hegn config edit",
+            },
+            HelpRow {
+                keys: "Space → Download images",
+                mouse: "click entry",
+                action: "Download pinned VM assets",
+                cli: "hegn image download",
+            },
+            HelpRow {
+                keys: "Space → VM config",
+                mouse: "click entry",
+                action: "Edit vm.toml",
+                cli: "hegn config edit vm <vm>",
+            },
+            HelpRow {
                 keys: "PgUp/PgDn",
                 mouse: "scrollbar drag",
                 action: "Scroll the focused list",

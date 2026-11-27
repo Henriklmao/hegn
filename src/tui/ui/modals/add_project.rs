@@ -11,7 +11,7 @@ use crate::tui::app::{
     ActionId, AddFocus, AddProjectForm, AddTab, App, CloneReportModal, FooterHit,
 };
 
-use super::super::theme::{ACCENT, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
 use super::super::widgets::{Chrome, Hint, chrome, field, hint_line};
 
 pub(crate) fn render_add_project(
@@ -20,35 +20,22 @@ pub(crate) fn render_add_project(
     form: &AddProjectForm,
     area: Rect,
 ) -> Vec<FooterHit> {
-    let inner = chrome(frame, area, &Chrome::tabs("add project", 82, 72, &[]));
+    let tabs = [("1", "New"), ("2", "Link"), ("3", "Clone")];
+    let active = match form.tab {
+        AddTab::New => 0,
+        AddTab::Link => 1,
+        AddTab::Clone => 2,
+    };
+    let inner = chrome(
+        frame,
+        area,
+        &Chrome::tabs("add project", 82, 72, &tabs).with_active(active),
+    );
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(6), Constraint::Length(1)])
         .split(inner);
-
-    let mut tabs = vec![Span::raw(" ")];
-    for tab in AddTab::ALL {
-        let active = tab == form.tab;
-        let label = format!(" {} {} ", tab.number(), tab.label());
-        let style = if active {
-            Style::default()
-                .fg(ON_ACCENT)
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(MUTED)
-        };
-        tabs.push(Span::styled(label, style));
-        tabs.push(Span::raw(" "));
-    }
-    frame.render_widget(
-        Paragraph::new(Line::from(tabs)),
-        Rect {
-            height: 1,
-            ..chunks[0]
-        },
-    );
 
     let focused = |focus: AddFocus| form.focus == focus;
     let mut next_row = 2u16;

@@ -103,10 +103,6 @@ pub(crate) fn render_project_vm(frame: &mut Frame, app: &App, area: Rect, number
             Span::styled(truncate(&peers.join(", "), 48), Style::default().fg(TEXT)),
         ]));
     }
-    lines.push(Line::from(Span::styled(
-        " Enter attaches · v VM screen · F5 vm.toml · d detach",
-        Style::default().fg(MUTED),
-    )));
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 

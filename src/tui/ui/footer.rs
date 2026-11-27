@@ -332,6 +332,16 @@ mod tests {
     }
 
     #[test]
+    fn footer_stays_one_line_at_eighty_by_twentyfour() {
+        let (_dir, app) = app();
+        let (_, hits) = render_sized(&app, 80, 24);
+        let rows: std::collections::BTreeSet<u16> =
+            hits.footer.iter().map(|hit| hit.rect.y).collect();
+        assert_eq!(rows.len(), 1);
+        assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Pane4));
+    }
+
+    #[test]
     fn project_footer_says_back_instead_of_quit() {
         let (_dir, mut app) = app();
         app.screen = Screen::Project;

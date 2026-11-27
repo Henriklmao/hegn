@@ -294,6 +294,14 @@ pub enum ProjectCommands {
     },
     /// Show a project that `project delete --keep-files` hid from the picker.
     Restore { project: String },
+    /// Create a git checkpoint branch for the project (CLI parity with `c`).
+    Checkpoint {
+        /// Project picker name or path.
+        project: String,
+        /// Label embedded in the `hegn/checkpoint-*` branch name.
+        #[arg(long, default_value = "manual")]
+        label: String,
+    },
 }
 
 /// CLI mirror of [`crate::project::ForkMode`], kept local so the argument

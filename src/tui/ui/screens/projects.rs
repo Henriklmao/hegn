@@ -61,16 +61,10 @@ pub(crate) fn render_projects(frame: &mut Frame, app: &App, area: Rect) -> Vec<R
     }
     if app.visible.is_empty() {
         frame.render_widget(
-            Paragraph::new(Text::from(vec![
-                Line::from(Span::styled(
-                    " no projects found",
-                    Style::default().fg(MUTED),
-                )),
-                Line::from(Span::styled(
-                    " press c to create one",
-                    Style::default().fg(MUTED),
-                )),
-            ])),
+            Paragraph::new(Text::from(vec![Line::from(Span::styled(
+                " no projects found",
+                Style::default().fg(MUTED),
+            ))])),
             list_area,
         );
         return hits;
@@ -202,6 +196,9 @@ mod tests {
         app.set_projects(vec![]);
         let (text, _) = render(&app);
         assert!(text.contains("no projects found"));
-        assert!(text.contains("press c to create one"));
+        assert!(
+            !text.contains("press c"),
+            "the empty state has one chip instead"
+        );
     }
 }

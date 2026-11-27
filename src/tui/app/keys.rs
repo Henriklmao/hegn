@@ -229,21 +229,21 @@ impl App {
             self.leave_project();
             return Vec::new();
         }
-        if self.terminal_mode != TerminalMode::Insert
+        if !self.terminal_focus
+            && self.terminal_mode == TerminalMode::Normal
             && let KeyCode::Char(number @ '1'..='4') = key.code
         {
             self.focus_pane(number as u8 - b'0');
             return Vec::new();
         }
-        if self.terminal_mode != TerminalMode::Insert
+        if !self.terminal_focus
+            && self.terminal_mode != TerminalMode::Insert
             && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
         {
             self.focus_next();
             return Vec::new();
         }
-        if key.code == KeyCode::Char(' ')
-            && (!self.terminal_focus || self.terminal_mode == TerminalMode::Normal)
-        {
+        if key.code == KeyCode::Char(' ') && !self.terminal_focus {
             self.open_palette();
             return Vec::new();
         }
@@ -696,7 +696,13 @@ impl App {
             Modal::Palette(mut palette) => {
                 match key.code {
                     KeyCode::Esc => return Vec::new(),
-                    KeyCode::Enter => return self.run_palette_entry(),
+                    KeyCode::Enter => {
+                        let actions = palette.actions();
+                        if let Some(entry) = actions.get(palette.cursor).copied() {
+                            return self.handle_action(entry.action);
+                        }
+                        self.modal = Some(Modal::Palette(palette));
+                    }
                     KeyCode::Up => {
                         palette.cursor = palette.cursor.saturating_sub(1);
                         if palette.cursor < palette.scroll {
@@ -1690,13 +1696,31 @@ mod tests {
     #[test]
     fn a_section_number_shrinks_the_terminal_to_section_view() {
         let (_dir, mut app) = test_app();
-        app.attach_console(Box::new(FakeConsole::new("/projects/demo")));
+        app.screen = Screen::Project;
         app.project_view = ProjectView::Split;
         app.focus = Focus::Vm;
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.project_view, ProjectView::Focus);
         assert_eq!(app.focus, Focus::Snapshots);
         assert!(!app.terminal_focus);
+    }
+
+    #[test]
+    fn digits_stay_text_in_the_terminal_and_in_filter_fields() {
+        let (_dir, mut app) = test_app();
+        app.screen = Screen::Project;
+        app.focus = Focus::Vm;
+        app.terminal_focus = true;
+        app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(app.focus, Focus::Vm, "digits belong to the terminal");
+
+        app.screen = Screen::Dashboard;
+        app.terminal_focus = false;
+        app.focus = Focus::Projects;
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(app.query, "2");
+        assert_eq!(app.focus, Focus::Projects);
     }
 
     #[test]

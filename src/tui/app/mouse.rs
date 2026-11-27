@@ -574,6 +574,105 @@ mod tests {
     }
 
     #[test]
+    fn double_clicking_a_dashboard_vm_opens_the_vm_screen() {
+        let (_dir, mut app) = test_app();
+        app.vms = vec![fake_vm(&app, "rust", app.config.projects_root.join("demo"))];
+        app.focus = Focus::Vms;
+        app.dashboard_vm_rows = vec![RowHit {
+            rect: Rect::new(0, 4, 20, 1),
+            index: 0,
+        }];
+
+        app.handle_mouse(click(1, 4));
+        assert_eq!(app.screen, Screen::Dashboard, "one click only selects");
+        assert_eq!(app.dashboard_vm_selected, 0);
+
+        app.handle_mouse(click(1, 4));
+        assert_eq!(app.screen, Screen::Vm);
+        assert_eq!(app.vm_open.as_deref(), Some("rust"));
+    }
+
+    #[test]
+    fn double_clicking_a_snapshot_restores_it() {
+        let (_dir, mut app) = test_app();
+        let paths = SnapshotStore::new(&app.config.snapshots_dir)
+            .prepare("old")
+            .unwrap();
+        SnapshotStore::new(&app.config.snapshots_dir)
+            .save_meta(&SnapshotMeta {
+                name: "old".into(),
+                created_at: chrono::Utc::now(),
+                vm_state: "Paused".into(),
+                dir: paths.dir,
+                vm: None,
+                project: None,
+                size_bytes: 0,
+                note: None,
+                ..SnapshotMeta::default()
+            })
+            .unwrap();
+        app.refresh_snapshots();
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Snapshots;
+        app.snapshot_rows = vec![RowHit {
+            rect: Rect::new(0, 3, 20, 1),
+            index: 0,
+        }];
+
+        app.handle_mouse(click(1, 3));
+        assert_eq!(app.focus, Focus::Snapshots);
+        app.handle_mouse(click(1, 3));
+        assert!(
+            matches!(
+                app.modal,
+                Some(Modal::Confirm(crate::tui::app::ConfirmPrompt { .. }))
+            ),
+            "a double click asks to restore: {:?}",
+            app.modal
+        );
+    }
+
+    #[test]
+    fn wheel_scrolls_the_pane_under_the_cursor() {
+        let (_dir, mut app) = test_app();
+        app.set_projects(vec![
+            fake_project("a"),
+            fake_project("b"),
+            fake_project("c"),
+        ]);
+        app.dashboard_panes = vec![PaneHit {
+            rect: Rect::new(0, 1, 40, 20),
+            pane: Focus::Projects,
+        }];
+        app.focus = Focus::Details;
+        let wheel = |row| MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 2,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        app.handle_mouse(wheel(5));
+        assert_eq!(
+            app.focus,
+            Focus::Projects,
+            "the pane under the pointer wins"
+        );
+        assert_eq!(app.selected, 1);
+    }
+
+    #[test]
+    fn clicking_a_dashboard_pane_title_focuses_it() {
+        let (_dir, mut app) = test_app();
+        app.dashboard_panes = vec![PaneHit {
+            rect: Rect::new(40, 1, 30, 10),
+            pane: Focus::Preview,
+        }];
+        app.handle_mouse(click(45, 2));
+        assert_eq!(app.focus, Focus::Preview);
+    }
+
+    #[test]
     fn mouse_scroll_moves_selection() {
         let (_dir, mut app) = test_app();
         app.set_projects(vec![fake_project("a"), fake_project("b")]);

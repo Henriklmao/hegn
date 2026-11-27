@@ -17,7 +17,15 @@ use super::projects::render_projects;
 
 const MIN_HINT_HEIGHT: u16 = 6;
 
-pub(crate) fn project_hints() -> Vec<Hint<'static>> {
+pub(crate) fn project_hints(app: &App) -> Vec<Hint<'static>> {
+    if app.visible.is_empty() {
+        return vec![Hint::new(
+            "c",
+            "new project",
+            ActionId::Create,
+            "hegn project create",
+        )];
+    }
     vec![
         Hint::new("c", "new", ActionId::Create, "hegn project create"),
         Hint::new("h", "link", ActionId::Import, "hegn project import"),
@@ -25,7 +33,10 @@ pub(crate) fn project_hints() -> Vec<Hint<'static>> {
     ]
 }
 
-pub(crate) fn vm_hints() -> Vec<Hint<'static>> {
+pub(crate) fn vm_hints(app: &App) -> Vec<Hint<'static>> {
+    if app.vms.is_empty() {
+        return vec![Hint::new("n", "new VM", ActionId::NewVm, "hegn vm create")];
+    }
     vec![
         Hint::new("n", "new", ActionId::NewVm, "hegn vm create"),
         Hint::new(
@@ -75,6 +86,9 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         .spacing(1)
         .split(columns[1]);
 
+    // A 12-row terminal (9 body rows) has no room for chips, even when the
+    // details pane nominally fits one row.
+    let tall = area.height >= 12;
     let mut hits = RenderHits {
         dashboard_panes: vec![
             crate::tui::app::PaneHit {
@@ -101,7 +115,7 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         app,
         left[0],
         app.focus == Focus::Projects,
-        project_hints(),
+        if tall { project_hints(app) } else { Vec::new() },
         |frame, rect| render_projects(frame, app, rect),
     );
     hits.projects = projects;
@@ -112,7 +126,7 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         app,
         left[1],
         app.focus == Focus::Vms,
-        vm_hints(),
+        if tall { vm_hints(app) } else { Vec::new() },
         |frame, rect| render_vm_list(frame, app, rect),
     );
     hits.vms = vms;
@@ -123,7 +137,7 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         app,
         right[0],
         app.focus == Focus::Details,
-        details_hints(),
+        if tall { details_hints() } else { Vec::new() },
         |frame, rect| {
             render_project_panel(frame, app, rect);
             Vec::new()
@@ -136,7 +150,7 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         app,
         right[1],
         app.focus == Focus::Preview,
-        preview_hints(),
+        if tall { preview_hints() } else { Vec::new() },
         |frame, rect| {
             render_dashboard_preview(frame, app, rect);
             Vec::new()
