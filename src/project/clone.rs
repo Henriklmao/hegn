@@ -159,6 +159,9 @@ pub fn plan_clone(
 
 /// Execute a clone into a temporary sibling and rename it into place.
 pub fn execute_clone(plan: &ClonePlan) -> Result<CloneOutcome> {
+    // Re-validate even though `plan_clone` checks first: `ClonePlan` fields are
+    // public and this is the function that actually starts git.
+    validate_clone_url(&plan.url)?;
     run_clone(plan, false)
 }
 
@@ -443,6 +446,27 @@ mod tests {
                 .any(|finding| finding.rule == "git_hook"),
             "source hooks are not copied into the clone"
         );
+    }
+
+    #[test]
+    fn public_execute_refuses_local_and_file_urls() {
+        let root = tempfile::tempdir().unwrap();
+        for url in [
+            format!("file://{}/demo", root.path().display()),
+            format!("{}/demo", root.path().display()),
+        ] {
+            let plan = ClonePlan {
+                url,
+                target: root.path().join("demo"),
+                inspection: Inspection::allowed(),
+            };
+            let err = execute_clone(&plan).unwrap_err().to_string();
+            assert!(
+                err.contains("unsupported") || err.contains("clone URL"),
+                "{err}"
+            );
+            assert!(!plan.target.exists());
+        }
     }
 
     #[test]

@@ -986,7 +986,7 @@ fn clone_project_command(
     }
 
     let mut keep = true;
-    if !json && !yes && should_prompt(json) && !report.findings.is_empty() {
+    if !json && !yes && should_prompt(json) && (warned || !report.findings.is_empty()) {
         loop {
             match prompt_clone_choice()? {
                 CloneChoice::Keep => break,
