@@ -183,7 +183,7 @@ impl App {
                     self.modal = Some(other);
                     Vec::new()
                 }
-                None => Vec::new(),
+                None => vec![Effect::DownloadImages],
             },
             ActionId::Help => {
                 self.modal = Some(Modal::Help(HelpState::default()));

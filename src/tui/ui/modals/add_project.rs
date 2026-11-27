@@ -183,7 +183,30 @@ pub(crate) fn render_add_project(
             AddTab::Clone => "Clone",
         }
     };
-    hint_line(
+    // The tab strip is drawn by the shared chrome; record its cells so a
+    // click on "2 Link" switches tabs just like the footer chip.
+    let mut hits = Vec::new();
+    let mut x = chunks[0].x + 1;
+    let y = chunks[0].y.saturating_sub(2);
+    for (index, (key, label)) in tabs.iter().enumerate() {
+        let width =
+            unicode_width::UnicodeWidthStr::width(format!(" {key} {label} ").as_str()) as u16;
+        hits.push(crate::tui::app::FooterHit {
+            rect: Rect {
+                x,
+                y,
+                width,
+                height: 1,
+            },
+            action: match index {
+                0 => ActionId::AddTabNew,
+                1 => ActionId::AddTabLink,
+                _ => ActionId::AddTabClone,
+            },
+        });
+        x += width + 1;
+    }
+    hits.extend(hint_line(
         frame,
         app,
         chunks[1],
@@ -195,7 +218,8 @@ pub(crate) fn render_add_project(
             Hint::new("Enter", submit, ActionId::SubmitAdd, "hegn project add"),
             Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
-    )
+    ));
+    hits
 }
 
 pub(crate) fn render_clone_report(
@@ -318,6 +342,33 @@ mod tests {
                 .iter()
                 .any(|hit| hit.action == ActionId::SubmitAdd)
         );
+    }
+
+    #[test]
+    fn clicking_a_modal_tab_switches_the_add_project_tab() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::Link)));
+        let (_, hits) = render(&app);
+        let tab = hits
+            .footer
+            .iter()
+            .find(|hit| hit.action == ActionId::AddTabClone)
+            .copied()
+            .expect("the clone tab is clickable");
+        app.footer_hits = hits.footer;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: tab.rect.x,
+            row: tab.rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(matches!(
+            app.modal,
+            Some(Modal::AddProject(AddProjectForm {
+                tab: AddTab::Clone,
+                ..
+            }))
+        ));
     }
 
     #[test]
