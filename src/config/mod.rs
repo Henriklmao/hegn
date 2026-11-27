@@ -256,7 +256,7 @@ impl Config {
 
     /// Persist this configuration to `path`, replacing an existing file.
     ///
-    /// The interactive settings editor (`F4`/`F5`) uses this. The file is
+    /// The interactive settings editor (`Space`, then "Settings") uses this. The file is
     /// rewritten from the schema, so hand-written comments are not preserved;
     /// use the "Edit file" action for comment-preserving edits. Writes are
     /// atomic: a sibling temporary file is fsynced and renamed into place with
