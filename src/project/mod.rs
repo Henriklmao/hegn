@@ -8,10 +8,13 @@
 //! - [`registry`] — the private project-to-VM registry
 //! - [`create`] — creating a seeded project directory
 //! - [`import`] — importing existing directories as symlinks
+//! - [`clone`] — validated `git clone` with a post-clone security scan
+//! - [`scan`] — read-only repository security report
 //! - [`delete`] — removing projects and their VMs
 //! - [`workspace`] — clone and worktree forks of a project
 
 mod assign;
+mod clone;
 mod create;
 mod delete;
 mod discovery;
@@ -21,11 +24,15 @@ mod import;
 mod meta;
 mod model;
 mod registry;
+mod scan;
 mod workspace;
 
 pub use assign::{
     AssignOutcome, UnassignOutcome, assign_project, assign_project_detailed, registered_entry,
     unassign_project,
+};
+pub use clone::{
+    CloneOutcome, ClonePlan, derive_name, execute_clone, plan_clone, validate_clone_url,
 };
 pub use create::create_project;
 pub use delete::{delete_project, delete_registered_project};
@@ -41,4 +48,5 @@ pub use model::{GitSummary, Project, ProjectDeleteOutcome, ProjectMeta};
 pub use registry::{
     ProjectEntry, ProjectKind, ProjectRegistry, REGISTRY_FILE, validate_recorded_export,
 };
+pub use scan::{RepoReport, ScanFinding, scan_repo};
 pub use workspace::{ForkMode, WorkspaceService, default_worktree_path, is_real_worktree};
