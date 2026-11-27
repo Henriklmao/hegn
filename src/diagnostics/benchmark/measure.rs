@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::config::{Config, Harness};
+use crate::config::Config;
 use crate::project;
 use crate::vm::registry::{VmRegistry, same_project};
 
@@ -162,9 +162,10 @@ fn measure_temporary(config: &Config, json: bool) -> Result<i32> {
         template.as_deref(),
         config.harness,
     )?;
+    let benchmark_vm = crate::vm::config::VmConfig::from_config(config, &name, None);
     let meta = project::ProjectMeta {
         harness: Some(config.harness),
-        packages: packages_for(config.harness),
+        packages: packages_for(config, &benchmark_vm),
         template: template.map(|path| path.display().to_string()),
         ..project::ProjectMeta::default()
     };
@@ -255,8 +256,16 @@ fn measure_temporary(config: &Config, json: bool) -> Result<i32> {
     }
 }
 
-fn packages_for(harness: Harness) -> Vec<String> {
-    harness.packages().iter().map(|p| p.to_string()).collect()
+fn packages_for(config: &Config, vm: &crate::vm::config::VmConfig) -> Vec<String> {
+    crate::agent::provision::ProvisionPlan::for_vm(config, vm)
+        .map(|plan| plan.packages)
+        .unwrap_or_else(|_| {
+            vm.harness
+                .packages()
+                .iter()
+                .map(|p| p.to_string())
+                .collect()
+        })
 }
 
 /// Build the report for every running VM without printing anything.

@@ -70,6 +70,10 @@ to trust them with your whole machine. hegn gives every project a boundary:
   [Projects, VMs and workspaces](docs/projects-and-vms.md#parallel-workspaces).
 - **Ready-made harnesses** for OpenCode, Claude Code, Codex, pi, Prime Agent, Aider
   and Gemini CLI. Each VM installs its harness tools automatically on first boot.
+- **Toolchain configs.** Add named, reusable toolchains such as Rust, Python,
+  Node, Svelte, Go, C/C++, Java and a data/ML base on top of any harness
+  (`hegn vm create --profile rust,svelte`). Override or add your own in
+  `profiles/configs/<slug>.toml`.
 - **Profiles** pass API keys, config files and skills into the VM. Skills are
   copied into the per-VM profile, never linked to your host skill folders, so the
   guest cannot change the real skill folders.

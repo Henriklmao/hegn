@@ -134,41 +134,47 @@ pub(crate) fn render_create_vm_form(
         resources[1],
     );
 
-    let pkg_block = Block::default()
+    let config_block = Block::default()
         .borders(Borders::ALL)
-        .border_style(field_style(form.focus == CreateVmFocus::Packages))
+        .border_style(field_style(form.focus == CreateVmFocus::Configs))
         .title(Span::styled(
-            " extra packages (space toggles) ",
-            field_style(form.focus == CreateVmFocus::Packages),
+            " configs (space toggles) ",
+            field_style(form.focus == CreateVmFocus::Configs),
         ));
-    let pkg_inner = pkg_block.inner(chunks[3]);
-    frame.render_widget(pkg_block, chunks[3]);
-    let visible = pkg_inner.height.max(1) as usize;
-    let pkg_offset = form
-        .package_cursor
-        .saturating_sub(visible.saturating_sub(1));
-    let pkg_pane = scroll_pane(pkg_inner, form.packages.len() + 1, pkg_offset);
+    let config_inner = config_block.inner(chunks[3]);
+    frame.render_widget(config_block, chunks[3]);
+    let visible = config_inner.height.max(1) as usize;
+    let config_offset = form.config_cursor.saturating_sub(visible.saturating_sub(1));
+    let config_pane = scroll_pane(config_inner, form.configs.len() + 2, config_offset);
     let mut lines = Vec::new();
-    for (index, package) in form.packages.iter().enumerate() {
-        let cursor = index == form.package_cursor && form.focus == CreateVmFocus::Packages;
-        let marker = if package.selected { "[x]" } else { "[ ]" };
+    for (index, config) in form.configs.iter().enumerate() {
+        let cursor = index == form.config_cursor && form.focus == CreateVmFocus::Configs;
+        let marker = if config.selected { "[x]" } else { "[ ]" };
         let style = if cursor {
             Style::default().fg(ON_ACCENT).bg(CYAN)
-        } else if package.selected {
+        } else if config.selected {
             Style::default().fg(GREEN)
         } else {
             Style::default().fg(MUTED)
         };
         lines.push(Line::from(Span::styled(
-            format!(" {marker} {}", package.name),
+            format!(" {marker} {} — {}", config.label, config.description),
             style,
         )));
     }
+    lines.push(Line::default());
     lines.push(Line::from(Span::styled(
-        " membership is managed from the VM screen, not in vm.toml",
+        format!(
+            " {}",
+            if form.selected_configs().is_empty() {
+                "harness preset only".to_string()
+            } else {
+                format!("selected: {}", form.selected_configs().join(", "))
+            }
+        ),
         Style::default().fg(MUTED),
     )));
-    render_scrolled(frame, app, &pkg_pane, lines);
+    render_scrolled(frame, app, &config_pane, lines);
 
     let mut bottom = Vec::new();
     if let Some(error) = &form.error {
@@ -210,7 +216,7 @@ pub(crate) fn render_create_vm_form(
             },
         ],
     );
-    (footer, pkg_pane.hit)
+    (footer, config_pane.hit)
 }
 
 #[cfg(test)]
@@ -220,7 +226,7 @@ mod tests {
     use crate::tui::ui::test_support::*;
 
     #[test]
-    fn create_vm_modal_renders_fields_and_packages() {
+    fn create_vm_modal_renders_fields_and_configs() {
         let (_dir, mut app) = app();
         app.modal = Some(Modal::CreateVm(CreateVmForm::new(
             crate::config::Harness::Opencode,
@@ -231,7 +237,9 @@ mod tests {
         assert!(text.contains("new VM"), "{text}");
         assert!(text.contains("OpenCode"), "{text}");
         assert!(text.contains("4096"), "{text}");
-        assert!(text.contains("nodejs"), "{text}");
+        assert!(text.contains("configs"), "{text}");
+        assert!(text.contains("Rust"), "{text}");
+        assert!(text.contains("harness preset only"), "{text}");
         assert!(hits.footer.iter().any(|h| h.action == ActionId::SubmitVm));
     }
 }

@@ -60,6 +60,9 @@ pub struct VmConfig {
     pub memory_mib: u32,
     /// Additional apt packages on top of the harness preset.
     pub extra_packages: Vec<String>,
+    /// Named toolchain configs, layered on top of the harness profile.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub profiles: Vec<String>,
     /// Optional shared root filesystem. `None` means a private copy of the
     /// base image.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -91,6 +94,7 @@ impl Default for VmConfig {
             vcpus: 2,
             memory_mib: 2048,
             extra_packages: Vec::new(),
+            profiles: Vec::new(),
             rootfs_image: None,
             primary: None,
             security: SecurityMode::Enforce,
@@ -177,6 +181,28 @@ impl VmConfig {
             if !crate::config::safe_package_name(package) {
                 bail!("VM extra_packages contains an invalid name: {package:?}");
             }
+        }
+        let mut seen_profiles = Vec::new();
+        for profile in &self.profiles {
+            if !crate::config::safe_profile_name(profile) {
+                bail!(
+                    "VM profiles contains an invalid config name: {profile:?} \
+                     (use lowercase letters, digits and '-')"
+                );
+            }
+            if crate::config::Harness::ALL
+                .iter()
+                .any(|harness| harness.slug() == profile)
+            {
+                bail!(
+                    "VM profiles must not reuse the harness slug {profile:?}; \
+                     the harness is selected separately"
+                );
+            }
+            if seen_profiles.iter().any(|seen| seen == profile) {
+                bail!("VM profiles contains the duplicate config {profile:?}");
+            }
+            seen_profiles.push(profile.as_str());
         }
         if let Some(primary) = &self.primary {
             crate::project::validate_project_name(primary)
@@ -342,6 +368,33 @@ mod tests {
         assert!(vm.validate().is_err());
         vm.extra_packages = vec!["build-essential".into(), "python3.12".into()];
         assert!(vm.validate().is_ok());
+    }
+
+    #[test]
+    fn profiles_are_optional_unique_and_valid() {
+        // Old state without a `profiles` key still loads.
+        let old: VmConfig = toml::from_str("version = 2\nname = \"rust\"\n").unwrap();
+        assert!(old.profiles.is_empty());
+        assert!(old.validate().is_ok());
+
+        let mut vm = valid();
+        vm.profiles = vec!["rust".into(), "svelte".into()];
+        assert!(vm.validate().is_ok());
+
+        vm.profiles = vec!["rust".into(), "rust".into()];
+        let err = vm.validate().unwrap_err().to_string();
+        assert!(err.contains("duplicate"), "{err}");
+
+        for bad in ["Rust", "-rust", "rust_1", "rust.toml", "rust/lang", ""] {
+            let mut vm = valid();
+            vm.profiles = vec![bad.into()];
+            assert!(vm.validate().is_err(), "{bad:?} must be rejected");
+        }
+
+        let mut vm = valid();
+        vm.profiles = vec!["opencode".into()];
+        let err = vm.validate().unwrap_err().to_string();
+        assert!(err.contains("harness"), "{err}");
     }
 
     #[test]

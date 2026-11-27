@@ -123,11 +123,7 @@ impl App {
                 "no VMs exist yet — create one, then assign this project",
                 ToastLevel::Warn,
             );
-            self.modal = Some(Modal::CreateVm(CreateVmForm::new(
-                self.config.harness,
-                self.config.vcpus,
-                self.config.memory_mib,
-            )));
+            self.modal = Some(Modal::CreateVm(self.create_vm_form()));
             return Vec::new();
         }
         let name = self

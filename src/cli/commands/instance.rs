@@ -92,7 +92,7 @@ pub(crate) fn open(
     let vm = vm_for_entry(&config, &entry)?;
     let guest_path = guest_path_for(&config, &vm, &entry.name)?;
     let registry = VmRegistry::new(config.clone());
-    let plan = ProvisionPlan::new(vm.harness, &vm.extra_packages).ok();
+    let plan = ProvisionPlan::for_vm(&config, &vm).ok();
     let manager = registry.manager(vm.clone())?;
     let report = if manager.is_running() {
         manager.status().ok()
@@ -225,7 +225,7 @@ pub(crate) fn launch_command(
         manager.status().ok()
     };
     if config.cloud_init {
-        let plan = ProvisionPlan::new(vm.harness, &vm.extra_packages).ok();
+        let plan = ProvisionPlan::for_vm(&config, &vm).ok();
         if let (Some(report), Some(plan)) = (&report, plan) {
             wait_for_provision(report.serial_log.as_deref(), &plan);
         }
