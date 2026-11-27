@@ -261,9 +261,7 @@ impl VmManager {
                 ),
             }
         }
-        let mut packages = self.vm.extra_packages.clone();
-        packages.extend(profile_plan.packages.iter().cloned());
-        let provision = ProvisionPlan::new(self.vm.harness, &packages)?;
+        let provision = ProvisionPlan::for_vm(&self.config, &self.vm)?;
         // Reserve the network slot before any process is spawned. `acquire`
         // also verifies that the host firewall marker is present in guarded
         // mode, so an unconfigured guard fails before virtiofsd or the VMM can

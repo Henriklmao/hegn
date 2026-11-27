@@ -6,6 +6,7 @@
 
 pub mod fs;
 pub mod math;
+pub mod path_complete;
 pub mod paths;
 pub mod permissions;
 pub mod process;

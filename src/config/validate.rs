@@ -200,6 +200,24 @@ pub fn safe_package_name(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
+/// Validate a named toolchain config slug.
+///
+/// Slugs become file names below `profiles_dir/configs`, so only lowercase
+/// letters, digits and inner dashes are accepted.
+pub fn safe_profile_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
@@ -359,6 +377,25 @@ mod tests {
         ];
         assert!(config.validate().is_ok(), "distinct names may share a port");
         assert_eq!(config.endpoint_ports(), vec![8080, 11434]);
+    }
+
+    #[test]
+    fn profile_names_are_short_lowercase_and_path_safe() {
+        for name in ["rust", "rust-2024", "9zip", "a", &"a".repeat(32)] {
+            assert!(safe_profile_name(name), "{name:?} must be valid");
+        }
+        for name in [
+            "",
+            "Rust",
+            "-rust",
+            "rust_1",
+            "rust.toml",
+            "rust/path",
+            "a b",
+            &"a".repeat(33),
+        ] {
+            assert!(!safe_profile_name(name), "{name:?} must be rejected");
+        }
     }
 
     #[test]

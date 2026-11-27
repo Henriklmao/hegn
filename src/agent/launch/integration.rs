@@ -28,7 +28,7 @@ pub enum Integration {
     External,
     /// Open a new tmux window running `hegn attach`.
     Tmux,
-    /// Open a new herdr pane running `hegn attach`.
+    /// Open a new herdr tab running `hegn attach`.
     Herdr,
 }
 
@@ -59,7 +59,7 @@ impl Integration {
             Self::Embedded => "TUI terminal pane (scrollback)",
             Self::External => "suspend the TUI, attach this terminal",
             Self::Tmux => "new tmux window running hegn attach",
-            Self::Herdr => "new herdr pane running hegn attach",
+            Self::Herdr => "new herdr tab running hegn attach",
         }
     }
 
@@ -96,8 +96,12 @@ pub enum LaunchAction {
     },
     /// Run a host command that opens another terminal.
     Spawn { program: String, args: Vec<String> },
-    /// Ask herdr for a pane, then run the attach command in it.
-    Herdr { pane_command: String, cwd: PathBuf },
+    /// Ask herdr for a new tab, then run the attach command in its root pane.
+    HerdrTab {
+        command: String,
+        cwd: PathBuf,
+        label: String,
+    },
 }
 
 /// Translate a resolved spec into the action the TUI/CLI should perform.
@@ -134,9 +138,10 @@ pub fn action(spec: &LaunchSpec, vm: &str, project: &Path, hegn: &Path) -> Resul
             if env::var("HERDR_ENV").ok().as_deref() != Some("1") {
                 bail!("herdr launch integration requires running hegn inside herdr");
             }
-            Ok(LaunchAction::Herdr {
-                pane_command: attach_shell_command(hegn, vm, command.as_deref(), spec.bar),
+            Ok(LaunchAction::HerdrTab {
+                command: attach_shell_command(hegn, vm, command.as_deref(), spec.bar),
                 cwd: project.to_path_buf(),
+                label: format!("hegn-{vm}"),
             })
         }
         Integration::Auto => unreachable!("Auto is resolved before building an action"),
@@ -167,42 +172,79 @@ pub fn attach_shell_command(hegn: &Path, vm: &str, command: Option<&str>, bar: b
         .join(" ")
 }
 
-/// Create a herdr pane and run the attach command in it.
-pub fn spawn_herdr(pane_command: &str, cwd: &Path) -> Result<()> {
-    let output = Command::new("herdr")
-        .args([
-            "pane",
-            "split",
-            "--current",
-            "--direction",
-            "right",
-            "--focus",
-        ])
-        .arg("--cwd")
-        .arg(cwd)
+/// Arguments for `herdr tab create`.
+fn herdr_tab_args(cwd: &Path, label: &str) -> Vec<String> {
+    vec![
+        "tab".into(),
+        "create".into(),
+        "--cwd".into(),
+        cwd.display().to_string(),
+        "--label".into(),
+        label.into(),
+        "--focus".into(),
+    ]
+}
+
+/// Extract an id from a JSON string or an object that carries one.
+fn id_from_value(value: Option<&serde_json::Value>, keys: &[&str]) -> Option<String> {
+    let value = value?;
+    if let Some(id) = value.as_str() {
+        return Some(id.to_string());
+    }
+    keys.iter().find_map(|key| {
+        value
+            .get(*key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    })
+}
+
+/// Parse the tab and root-pane ids from `herdr tab create --json` output.
+fn parse_tab_ids(stdout: &str) -> Result<(String, String)> {
+    let value: serde_json::Value = serde_json::from_str(stdout)
+        .with_context(|| format!("herdr returned invalid JSON for the new tab: {stdout}"))?;
+    let tab = id_from_value(value.pointer("/result/tab"), &["tab_id", "id"])
+        .or_else(|| id_from_value(value.pointer("/result/tab_id"), &["id"]))
+        .with_context(|| format!("herdr did not return a tab id (response: {stdout})"))?;
+    let root_pane = id_from_value(value.pointer("/result/root_pane"), &["pane_id", "id"])
+        .with_context(|| format!("herdr did not return a root pane id (response: {stdout})"))?;
+    Ok((tab, root_pane))
+}
+
+/// Create a herdr tab and run the attach command in its root pane.
+pub fn spawn_herdr_tab(command: &str, cwd: &Path, label: &str) -> Result<()> {
+    spawn_herdr_tab_with(Path::new("herdr"), command, cwd, label)
+}
+
+/// Whether the `herdr` binary can be executed.
+pub fn herdr_available() -> bool {
+    Command::new("herdr")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
+fn spawn_herdr_tab_with(program: &Path, command: &str, cwd: &Path, label: &str) -> Result<()> {
+    let output = Command::new(program)
+        .args(herdr_tab_args(cwd, label))
         .output()
         .context("failed to run herdr; is it installed?")?;
     if !output.status.success() {
         bail!(
-            "herdr pane split failed: {}",
+            "herdr tab create failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let value: serde_json::Value = serde_json::from_slice(&output.stdout)
-        .context("herdr returned invalid JSON for the new pane")?;
-    let pane = value
-        .pointer("/result/pane/pane_id")
-        .and_then(serde_json::Value::as_str)
-        .context("herdr did not return a pane id")?;
-    let output = Command::new("herdr")
-        .args(["pane", "run", pane, pane_command])
+    let (tab, root_pane) = parse_tab_ids(&String::from_utf8_lossy(&output.stdout))?;
+    let output = Command::new(program)
+        .args(["pane", "run", &root_pane, command])
         .output()
         .context("failed to run the launch command in herdr")?;
     if !output.status.success() {
-        bail!(
-            "herdr pane run failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        // Do not leave an empty tab behind when the command could not run.
+        let _ = Command::new(program).args(["tab", "close", &tab]).output();
+        bail!("herdr pane run failed: {message}");
     }
     Ok(())
 }
@@ -339,6 +381,73 @@ mod tests {
                 command: "opencode --model test".into()
             }
         );
+    }
+
+    #[test]
+    fn herdr_tab_args_carry_cwd_label_and_focus() {
+        assert_eq!(
+            herdr_tab_args(Path::new("/tmp/demo"), "hegn-demo"),
+            vec![
+                "tab",
+                "create",
+                "--cwd",
+                "/tmp/demo",
+                "--label",
+                "hegn-demo",
+                "--focus"
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_tab_ids_accepts_strings_and_objects() {
+        let (tab, pane) =
+            parse_tab_ids(r#"{"result":{"tab":"tab_1","root_pane":"pane_1"}}"#).unwrap();
+        assert_eq!((tab.as_str(), pane.as_str()), ("tab_1", "pane_1"));
+        let (tab, pane) =
+            parse_tab_ids(r#"{"result":{"tab":{"tab_id":"t"},"root_pane":{"pane_id":"p"}}}"#)
+                .unwrap();
+        assert_eq!((tab.as_str(), pane.as_str()), ("t", "p"));
+    }
+
+    #[test]
+    fn parse_tab_ids_rejects_garbage_and_missing_panes() {
+        assert!(parse_tab_ids("not json").is_err());
+        let err = parse_tab_ids(r#"{"result":{"tab":"tab_1"}}"#)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("root pane"), "{err}");
+        assert!(err.contains("response"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_pane_run_closes_the_new_tab() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let program = dir.path().join("herdr");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n\
+                 'tab create') echo '{{\"result\":{{\"tab\":\"t1\",\"root_pane\":\"p1\"}}}}' ;;\n\
+                 'pane run') echo boom >&2; exit 1 ;;\nesac\nexit 0\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err =
+            spawn_herdr_tab_with(&program, "hegn attach demo", Path::new("/tmp"), "hegn-demo")
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("pane run failed"), "{err}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(calls.contains("tab create"), "{calls}");
+        assert!(calls.contains("tab close t1"), "{calls}");
     }
 
     #[test]

@@ -24,9 +24,9 @@ use crate::session::ssh::{SshIdentity, SshTarget, TitleGuard};
 use crate::tui::App;
 use crate::tui::app::{Effect, ToastLevel};
 use crate::tui::jobs::{
-    spawn_apply_vm, spawn_assign_project, spawn_attach_vm, spawn_create_vm, spawn_delete_vm,
-    spawn_fork_workspace, spawn_image_download, spawn_scan, spawn_set_primary, spawn_start_vm,
-    spawn_stop_vm, spawn_unassign_project,
+    spawn_apply_vm, spawn_assign_project, spawn_attach_vm, spawn_clone, spawn_create_vm,
+    spawn_delete_vm, spawn_fork_workspace, spawn_image_download, spawn_scan, spawn_set_primary,
+    spawn_start_vm, spawn_stop_vm, spawn_unassign_project,
 };
 use crate::tui::launch::launch_agent;
 use crate::tui::messages::ScanMessage;
@@ -410,7 +410,7 @@ pub(super) fn handle_effects(
                 harness,
                 vcpus,
                 memory_mib,
-                packages,
+                profiles,
             } => {
                 app.toast(format!("creating VM {name}…"), ToastLevel::Info);
                 spawn_create_vm(
@@ -419,7 +419,7 @@ pub(super) fn handle_effects(
                     harness,
                     vcpus,
                     memory_mib,
-                    packages,
+                    profiles,
                     scan_tx.clone(),
                 );
             }
@@ -451,14 +451,46 @@ pub(super) fn handle_effects(
                 app.toast(format!("forking {parent}…"), ToastLevel::Info);
                 spawn_fork_workspace(app.config.clone(), parent, name, mode, scan_tx.clone());
             }
+            Effect::CloneProject(plan) => {
+                app.toast(format!("cloning {}…", plan.url), ToastLevel::Info);
+                spawn_clone(plan, scan_tx.clone());
+            }
             Effect::LaunchAgent { spec, vm, project } => {
                 launch_agent(terminal, app, spec, vm, project)?;
             }
             Effect::AttachConsole { vm } => {
+                app.pending_launch = None;
+                let integration = app.config.launch.integration.resolve();
+                let multiplexed = match integration {
+                    crate::agent::launch::Integration::Herdr => {
+                        if crate::agent::launch::herdr_available() {
+                            true
+                        } else {
+                            app.toast(
+                                "herdr not found – attaching in this terminal",
+                                ToastLevel::Warn,
+                            );
+                            false
+                        }
+                    }
+                    crate::agent::launch::Integration::Tmux => true,
+                    _ => false,
+                };
+                if multiplexed {
+                    // The TUI keeps running; the tab/window owns the session.
+                    match super::launch::attach_multiplexed(app, &vm) {
+                        Ok(message) => app.toast(message, ToastLevel::Info),
+                        Err(err) => {
+                            let message = format!("attach to {vm} failed: {err:#}");
+                            app.toast(message.clone(), ToastLevel::Error);
+                            app.show_error("Attach failed", message);
+                        }
+                    }
+                    continue;
+                }
                 // External sessions are SSH over the control TAP. The embedded
                 // serial console is a separate transport and stays untouched;
                 // there is no `ensure_console()` or reattach on this path.
-                app.pending_launch = None;
                 let config = app.config.clone();
                 let result = attach_ssh_session(terminal, &config, &vm, None);
                 // The event loop only writes the window title when it changes,

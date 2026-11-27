@@ -92,7 +92,7 @@ pub(crate) fn open(
     let vm = vm_for_entry(&config, &entry)?;
     let guest_path = guest_path_for(&config, &vm, &entry.name)?;
     let registry = VmRegistry::new(config.clone());
-    let plan = ProvisionPlan::new(vm.harness, &vm.extra_packages).ok();
+    let plan = ProvisionPlan::for_vm(&config, &vm).ok();
     let manager = registry.manager(vm.clone())?;
     let report = if manager.is_running() {
         manager.status().ok()
@@ -144,7 +144,8 @@ pub(crate) fn open(
 }
 
 pub(crate) fn attach(
-    selector: Option<String>,
+    project: Option<String>,
+    requested_vm: Option<String>,
     serial: bool,
     no_bar: bool,
     command: Option<String>,
@@ -152,9 +153,23 @@ pub(crate) fn attach(
 ) -> Result<i32> {
     let transport = TransportChoice::from_serial(serial);
     let registry = VmRegistry::new(config.clone());
-    let vm = match selector {
-        Some(selector) => registry.resolve(&selector)?,
-        None => only_running_vm(&registry)?,
+    let (vm, guest_path) = match (project.as_deref(), requested_vm.as_deref()) {
+        (Some(project), _) => {
+            let entry = resolve_project_entry(&config, project)?;
+            let vm = vm_for_entry(&config, &entry)?;
+            let guest = Some(guest_path_for(&config, &vm, &entry.name)?);
+            (vm, guest)
+        }
+        (None, Some(vm)) => {
+            let vm = registry.resolve(vm)?;
+            let guest = primary_guest_path(&config, &vm)?.or_else(|| Some("/workspace".into()));
+            (vm, guest)
+        }
+        (None, None) => {
+            let vm = only_running_vm(&registry)?;
+            let guest = primary_guest_path(&config, &vm)?;
+            (vm, guest)
+        }
     };
     // VmConsole::attach re-verifies the recorded pid, VM binary and relay.
     let manager = registry.manager(vm.clone())?;
@@ -174,8 +189,6 @@ pub(crate) fn attach(
         TransportChoice::Ssh => {
             let session = running_session(&manager, &vm)?;
             let target = ssh_target(&config, &vm, &session)?;
-            // Attach has no project selector; start in the VM primary.
-            let guest_path = primary_guest_path(&config, &vm).ok().flatten();
             let remote = ssh_session_command(guest_path.as_deref(), command.as_deref());
             run_ssh_session(&target, remote.as_deref())
         }
@@ -212,7 +225,7 @@ pub(crate) fn launch_command(
         manager.status().ok()
     };
     if config.cloud_init {
-        let plan = ProvisionPlan::new(vm.harness, &vm.extra_packages).ok();
+        let plan = ProvisionPlan::for_vm(&config, &vm).ok();
         if let (Some(report), Some(plan)) = (&report, plan) {
             wait_for_provision(report.serial_log.as_deref(), &plan);
         }
@@ -298,8 +311,12 @@ pub(crate) fn launch_command(
             }
             Ok(0)
         }
-        LaunchAction::Herdr { pane_command, cwd } => {
-            launch::spawn_herdr(&pane_command, &cwd)?;
+        LaunchAction::HerdrTab {
+            command,
+            cwd,
+            label,
+        } => {
+            launch::spawn_herdr_tab(&command, &cwd, &label)?;
             Ok(0)
         }
     }
@@ -336,12 +353,17 @@ fn forward_serial_transport(action: LaunchAction, serial: bool) -> LaunchAction 
             }
             LaunchAction::Spawn { program, args }
         }
-        LaunchAction::Herdr {
-            mut pane_command,
+        LaunchAction::HerdrTab {
+            mut command,
             cwd,
+            label,
         } => {
-            pane_command.push_str(" --serial");
-            LaunchAction::Herdr { pane_command, cwd }
+            command.push_str(" --serial");
+            LaunchAction::HerdrTab {
+                command,
+                cwd,
+                label,
+            }
         }
         other => other,
     }
@@ -392,7 +414,7 @@ mod tests {
     #[test]
     fn attach_without_a_session_is_a_hard_error() {
         let (_dir, config) = config();
-        let err = attach(None, false, false, None, config)
+        let err = attach(None, None, false, false, None, config)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no running VM"), "{err}");
@@ -424,14 +446,15 @@ mod tests {
         assert!(args.last().unwrap().ends_with(" --serial"));
         assert!(args.last().unwrap().contains("--no-bar"));
 
-        let herdr = LaunchAction::Herdr {
-            pane_command: "hegn attach demo".into(),
+        let herdr = LaunchAction::HerdrTab {
+            command: "hegn attach demo".into(),
             cwd: std::path::PathBuf::from("/tmp/demo"),
+            label: "hegn-demo".into(),
         };
-        let LaunchAction::Herdr { pane_command, .. } = forward_serial_transport(herdr, true) else {
+        let LaunchAction::HerdrTab { command, .. } = forward_serial_transport(herdr, true) else {
             panic!("expected a herdr action");
         };
-        assert_eq!(pane_command, "hegn attach demo --serial");
+        assert_eq!(command, "hegn attach demo --serial");
 
         let ssh = LaunchAction::Spawn {
             program: "tmux".into(),

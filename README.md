@@ -70,6 +70,10 @@ to trust them with your whole machine. hegn gives every project a boundary:
   [Projects, VMs and workspaces](docs/projects-and-vms.md#parallel-workspaces).
 - **Ready-made harnesses** for OpenCode, Claude Code, Codex, pi, Prime Agent, Aider
   and Gemini CLI. Each VM installs its harness tools automatically on first boot.
+- **Toolchain configs.** Add named, reusable toolchains such as Rust, Python,
+  Node, Svelte, Go, C/C++, Java and a data/ML base on top of any harness
+  (`hegn vm create --profile rust,svelte`). Override or add your own in
+  `profiles/configs/<slug>.toml`.
 - **Profiles** pass API keys, config files and skills into the VM. Skills are
   copied into the per-VM profile, never linked to your host skill folders, so the
   guest cannot change the real skill folders.
@@ -86,7 +90,9 @@ to trust them with your whole machine. hegn gives every project a boundary:
   `--json` output for scripts.
 - **SSH sessions and a recovery console.** Every VM has a private control TAP for
   SSH. Each attach gets its own guest PTY, so several terminals, tmux panes or
-  full-screen TUIs run in parallel. The serial console stays available with
+  full-screen TUIs run in parallel. Inside herdr or tmux the TUI opens a new
+  tab or window for an attach and keeps running; `hegn attach` itself always
+  uses the current terminal. The serial console stays available with
   `hegn attach <vm> --serial` for boot and recovery; the control link has no
   egress.
 - **Private logs** of every session, with terminal control sequences removed when
@@ -127,6 +133,23 @@ hegn project create my-app --vm dev
 # 4. Open the terminal UI and start the VM from there
 hegn
 ```
+
+Add an existing project in one of three ways:
+
+```bash
+# New: create a seeded directory, git repository, AGENTS.md and README
+hegn project create my-app --vm dev
+
+# Link: keep the project where it is and add a symlink to the picker
+hegn project import ~/code/existing --vm dev
+
+# Clone: fetch over HTTPS or SSH into ~/Projects/hegn, then scan it
+hegn project clone https://github.com/example/project.git --vm dev
+```
+
+In the TUI, press `→` (or `c` for New and `h` for Link) to open the unified
+add-project modal. The Clone tab disables hooks, LFS smudging and local protocol
+access, scans the result and shows a report with an explicit Delete action.
 
 From the command line, the same steps look like this:
 
