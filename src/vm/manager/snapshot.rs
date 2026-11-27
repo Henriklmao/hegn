@@ -818,9 +818,7 @@ pub(super) async fn restore_snapshot_locked(
             snapshot.name
         );
     }
-    let mut packages = vm.extra_packages.clone();
-    packages.extend(profile_plan.packages.iter().cloned());
-    let provision = ProvisionPlan::new(vm.harness, &packages)?;
+    let provision = ProvisionPlan::for_vm(config, vm)?;
     if config.network == crate::config::NetworkMode::Off
         && config.cloud_init
         && vm.harness != Harness::Shell

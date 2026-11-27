@@ -29,7 +29,9 @@ export DEBIAN_FRONTEND=noninteractive
 export PATH="/root/.local/bin:/usr/local/bin:$PATH"
 MARKER={marker}
 PACKAGE_MARKER={package_marker}
+PROFILE_MARKER={profile_marker}
 PACKAGE_HASH={package_hash}
+PROFILES={profiles}
 PROVISION_ID={provision_id}
 
 progress() {{
@@ -134,6 +136,7 @@ if [ -e "$MARKER" ] && [ ! -f "$PACKAGE_MARKER" ]; then
   # Upgrade from a hegn version without a package marker: keep the existing,
   # already provisioned harness instead of hitting the network again.
   echo "$PACKAGE_HASH" > "$PACKAGE_MARKER"
+  echo "$PROFILES" > "$PROFILE_MARKER"
   echo "hegn: recorded the existing package set"
   progress ready
   exit 0
@@ -156,7 +159,9 @@ progress packages
 "#,
             marker = Self::marker(),
             package_marker = Self::package_marker(),
+            profile_marker = Self::profile_marker(),
             package_hash = self.package_hash(),
+            profiles = shell_quote(&self.profiles.join(" ")),
             provision_id = shell_quote(provision_id),
         );
         if !self.packages.is_empty() {
@@ -164,8 +169,17 @@ progress packages
             script.push_str(&self.packages.join(" "));
             script.push_str(" || { echo \"hegn: package installation failed\" >&2; exit 1; }\n");
         }
+        if !self.toolchain_commands.is_empty() {
+            script.push_str("progress toolchains\n");
+            script.push_str("echo \"hegn: installing toolchain configs\"\n");
+            for command in &self.toolchain_commands {
+                script.push_str(command);
+                script.push('\n');
+            }
+        }
         script.push_str(
             r#"echo "$PACKAGE_HASH" > "$PACKAGE_MARKER"
+echo "$PROFILES" > "$PROFILE_MARKER"
 apt-get clean || true
 if [ -e "$MARKER" ]; then
   echo "hegn: harness already installed; package list updated"
