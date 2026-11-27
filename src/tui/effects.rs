@@ -452,7 +452,10 @@ pub(super) fn handle_effects(
                 spawn_fork_workspace(app.config.clone(), parent, name, mode, scan_tx.clone());
             }
             Effect::CloneProject(plan) => {
-                app.toast(format!("cloning {}…", plan.url), ToastLevel::Info);
+                app.toast(
+                    format!("cloning {}…", crate::project::redact_clone_url(&plan.url)),
+                    ToastLevel::Info,
+                );
                 spawn_clone(plan, scan_tx.clone());
             }
             Effect::LaunchAgent { spec, vm, project } => {

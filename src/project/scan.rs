@@ -198,6 +198,22 @@ fn scan_git_config(repo: &Path, report: &mut RepoReport) {
     }
 }
 
+/// Resolve `.` and `..` without touching the filesystem, so missing targets
+/// are still compared against the repository root.
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
+}
+
 fn include_outside_repo(value: &str, root: &Path) -> bool {
     let value = value.trim();
     if value.is_empty() {
@@ -212,7 +228,7 @@ fn include_outside_repo(value: &str, root: &Path) -> bool {
     };
     match resolved.canonicalize() {
         Ok(path) => !path.starts_with(root),
-        Err(_) => !resolved.starts_with(root),
+        Err(_) => !lexical_normalize(&resolved).starts_with(root),
     }
 }
 
@@ -360,7 +376,14 @@ fn scan_symlink(path: &Path, root: &Path, report: &mut RepoReport) {
     let absolute = link.is_absolute();
     let escaping = match fs::canonicalize(path) {
         Ok(target) => !target.starts_with(root),
-        Err(_) => absolute,
+        Err(_) => {
+            let target = if link.is_absolute() {
+                link.clone()
+            } else {
+                path.parent().unwrap_or(root).join(&link)
+            };
+            !lexical_normalize(&target).starts_with(root)
+        }
     };
     if escaping {
         report.findings.push(finding(
@@ -534,6 +557,25 @@ mod tests {
         assert!(rules.contains(&"git_include"), "{rules:?}");
         assert!(rules.contains(&"core_sshcommand"), "{rules:?}");
         assert!(rules.contains(&"lfs_url"), "{rules:?}");
+    }
+
+    #[test]
+    fn relative_include_and_symlink_escapes_are_reported_without_existing_targets() {
+        let repo = Repo::new();
+        repo.write(
+            ".git/config",
+            "[include]\n\tpath = ../../outside.gitconfig\n",
+        );
+        std::os::unix::fs::symlink(
+            "../../dangling-outside-target",
+            repo.path().join("dangling"),
+        )
+        .unwrap();
+
+        let report = scan_repo(repo.path());
+        let rules = rules(&report);
+        assert!(rules.contains(&"git_include"), "{rules:?}");
+        assert!(rules.contains(&"escaping_symlink"), "{rules:?}");
     }
 
     #[test]
