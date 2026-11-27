@@ -91,9 +91,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                 }
             }
             for profile in profiles {
-                if !vm.profiles.iter().any(|existing| existing == &profile) {
-                    vm.profiles.push(profile);
-                }
+                vm.profiles.push(profile);
             }
             vm.validate()?;
             // Resolve the config list once so an unknown slug fails before the
