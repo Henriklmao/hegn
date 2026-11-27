@@ -29,7 +29,7 @@ pub(crate) fn project_hints(app: &App) -> Vec<Hint<'static>> {
     vec![
         Hint::new("c", "new", ActionId::Create, "hegn project create"),
         Hint::new("h", "link", ActionId::Import, "hegn project import"),
-        Hint::new("/", "filter", ActionId::Refresh, "hegn projects"),
+        Hint::new("/", "filter", ActionId::Filter, "hegn projects"),
     ]
 }
 
@@ -377,6 +377,18 @@ mod tests {
         assert!(text.contains("vms (1)"), "{text}");
         assert!(text.contains("⬢ rust"), "{text}");
         assert_eq!(hits.vms.len(), 1);
+    }
+
+    #[test]
+    fn dashboard_filter_hint_starts_the_search() {
+        let (_dir, mut app) = app();
+        let hint = super::project_hints(&app)
+            .into_iter()
+            .find(|hint| hint.key == "/")
+            .expect("filter hint");
+        assert_eq!(hint.action, crate::tui::app::ActionId::Filter);
+        app.handle_action(hint.action);
+        assert!(app.searching, "the filter chip must focus the search");
     }
 
     #[test]
