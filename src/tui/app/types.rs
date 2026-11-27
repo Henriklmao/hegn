@@ -78,7 +78,7 @@ impl ProjectSection {
             Focus::Snapshots => Self::Snapshots,
             Focus::Health => Self::Health,
             Focus::Git => Self::Git,
-            Focus::Projects | Focus::Vm | Focus::Tools => Self::Vm,
+            _ => Self::Vm,
         }
     }
 }
@@ -128,7 +128,7 @@ impl VmSection {
             Focus::Snapshots => Self::Snapshots,
             Focus::Tools => Self::Tools,
             Focus::Health => Self::Health,
-            Focus::Vm | Focus::Git => Self::Projects,
+            _ => Self::Projects,
         }
     }
 }
@@ -136,12 +136,11 @@ impl VmSection {
 /// Terminal geometry on the project screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectView {
-    /// One-line terminal strip; the composed project page fills the window.
-    Compact,
-    /// Terminal on the right at 55%; section headers collapsed on the left.
+    /// Sections stacked on the left at 45 %, terminal on the right.
     Split,
-    /// One section expanded on the left at 70%; terminal on the right at 30%.
-    Section,
+    /// The focused section fills the body; siblings collapse to one-line
+    /// headers and the terminal becomes a one-line strip.
+    Focus,
 }
 
 /// Vim-style input mode for the terminal view.
@@ -165,6 +164,12 @@ pub enum Focus {
     Git,
     /// Tool profile, packages and resources section of the VM screen.
     Tools,
+    /// Dashboard VM list.
+    Vms,
+    /// Dashboard project details.
+    Details,
+    /// Dashboard preview.
+    Preview,
 }
 
 /// Side effects that need the terminal to be released (editor/lazygit), an
@@ -460,6 +465,189 @@ pub enum ActionId {
     CompletePath,
     Zoxide,
     Close,
+    /// Focus the numbered pane/section (`1`-`4`).
+    Pane1,
+    Pane2,
+    Pane3,
+    Pane4,
+    /// Open the action palette.
+    Palette,
+    /// Create a manual git checkpoint for the active project.
+    GitCheckpoint,
+    /// Open the add-project modal on its clone tab.
+    OpenCloneProject,
+}
+
+/// One entry in the action palette. `shortcut` is documentation only; the
+/// palette runs the [`ActionId`] directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteAction {
+    pub label: &'static str,
+    pub action: ActionId,
+    pub shortcut: Option<&'static str>,
+}
+
+pub const PALETTE_ACTIONS: &[PaletteAction] = &[
+    PaletteAction {
+        label: "Open project + attach",
+        action: ActionId::Open,
+        shortcut: Some("Enter"),
+    },
+    PaletteAction {
+        label: "New project…",
+        action: ActionId::Create,
+        shortcut: Some("c"),
+    },
+    PaletteAction {
+        label: "Link existing project…",
+        action: ActionId::Import,
+        shortcut: Some("h"),
+    },
+    PaletteAction {
+        label: "Clone repository…",
+        action: ActionId::OpenCloneProject,
+        shortcut: Some("c"),
+    },
+    PaletteAction {
+        label: "Assign project to VM…",
+        action: ActionId::AssignProject,
+        shortcut: Some("a"),
+    },
+    PaletteAction {
+        label: "Fork workspace…",
+        action: ActionId::ForkWorkspace,
+        shortcut: Some("f"),
+    },
+    PaletteAction {
+        label: "Detach project…",
+        action: ActionId::DetachProject,
+        shortcut: Some("D"),
+    },
+    PaletteAction {
+        label: "Delete project…",
+        action: ActionId::DeleteProject,
+        shortcut: Some("d"),
+    },
+    PaletteAction {
+        label: "New VM…",
+        action: ActionId::NewVm,
+        shortcut: Some("n"),
+    },
+    PaletteAction {
+        label: "Delete VM…",
+        action: ActionId::DeleteVm,
+        shortcut: Some("D"),
+    },
+    PaletteAction {
+        label: "VM config…",
+        action: ActionId::VmConfig,
+        shortcut: Some("e"),
+    },
+    PaletteAction {
+        label: "Project settings…",
+        action: ActionId::ProjectConfig,
+        shortcut: Some("Space"),
+    },
+    PaletteAction {
+        label: "Settings…",
+        action: ActionId::GlobalConfig,
+        shortcut: Some("Space"),
+    },
+    PaletteAction {
+        label: "Run doctor",
+        action: ActionId::Doctor,
+        shortcut: Some("Space"),
+    },
+    PaletteAction {
+        label: "Download VM images",
+        action: ActionId::DownloadImages,
+        shortcut: None,
+    },
+    PaletteAction {
+        label: "Refresh projects and VMs",
+        action: ActionId::Refresh,
+        shortcut: Some("r"),
+    },
+    PaletteAction {
+        label: "New snapshot",
+        action: ActionId::NewSnapshot,
+        shortcut: Some("n"),
+    },
+    PaletteAction {
+        label: "Restore snapshot…",
+        action: ActionId::Restore,
+        shortcut: Some("Enter"),
+    },
+    PaletteAction {
+        label: "Delete snapshot…",
+        action: ActionId::DeleteSnapshot,
+        shortcut: Some("d"),
+    },
+    PaletteAction {
+        label: "Start / attach VM",
+        action: ActionId::StartVm,
+        shortcut: Some("s"),
+    },
+    PaletteAction {
+        label: "Stop VM…",
+        action: ActionId::StopVm,
+        shortcut: Some("S"),
+    },
+    PaletteAction {
+        label: "Apply VM (restart)",
+        action: ActionId::ApplyVm,
+        shortcut: Some("A"),
+    },
+    PaletteAction {
+        label: "Attach external console",
+        action: ActionId::ToggleRaw,
+        shortcut: Some("Enter"),
+    },
+    PaletteAction {
+        label: "Launch agent / command",
+        action: ActionId::Launch,
+        shortcut: Some("L"),
+    },
+    PaletteAction {
+        label: "Open editor",
+        action: ActionId::Edit,
+        shortcut: Some("e"),
+    },
+    PaletteAction {
+        label: "Open lazygit",
+        action: ActionId::Lazygit,
+        shortcut: Some("g"),
+    },
+    PaletteAction {
+        label: "Git checkpoint",
+        action: ActionId::GitCheckpoint,
+        shortcut: Some("c"),
+    },
+    PaletteAction {
+        label: "Key bindings",
+        action: ActionId::Help,
+        shortcut: Some("?"),
+    },
+    PaletteAction {
+        label: "Back to dashboard",
+        action: ActionId::Back,
+        shortcut: Some("Esc"),
+    },
+    PaletteAction {
+        label: "Quit hegn",
+        action: ActionId::Quit,
+        shortcut: Some("q"),
+    },
+];
+
+/// Filtered palette entries for the current query.
+pub fn filter_palette(query: &str) -> Vec<PaletteAction> {
+    let query = query.trim().to_lowercase();
+    PALETTE_ACTIONS
+        .iter()
+        .copied()
+        .filter(|action| query.is_empty() || action.label.to_lowercase().contains(&query))
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1045,8 +1233,33 @@ impl HelpState {
     }
 }
 
+/// Action palette: a typed substring filter over [`PALETTE_ACTIONS`].
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    pub query: String,
+    pub cursor: usize,
+    pub scroll: usize,
+}
+
+impl PaletteState {
+    pub fn actions(&self) -> Vec<PaletteAction> {
+        filter_palette(&self.query)
+    }
+
+    pub fn clamp(&mut self) {
+        let len = self.actions().len();
+        if len == 0 {
+            self.cursor = 0;
+            self.scroll = 0;
+        } else if self.cursor >= len {
+            self.cursor = len - 1;
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Modal {
+    Palette(PaletteState),
     AddProject(AddProjectForm),
     CloneReport(CloneReportModal),
     Doctor(DoctorModal),
@@ -1115,6 +1328,10 @@ pub struct App {
     /// Indices into [`App::vms`] for the selected project.
     pub vm_visible: Vec<usize>,
     pub vm_selected: usize,
+    /// Selected row in the dashboard's all-VM pane.
+    pub dashboard_vm_selected: usize,
+    /// Clickable rows in the dashboard's all-VM pane.
+    pub dashboard_vm_rows: Vec<RowHit>,
     pub(super) vm_project: Option<PathBuf>,
     pub vm_rows: Vec<RowHit>,
     /// Projects assigned to [`App::vm_open`].

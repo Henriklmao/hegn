@@ -42,8 +42,7 @@ impl App {
                     form.config_cursor = form.config_cursor.saturating_sub(1);
                 } else if self.modal.is_some() {
                     self.scroll_modal(-3);
-                } else if self.screen == Screen::Project
-                    && self.project_view != ProjectView::Compact
+                } else if self.screen == Screen::Project && self.project_view == ProjectView::Split
                 {
                     self.scroll = self.scroll.saturating_add(3).min(self.terminal.len());
                 } else {
@@ -59,8 +58,7 @@ impl App {
                         (form.config_cursor + 1).min(form.configs.len().saturating_sub(1));
                 } else if self.modal.is_some() {
                     self.scroll_modal(3);
-                } else if self.screen == Screen::Project
-                    && self.project_view != ProjectView::Compact
+                } else if self.screen == Screen::Project && self.project_view == ProjectView::Split
                 {
                     self.scroll = self.scroll.saturating_sub(3);
                 } else {
@@ -180,10 +178,8 @@ impl App {
                 {
                     self.screen = Screen::Project;
                     self.focus = hit.section.focus();
-                    if self.project_view != ProjectView::Compact {
-                        self.project_view = ProjectView::Section;
-                        self.terminal_focus = false;
-                    }
+                    self.project_view = ProjectView::Focus;
+                    self.terminal_focus = false;
                 }
                 if let Some(hit) = self
                     .vm_section_hits
@@ -380,21 +376,21 @@ mod tests {
         app.handle_mouse(click(1, 1));
 
         assert_eq!(app.focus, Focus::Snapshots);
-        assert_eq!(app.project_view, ProjectView::Section);
+        assert_eq!(app.project_view, ProjectView::Focus);
         assert!(!app.terminal_focus);
 
-        app.project_view = ProjectView::Compact;
+        app.project_view = ProjectView::Split;
         app.focus = Focus::Vm;
         app.handle_mouse(click(1, 1));
         assert_eq!(app.focus, Focus::Snapshots);
-        assert_eq!(app.project_view, ProjectView::Compact);
+        assert_eq!(app.project_view, ProjectView::Focus);
     }
 
     #[test]
     fn clicking_the_terminal_pane_returns_to_normal_mode() {
         let (_dir, mut app) = test_app();
         app.attach_console(Box::new(FakeConsole::new("/projects/demo")));
-        app.project_view = ProjectView::Compact;
+        app.project_view = ProjectView::Split;
         app.terminal_focus = false;
         app.terminal_mode = TerminalMode::Insert;
         app.terminal_hit = Some(Rect::new(40, 0, 30, 20));

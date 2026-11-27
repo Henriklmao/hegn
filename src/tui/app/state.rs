@@ -44,7 +44,7 @@ impl App {
             screen: Screen::Dashboard,
             open_project: None,
             vm_open: None,
-            project_view: ProjectView::Compact,
+            project_view: ProjectView::Split,
             terminal_focus: false,
             section_hits: Vec::new(),
             vm_section_hits: Vec::new(),
@@ -65,6 +65,8 @@ impl App {
             vms,
             vm_visible: Vec::new(),
             vm_selected: 0,
+            dashboard_vm_selected: 0,
+            dashboard_vm_rows: Vec::new(),
             vm_project: None,
             vm_rows: Vec::new(),
             vm_members: Vec::new(),
@@ -451,6 +453,20 @@ impl App {
             .and_then(|&index| self.vms.get(index))
     }
 
+    /// VM selected in the dashboard's all-VM pane.
+    pub fn selected_dashboard_vm(&self) -> Option<&VmSummary> {
+        self.vms.get(self.dashboard_vm_selected)
+    }
+
+    /// Keep the dashboard VM selection inside the list after a refresh.
+    pub fn clamp_dashboard_vm_selection(&mut self) {
+        if self.vms.is_empty() {
+            self.dashboard_vm_selected = 0;
+        } else if self.dashboard_vm_selected >= self.vms.len() {
+            self.dashboard_vm_selected = self.vms.len() - 1;
+        }
+    }
+
     /// Rebuild the VM list so it only contains the VM of the project selected
     /// in the project list.
     pub fn refresh_vm_filter(&mut self) {
@@ -518,6 +534,7 @@ impl App {
             self.selected = index;
         }
         self.refresh_vm_filter_named(selected);
+        self.clamp_dashboard_vm_selection();
         self.refresh_vm_members();
         self.refresh_project_snapshots();
         self.refresh_vm_snapshots();
@@ -545,7 +562,12 @@ impl App {
 
     pub fn focus_next(&mut self) {
         if self.screen == Screen::Dashboard {
-            self.focus = Focus::Projects;
+            self.focus = match self.focus {
+                Focus::Projects => Focus::Vms,
+                Focus::Vms => Focus::Details,
+                Focus::Details => Focus::Preview,
+                _ => Focus::Projects,
+            };
             return;
         }
         if self.screen == Screen::Vm {
@@ -553,8 +575,7 @@ impl App {
                 Focus::Projects => Focus::Snapshots,
                 Focus::Snapshots => Focus::Tools,
                 Focus::Tools => Focus::Health,
-                Focus::Health => Focus::Projects,
-                Focus::Vm | Focus::Git => Focus::Projects,
+                _ => Focus::Projects,
             };
             return;
         }
@@ -562,11 +583,8 @@ impl App {
             Focus::Projects | Focus::Vm => Focus::Snapshots,
             Focus::Snapshots => Focus::Health,
             Focus::Health => Focus::Git,
-            Focus::Git | Focus::Tools => Focus::Vm,
+            _ => Focus::Vm,
         };
-        if self.project_view == ProjectView::Section {
-            self.project_section();
-        }
     }
 
     pub fn select_next(&mut self, delta: isize) {
@@ -587,7 +605,14 @@ impl App {
                 self.selected = clamp_index(self.selected, delta, max);
                 self.refresh_vm_filter();
             }
-            Focus::Vm | Focus::Tools => {}
+            Focus::Vms => {
+                if self.screen == Screen::Dashboard && !self.vms.is_empty() {
+                    let max = self.vms.len() - 1;
+                    self.dashboard_vm_selected =
+                        clamp_index(self.dashboard_vm_selected, delta, max);
+                }
+            }
+            Focus::Vm | Focus::Tools | Focus::Details | Focus::Preview => {}
             Focus::Snapshots => {
                 let (selected, len, screen) = if self.screen == Screen::Vm {
                     (

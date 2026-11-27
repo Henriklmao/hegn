@@ -32,9 +32,9 @@ pub(crate) fn render_terminal_strip(frame: &mut Frame, app: &App, area: Rect) ->
                 _ => MUTED,
             };
             let action = if app.session.is_some() {
-                "i to open · F2 attach"
+                "i to open"
             } else {
-                "Enter to open · F2 attach"
+                "Enter to open"
             };
             (format!(" terminal · {name} · {state} · {action} "), color)
         }
@@ -127,7 +127,7 @@ pub(crate) fn render_terminal_pane(frame: &mut Frame, app: &App, area: Rect) {
     if app.terminal_mode == TerminalMode::Normal {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "i type · Esc sections · F2 attach · Ctrl-B back",
+                "i type · Esc sections · Ctrl-B back",
                 Style::default().fg(MUTED),
             ))),
             input_inner,
@@ -135,7 +135,7 @@ pub(crate) fn render_terminal_pane(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.terminal_mode == TerminalMode::Raw {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "raw passthrough · F2 attach · Ctrl-B back",
+                "raw passthrough · Ctrl-B back",
                 Style::default().fg(YELLOW),
             ))),
             input_inner,
@@ -290,6 +290,7 @@ mod tests {
     #[test]
     fn collapsed_strip_describes_missing_running_and_attached_vms() {
         let (_dir, mut app) = project_app();
+        app.project_view = ProjectView::Focus;
         let (text, hits) = render(&app);
         assert!(hits.terminal_strip.is_some());
         assert!(text.contains("terminal · no VM · Enter to start"), "{text}");
@@ -299,19 +300,17 @@ mod tests {
         let (text, hits) = render(&app);
         assert!(hits.terminal_strip.is_some());
         assert!(
-            text.contains("terminal · build · running · Enter to open · F2 attach"),
+            text.contains("terminal · build · running · Enter to open"),
             "{text}"
         );
 
         app.attach_console(Box::new(FakeConsole {
             project: PathBuf::from("/projects/demo"),
         }));
-        app.project_view = ProjectView::Compact;
+        app.project_view = ProjectView::Split;
         let (text, _) = render(&app);
-        assert!(
-            text.contains("terminal · fake · running · i to open · F2 attach"),
-            "{text}"
-        );
+        assert!(text.contains("terminal · fake"), "{text}");
+        assert!(!text.contains("F2"), "F2 was removed:\n{text}");
     }
 
     #[test]

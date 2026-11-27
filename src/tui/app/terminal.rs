@@ -352,7 +352,7 @@ mod tests {
         app.selected = 0;
         app.open_project = Some(project);
         app.screen = Screen::Project;
-        let effects = app.handle_key(key(KeyCode::F(2)));
+        let effects = app.handle_action(ActionId::ToggleRaw);
         assert!(matches!(
             effects.as_slice(),
             [Effect::AttachConsole { vm }] if vm == "demo"

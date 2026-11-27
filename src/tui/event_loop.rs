@@ -49,8 +49,11 @@ pub(super) fn run_loop(
         terminal.draw(|frame| {
             hits = ui::draw(frame, app);
         })?;
-        app.footer_hits = hits.footer;
+        let mut clickable = hits.footer;
+        clickable.extend(hits.hints);
+        app.footer_hits = clickable;
         app.project_rows = hits.projects;
+        app.dashboard_vm_rows = hits.vms.clone();
         app.vm_rows = hits.vms;
         app.vm_member_rows = hits.vm_members;
         app.snapshot_rows = hits.snapshots;

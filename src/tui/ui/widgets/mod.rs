@@ -8,6 +8,12 @@ use ratatui::widgets::Paragraph;
 
 use crate::tui::app::{App, ScrollHit};
 
+mod hints;
+mod modal;
+
+pub(crate) use hints::{Hint, hint_bar};
+pub(crate) use modal::{Chrome, chrome, field, hint_line};
+
 use super::text::fit_line;
 use super::theme::{ACCENT, BORDER, TEXT};
 

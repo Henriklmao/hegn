@@ -1,15 +1,68 @@
-//! Reusable VM screen: projects, snapshots, tools and health.
+//! Reusable VM screen: projects, snapshots, tools and health in a 2x2 grid.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 
-use crate::tui::app::{App, VmSection, VmSectionHit};
+use crate::tui::app::{ActionId, App, VmSection, VmSectionHit};
 use crate::tui::ui::RenderHits;
 
+use super::super::widgets::{Hint, hint_bar};
 use super::health::render_health;
 use super::snapshots::render_snapshots;
 use super::vm_projects::render_vm_projects;
 use super::vm_tools::render_vm_tools;
+
+const MIN_HINT_HEIGHT: u16 = 6;
+
+pub(crate) fn hints(section: VmSection) -> Vec<Hint<'static>> {
+    match section {
+        VmSection::Projects => vec![
+            Hint::new("Enter", "open", ActionId::Open, "hegn open <project>"),
+            Hint::new(
+                "a",
+                "assign",
+                ActionId::AssignProject,
+                "hegn project assign",
+            ),
+            Hint::new("p", "primary", ActionId::SetPrimary, "hegn vm primary"),
+            Hint::new(
+                "d",
+                "detach",
+                ActionId::DetachProject,
+                "hegn project unassign",
+            ),
+            Hint::new("f", "fork", ActionId::ForkWorkspace, "hegn project fork"),
+        ],
+        VmSection::Snapshots => vec![
+            Hint::new(
+                "Enter",
+                "restore",
+                ActionId::Restore,
+                "hegn snapshot restore",
+            ),
+            Hint::new("n", "new", ActionId::NewSnapshot, "hegn snapshot create"),
+            Hint::new(
+                "d",
+                "delete",
+                ActionId::DeleteSnapshot,
+                "hegn snapshot delete",
+            ),
+        ],
+        VmSection::Tools => vec![
+            Hint::new("Enter", "shell", ActionId::Shell, "hegn attach --vm <vm>"),
+            Hint::new("s", "start", ActionId::StartVm, "hegn vm start"),
+            Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
+            Hint::new("A", "apply", ActionId::ApplyVm, "hegn vm apply"),
+            Hint::new(
+                "e",
+                "vm.toml",
+                ActionId::VmConfig,
+                "hegn config edit vm <vm>",
+            ),
+        ],
+        VmSection::Health => vec![Hint::new("r", "refresh", ActionId::Refresh, "hegn doctor")],
+    }
+}
 
 pub(crate) fn render_vm(frame: &mut Frame, app: &App, area: Rect) -> RenderHits {
     let columns = Layout::default()
@@ -28,41 +81,105 @@ pub(crate) fn render_vm(frame: &mut Frame, app: &App, area: Rect) -> RenderHits 
         .spacing(1)
         .split(columns[1]);
 
-    let projects = render_vm_projects(frame, app, left[0], 1);
-    render_vm_tools(frame, app, left[1], 3);
-    let snapshots = render_snapshots(frame, app, right[0], 2);
-    render_health(frame, app, right[1], 4);
+    let mut hits = RenderHits::default();
+    hits.vm_members = pane(
+        frame,
+        app,
+        left[0],
+        VmSection::Projects,
+        |frame, rect| render_vm_projects(frame, app, rect, 1),
+        &mut hits,
+    );
+    pane(
+        frame,
+        app,
+        left[1],
+        VmSection::Tools,
+        |frame, rect| {
+            render_vm_tools(frame, app, rect, 3);
+            Vec::new()
+        },
+        &mut hits,
+    );
+    hits.snapshots = pane(
+        frame,
+        app,
+        right[0],
+        VmSection::Snapshots,
+        |frame, rect| render_snapshots(frame, app, rect, 2),
+        &mut hits,
+    );
+    pane(
+        frame,
+        app,
+        right[1],
+        VmSection::Health,
+        |frame, rect| {
+            render_health(frame, app, rect, 4);
+            Vec::new()
+        },
+        &mut hits,
+    );
 
-    RenderHits {
-        vm_members: projects,
-        snapshots,
-        vm_sections: vec![
-            VmSectionHit {
-                rect: left[0],
-                section: VmSection::Projects,
-            },
-            VmSectionHit {
-                rect: right[0],
-                section: VmSection::Snapshots,
-            },
-            VmSectionHit {
-                rect: left[1],
-                section: VmSection::Tools,
-            },
-            VmSectionHit {
-                rect: right[1],
-                section: VmSection::Health,
-            },
-        ],
-        ..RenderHits::default()
+    hits.vm_sections = vec![
+        VmSectionHit {
+            rect: left[0],
+            section: VmSection::Projects,
+        },
+        VmSectionHit {
+            rect: right[0],
+            section: VmSection::Snapshots,
+        },
+        VmSectionHit {
+            rect: left[1],
+            section: VmSection::Tools,
+        },
+        VmSectionHit {
+            rect: right[1],
+            section: VmSection::Health,
+        },
+    ];
+    hits
+}
+
+fn pane<F>(
+    frame: &mut Frame,
+    app: &App,
+    area: Rect,
+    section: VmSection,
+    body: F,
+    hits: &mut RenderHits,
+) -> Vec<crate::tui::app::RowHit>
+where
+    F: FnOnce(&mut Frame, Rect) -> Vec<crate::tui::app::RowHit>,
+{
+    if area.height == 0 || area.width == 0 {
+        return Vec::new();
     }
+    let hint_rows = u16::from(area.height >= MIN_HINT_HEIGHT);
+    let content = Rect {
+        height: area.height.saturating_sub(hint_rows),
+        ..area
+    };
+    let rows = body(frame, content);
+    if hint_rows == 1 {
+        let chip_area = Rect {
+            y: area.y + area.height - 1,
+            x: area.x + 1,
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        hits.hints
+            .extend(hint_bar(frame, chip_area, &hints(section), app.hovered));
+    }
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Harness;
-    use crate::tui::app::Screen;
+    use crate::tui::app::{Focus, Screen};
     use crate::tui::ui::test_support::*;
     use crate::vm::registry::VmSummary;
     use std::path::PathBuf;
@@ -101,11 +218,25 @@ mod tests {
             "health",
             "OpenCode",
             "4 vCPU",
+            "preset",
         ] {
             assert!(text.contains(needle), "missing {needle} in:\n{text}");
         }
         assert_eq!(hits.vm_sections.len(), 4);
         assert!(text.contains("[1]"), "{text}");
         assert!(text.contains("[3]"), "{text}");
+        assert!(hits.hints.iter().any(|h| h.action == ActionId::Shell));
+    }
+
+    #[test]
+    fn tools_hint_chips_are_visible() {
+        let (_dir, mut app) = app();
+        app.vms = vec![summary(&app)];
+        app.open_vm_screen("rust".into());
+        app.focus = Focus::Tools;
+        let (text, hits) = render(&app);
+        assert!(text.contains("<Enter> shell"), "{text}");
+        assert!(text.contains("<A> apply"), "{text}");
+        assert!(hits.hints.iter().any(|h| h.action == ActionId::ApplyVm));
     }
 }

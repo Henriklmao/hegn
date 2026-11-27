@@ -88,10 +88,6 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
             Span::styled(" preset   ", Style::default().fg(MUTED)),
             Span::styled(provisioning, Style::default().fg(TEXT)),
         ]),
-        Line::from(Span::styled(
-            " Enter shell · s start · S stop · A apply · e vm.toml",
-            Style::default().fg(MUTED),
-        )),
     ];
     if let Some(summary) = summary
         && let Some(log) = &summary.serial_log
