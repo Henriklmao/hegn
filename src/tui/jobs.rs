@@ -145,7 +145,7 @@ pub(super) fn spawn_start_vm(
                 }
             };
             let harness = manager.vm().harness;
-            let plan = ProvisionPlan::new(harness, &manager.vm().extra_packages).ok();
+            let plan = ProvisionPlan::for_vm(&config, manager.vm()).ok();
             let was_running = manager.is_running();
             let started = if was_running {
                 manager.status().ok()
@@ -226,8 +226,7 @@ fn spawn_lifecycle(
             let result = match operation {
                 Lifecycle::Stop => registry.stop(&vm),
                 Lifecycle::Apply => registry.manager_by_name(&vm).and_then(|manager| {
-                    let plan =
-                        ProvisionPlan::new(manager.vm().harness, &manager.vm().extra_packages).ok();
+                    let plan = ProvisionPlan::for_vm(registry.config(), manager.vm()).ok();
                     let report = manager.apply()?;
                     if let (Some(log), Some(plan)) = (report.serial_log.clone(), plan) {
                         spawn_provision_watch(log, plan, thread_tx.clone());
@@ -269,7 +268,7 @@ pub(super) fn spawn_create_vm(
     harness: Harness,
     vcpus: u8,
     memory_mib: u32,
-    packages: Vec<String>,
+    profiles: Vec<String>,
     tx: mpsc::Sender<ScanMessage>,
 ) {
     let thread_tx = tx.clone();
@@ -284,19 +283,11 @@ pub(super) fn spawn_create_vm(
                 let mut vm = VmConfig::from_config(&config, &name, Some(harness));
                 vm.vcpus = vcpus;
                 vm.memory_mib = memory_mib;
-                for package in packages {
-                    if !crate::config::safe_package_name(&package) {
-                        anyhow::bail!("invalid package name: {package:?}");
-                    }
-                    if !vm
-                        .extra_packages
-                        .iter()
-                        .any(|existing| existing == &package)
-                    {
-                        vm.extra_packages.push(package);
-                    }
-                }
+                vm.profiles = profiles;
                 vm.validate()?;
+                // Resolve once so an unknown config fails with the available
+                // list before the VM directory is written.
+                crate::agent::profile::ProfileStore::new(&config).resolve(&vm)?;
                 store.save(&vm)?;
                 Ok(())
             })();
@@ -677,7 +668,7 @@ mod tests {
             Harness::Shell,
             2,
             2048,
-            vec!["git".into()],
+            vec!["rust".into()],
             tx,
         );
         let ScanMessage::VmsChanged { note, level } = rx
@@ -689,7 +680,7 @@ mod tests {
         assert_eq!(level, ToastLevel::Info, "{note}");
         let vm = VmStore::new(&config).load("rust").unwrap();
         assert_eq!(vm.vcpus, 2);
-        assert!(vm.extra_packages.contains(&"git".to_string()));
+        assert_eq!(vm.profiles, vec!["rust".to_string()]);
 
         let (tx, rx) = mpsc::channel();
         spawn_create_vm(

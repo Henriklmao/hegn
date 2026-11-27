@@ -198,11 +198,20 @@ impl App {
     }
 
     pub(super) fn open_create_vm_form(&mut self) {
-        self.modal = Some(Modal::CreateVm(CreateVmForm::new(
+        let form = self.create_vm_form();
+        self.modal = Some(Modal::CreateVm(form));
+    }
+
+    pub(super) fn create_vm_form(&self) -> CreateVmForm {
+        let mut form = CreateVmForm::new(
             self.config.harness,
             self.config.vcpus,
             self.config.memory_mib,
-        )));
+        );
+        if let Ok(entries) = crate::agent::profile::ProfileStore::new(&self.config).list_configs() {
+            form.load_configs(&entries);
+        }
+        form
     }
 
     pub(super) fn effect_for_selected(
@@ -810,9 +819,9 @@ impl App {
                         form.cycle_focus(false);
                         self.modal = Some(Modal::CreateVm(form));
                     }
-                    KeyCode::Char(' ') if form.focus == CreateVmFocus::Packages => {
-                        if let Some(package) = form.packages.get_mut(form.package_cursor) {
-                            package.selected = !package.selected;
+                    KeyCode::Char(' ') if form.focus == CreateVmFocus::Configs => {
+                        if let Some(config) = form.configs.get_mut(form.config_cursor) {
+                            config.selected = !config.selected;
                         }
                         self.modal = Some(Modal::CreateVm(form));
                     }
@@ -990,11 +999,8 @@ impl App {
                         form.cycle_focus(false);
                         self.modal = Some(Modal::CreateProject(form));
                     }
-                    KeyCode::Char(' ') if form.focus == CreateFocus::Packages => {
-                        if let Some(pkg) = form.packages.get_mut(form.package_cursor) {
-                            pkg.selected = !pkg.selected;
-                        }
-                        self.modal = Some(Modal::CreateProject(form));
+                    KeyCode::Char(' ') if form.focus == CreateFocus::Create => {
+                        // Submit is handled on Enter; space is harmless here.
                     }
                     _ => {
                         self.edit_create_form(&mut form, key);
@@ -1019,7 +1025,7 @@ impl App {
             harness: form.harness,
             vcpus: form.vcpus,
             memory_mib: form.memory_mib,
-            packages: form.selected_packages(),
+            profiles: form.selected_configs(),
         }]
     }
 
@@ -1111,19 +1117,19 @@ impl App {
                 }
                 _ => {}
             },
-            CreateVmFocus::Packages => match key.code {
+            CreateVmFocus::Configs => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    form.package_cursor = form
-                        .package_cursor
+                    form.config_cursor = form
+                        .config_cursor
                         .checked_sub(1)
-                        .unwrap_or(form.packages.len().saturating_sub(1));
+                        .unwrap_or(form.configs.len().saturating_sub(1));
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    form.package_cursor = (form.package_cursor + 1) % form.packages.len().max(1);
+                    form.config_cursor = (form.config_cursor + 1) % form.configs.len().max(1);
                 }
                 KeyCode::Char(' ') => {
-                    if let Some(package) = form.packages.get_mut(form.package_cursor) {
-                        package.selected = !package.selected;
+                    if let Some(config) = form.configs.get_mut(form.config_cursor) {
+                        config.selected = !config.selected;
                     }
                 }
                 _ => {}
@@ -1162,23 +1168,6 @@ impl App {
                     _ => {}
                 }
             }
-            CreateFocus::Packages => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    form.package_cursor = form
-                        .package_cursor
-                        .checked_sub(1)
-                        .unwrap_or(form.packages.len().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    form.package_cursor = (form.package_cursor + 1) % form.packages.len().max(1);
-                }
-                KeyCode::Char(' ') => {
-                    if let Some(pkg) = form.packages.get_mut(form.package_cursor) {
-                        pkg.selected = !pkg.selected;
-                    }
-                }
-                _ => {}
-            },
             CreateFocus::Create => {
                 if key.code == KeyCode::Char(' ') {
                     // Submit is handled on Enter; space is harmless here.
@@ -1198,7 +1187,6 @@ impl App {
         ) {
             Ok(path) => {
                 let meta = ProjectMeta {
-                    packages: form.selected_packages(),
                     template: template.map(|path| path.display().to_string()),
                     ..ProjectMeta::default()
                 };
@@ -1500,6 +1488,29 @@ mod tests {
     }
 
     #[test]
+    fn create_vm_modal_toggles_configs_and_emits_the_slugs() {
+        let (_dir, mut app) = test_app();
+        app.handle_key(key(KeyCode::Char('n')));
+        for c in "rust".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Tab)); // Name -> Harness -> Vcpus -> Memory -> Configs
+        }
+        app.handle_key(key(KeyCode::Char(' '))); // select the first built-in
+        app.handle_key(key(KeyCode::Tab)); // Configs -> Create
+        let effects = app.handle_key(key(KeyCode::Enter));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::CreateVm { name, profiles, .. }]
+                    if name == "rust" && profiles == &vec!["rust".to_string()]
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
     fn create_project_modal_creates_directory() {
         let (_dir, mut app) = test_app();
         app.handle_key(key(KeyCode::Char('c')));
@@ -1508,7 +1519,7 @@ mod tests {
             app.handle_key(key(KeyCode::Char(c)));
         }
         // Tab to the create button and submit.
-        for _ in 0..3 {
+        for _ in 0..2 {
             app.handle_key(key(KeyCode::Tab));
         }
         app.handle_key(key(KeyCode::Enter));
@@ -1526,7 +1537,7 @@ mod tests {
         app.config.projects_root = PathBuf::from("/definitely/missing/root");
         app.handle_key(key(KeyCode::Char('c')));
         app.handle_key(key(KeyCode::Char('x')));
-        for _ in 0..3 {
+        for _ in 0..2 {
             app.handle_key(key(KeyCode::Tab));
         }
         app.handle_key(key(KeyCode::Enter));
@@ -1999,28 +2010,21 @@ mod tests {
     }
 
     #[test]
-    fn create_form_cycles_focus_both_ways_and_toggles_packages() {
+    fn create_form_cycles_focus_both_ways() {
         let (_dir, mut app) = test_app();
         app.handle_key(key(KeyCode::Char('c')));
 
         app.handle_key(key(KeyCode::Tab)); // Name -> Harness
         app.handle_key(key(KeyCode::Right));
-        app.handle_key(key(KeyCode::Tab)); // Harness -> Packages
-        app.handle_key(key(KeyCode::Char(' ')));
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Char(' ')));
-        app.handle_key(key(KeyCode::Tab)); // Packages -> Create
+        app.handle_key(key(KeyCode::Tab)); // Harness -> Create
 
         let Some(Modal::CreateProject(form)) = &app.modal else {
             panic!("expected the create form");
         };
         assert_eq!(form.focus, CreateFocus::Create);
         assert_ne!(form.harness, Harness::Shell, "Right picks the next harness");
-        assert_eq!(form.package_cursor, 1);
-        assert_eq!(form.selected_packages(), vec!["git", "nodejs"]);
 
-        app.handle_key(key(KeyCode::BackTab)); // Create -> Packages
-        app.handle_key(key(KeyCode::BackTab)); // Packages -> Harness
+        app.handle_key(key(KeyCode::BackTab)); // Create -> Harness
         app.handle_key(key(KeyCode::BackTab)); // Harness -> Name
         app.handle_key(key(KeyCode::BackTab)); // Name wraps to Create
         assert!(matches!(
@@ -2039,8 +2043,7 @@ mod tests {
             &app.modal,
             Some(Modal::CreateProject(form)) if form.focus == CreateFocus::Harness
         ));
-        app.handle_key(key(KeyCode::Enter)); // Harness -> Packages
-        app.handle_key(key(KeyCode::Enter)); // Packages -> Create
+        app.handle_key(key(KeyCode::Enter)); // Harness -> Create
         assert!(matches!(
             &app.modal,
             Some(Modal::CreateProject(form)) if form.focus == CreateFocus::Create

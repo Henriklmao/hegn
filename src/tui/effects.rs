@@ -410,7 +410,7 @@ pub(super) fn handle_effects(
                 harness,
                 vcpus,
                 memory_mib,
-                packages,
+                profiles,
             } => {
                 app.toast(format!("creating VM {name}…"), ToastLevel::Info);
                 spawn_create_vm(
@@ -419,7 +419,7 @@ pub(super) fn handle_effects(
                     harness,
                     vcpus,
                     memory_mib,
-                    packages,
+                    profiles,
                     scan_tx.clone(),
                 );
             }

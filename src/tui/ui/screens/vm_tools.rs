@@ -40,9 +40,10 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
     let memory = summary
         .map(|summary| summary.memory_mib)
         .unwrap_or(app.config.memory_mib);
-    let packages = crate::vm::config::VmStore::new(&app.config)
-        .load(name)
-        .map(|vm| vm.extra_packages)
+    let vm_config = crate::vm::config::VmStore::new(&app.config).load(name).ok();
+    let configs = vm_config
+        .as_ref()
+        .map(|vm| vm.profiles.clone())
         .unwrap_or_default();
     let provisioning = app
         .provision
@@ -73,12 +74,12 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
             ),
         ]),
         Line::from(vec![
-            Span::styled(" packages ", Style::default().fg(MUTED)),
+            Span::styled(" configs  ", Style::default().fg(MUTED)),
             Span::styled(
-                if packages.is_empty() {
+                if configs.is_empty() {
                     "harness preset only".to_string()
                 } else {
-                    truncate(&packages.join(", "), 42)
+                    truncate(&configs.join(", "), 42)
                 },
                 Style::default().fg(TEXT),
             ),
