@@ -298,9 +298,15 @@ pub enum VmCommands {
         /// Extra apt package on top of the harness preset (repeatable).
         #[arg(long = "package", value_name = "PACKAGE", value_delimiter = ',')]
         packages: Vec<String>,
+        /// Named toolchain config on top of the harness profile (repeatable,
+        /// comma-separated).
+        #[arg(long = "profile", value_name = "SLUG", value_delimiter = ',')]
+        profiles: Vec<String>,
     },
     /// Show one VM, its state and its project members.
     Show { name: String },
+    /// List built-in and user toolchain configs.
+    Profiles,
     /// Print or edit a VM's vm.toml.
     Config {
         name: String,
@@ -1145,6 +1151,7 @@ mod tests {
                         vcpus,
                         memory,
                         packages,
+                        profiles,
                     },
             }) => {
                 assert_eq!(name, "rust");
@@ -1159,6 +1166,7 @@ mod tests {
                         "fd-find".to_string()
                     ]
                 );
+                assert!(profiles.is_empty());
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1226,6 +1234,38 @@ mod tests {
                     delete_files: true
                 }
             }) if name == "rust"
+        ));
+    }
+
+    #[test]
+    fn parses_repeated_and_comma_separated_profiles() {
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "vm",
+            "create",
+            "rust",
+            "--profile",
+            "rust,svelte",
+            "--profile",
+            "ml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command: VmCommands::Create { profiles, .. },
+            }) => assert_eq!(
+                profiles,
+                vec!["rust".to_string(), "svelte".to_string(), "ml".to_string()]
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "profiles"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vm {
+                command: VmCommands::Profiles
+            })
         ));
     }
 
