@@ -79,8 +79,11 @@ pub enum Commands {
     /// VM pid and persistent serial log, and Ctrl-B detaches.
     #[command(visible_alias = "a")]
     Attach {
-        /// VM name, or a project that names its VM.
+        /// Project to attach to (guest working directory); names its VM.
         project: Option<String>,
+        /// VM to attach to; conflicts with `project`.
+        #[arg(long, value_name = "VM", conflicts_with = "project")]
+        vm: Option<String>,
         /// Use the serial console instead of SSH.
         #[arg(long)]
         serial: bool,
@@ -218,6 +221,29 @@ pub enum ProjectCommands {
         #[arg(long, conflicts_with = "vm")]
         solo: bool,
     },
+    /// Clone a repository from HTTPS or SSH into projects_root.
+    ///
+    /// The clone disables hooks, fsmonitor, LFS smudging and local protocol
+    /// access, then scans the result. Findings can be kept, deleted or shown.
+    Clone {
+        /// HTTPS, ssh:// or user@host:path repository URL.
+        url: String,
+        /// Picker name (defaults to the last URL segment without .git).
+        #[arg(long)]
+        name: Option<String>,
+        /// Assign the cloned project to an existing VM.
+        #[arg(long, value_name = "VM", conflicts_with = "solo")]
+        vm: Option<String>,
+        /// Create a one-member VM named after the project without prompting.
+        #[arg(long, conflicts_with = "vm")]
+        solo: bool,
+        /// Abort and delete the clone on warnings or high findings (CI).
+        #[arg(long, conflicts_with = "yes")]
+        strict: bool,
+        /// Keep the clone non-interactively and print the report.
+        #[arg(long, conflicts_with = "strict")]
+        yes: bool,
+    },
     /// Print project metadata, VM membership and git status.
     Info { project: String },
     /// Assign an existing project to a VM.
@@ -298,9 +324,15 @@ pub enum VmCommands {
         /// Extra apt package on top of the harness preset (repeatable).
         #[arg(long = "package", value_name = "PACKAGE", value_delimiter = ',')]
         packages: Vec<String>,
+        /// Named toolchain config on top of the harness profile (repeatable,
+        /// comma-separated).
+        #[arg(long = "profile", value_name = "SLUG", value_delimiter = ',')]
+        profiles: Vec<String>,
     },
     /// Show one VM, its state and its project members.
     Show { name: String },
+    /// List built-in and user toolchain configs.
+    Profiles,
     /// Print or edit a VM's vm.toml.
     Config {
         name: String,
@@ -723,11 +755,13 @@ mod tests {
         match cli.command {
             Some(Commands::Attach {
                 project,
+                vm,
                 serial,
                 no_bar,
                 command,
             }) => {
                 assert_eq!(project.as_deref(), Some("demo"));
+                assert!(vm.is_none());
                 assert!(!serial);
                 assert!(!no_bar);
                 assert!(command.is_none());
@@ -739,6 +773,24 @@ mod tests {
             Some(Commands::Attach { project, .. }) => assert!(project.is_none()),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn attach_accepts_a_vm_flag_and_rejects_a_project_conflict() {
+        let cli = Cli::try_parse_from(["hegn", "attach", "--vm", "main"]).unwrap();
+        match cli.command {
+            Some(Commands::Attach { project, vm, .. }) => {
+                assert!(project.is_none());
+                assert_eq!(vm.as_deref(), Some("main"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hegn", "a", "--vm", "main"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Attach { vm: Some(vm), .. }) if vm == "main"
+        ));
+        assert!(Cli::try_parse_from(["hegn", "attach", "demo", "--vm", "main"]).is_err());
     }
 
     #[test]
@@ -1145,6 +1197,7 @@ mod tests {
                         vcpus,
                         memory,
                         packages,
+                        profiles,
                     },
             }) => {
                 assert_eq!(name, "rust");
@@ -1159,6 +1212,7 @@ mod tests {
                         "fd-find".to_string()
                     ]
                 );
+                assert!(profiles.is_empty());
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1226,6 +1280,38 @@ mod tests {
                     delete_files: true
                 }
             }) if name == "rust"
+        ));
+    }
+
+    #[test]
+    fn parses_repeated_and_comma_separated_profiles() {
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "vm",
+            "create",
+            "rust",
+            "--profile",
+            "rust,svelte",
+            "--profile",
+            "ml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command: VmCommands::Create { profiles, .. },
+            }) => assert_eq!(
+                profiles,
+                vec!["rust".to_string(), "svelte".to_string(), "ml".to_string()]
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "profiles"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vm {
+                command: VmCommands::Profiles
+            })
         ));
     }
 

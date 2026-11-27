@@ -222,8 +222,8 @@ All state paths can be overridden in `config.toml` or by environment variables
 | `vm/rootfs/` | Per-VM disk growth | Extends raw images sparsely and grows qcow2 virtual size in place; `qemu-img` fallback for unsupported layouts |
 | `vm/images/` | Upstream asset pins, streaming download, SHA-256 install/verify | HTTPS only, no credentials in the URL, HTTPS-to-HTTP redirects refused; checksum before rename; no overwrite without `--force` |
 | `agent/launch/` | Configurable agent launch commands and terminal integrations | Commands are validated and run in the guest over SSH for external integrations; the embedded terminal stays on the serial relay; `auto` prefers herdr, then tmux, then the current terminal; tmux/herdr run `hegn attach`, never a host agent |
-| `agent/profile/` | Per-harness profile templates, guest payload materialization, skill sync | Source/target/mode/env validation; config files refreshed every start; skills seeded once into a private per-VM copy; a second sandboxed virtiofsd exports only that copy; sync-back copies regular files and skips symlinks/special files |
-| `agent/provision/` | Harness preset install plans and first-boot script | Preset packages are always unioned; package names validated; only static install commands; waits for DNS, retries apt, emits serial progress stages and verifies the CLI before writing the marker |
+| `agent/profile/` | Per-harness profile templates, named toolchain configs, guest payload materialization, skill sync | Source/target/mode/env validation; harness + `vm.profiles` merge (packages union, env override, target conflicts warn); config files refreshed every start; skills seeded once into a private per-VM copy; a second sandboxed virtiofsd exports only that copy; sync-back copies regular files and skips symlinks/special files |
+| `agent/provision/` | Harness preset install plans, toolchain install stages and first-boot script | Preset packages are always unioned; package names validated; only static install commands; waits for DNS, retries apt, emits serial progress stages (including `toolchains`) and verifies the CLI before writing the markers |
 | `vm/virtiofs/` | virtiofsd argv/process construction | One daemon per exported member; shared directory canonicalized; always sandboxed; `--cache=never` by default; indexed sockets scoped to the VM run dir |
 | `vm/config/` | `vm.toml` model and `VmStore` | Version 2; unknown keys rejected; name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes; one config per `<vms_dir>/<name>` |
 | `vm/manager/` | VM lifecycle, registry, lock, boot plan, membership manifest, session record, snapshots | One lifecycle lock per VM; registry validation and member preflight before spawn; one `--fs` per exported member; always a control lease, data only with guarded networking; every error path kills all daemons; duplicate cross-VM export refused; explicit rootfs images unique |
@@ -323,12 +323,16 @@ remain available.
 
 ### 5.2 Attach (`hegn attach`, `hegn a`, `hegn open`)
 
-1. Resolve a VM name, or a project name to its VM. Read `session.json`; fail if
+1. Resolve a VM name (`--vm`), or a project name to its VM. A project also
+   selects the guest working directory; with `--vm` alone the VM's primary
+   project is used, falling back to `/workspace`. Read `session.json`; fail if
    missing.
 2. Verify the recorded VMM pid is alive **and** still runs the configured
    Cloud Hypervisor binary (`/proc/<pid>/cmdline`).
 3. Choose the transport. SSH is the default; `--serial` selects the serial
-   console. There is no automatic fallback in either direction.
+   console. There is no automatic fallback in either direction. `hegn attach`
+   always runs in the current terminal and never spawns a multiplexer; only the
+   TUI (and `hegn launch --integration`) open a new herdr tab or tmux window.
 4. **SSH path:** require a running VM, `guest_ip` and `ssh_user` in the session
    record, the `ssh` binary and the per-VM key. Build the target
    `<ssh_user>@<guest_ip>:22` with the fixed OpenSSH argv (`-F /dev/null`,
@@ -474,14 +478,63 @@ parent, verifies it with `git worktree list`, and registers a non-exported
 `worktree` that inherits the parent's VM. Deleting a clone removes only the
 checked managed path; deleting a worktree uses `git worktree remove`.
 
+### Project clone
+
+`hegn project clone <URL>` (TUI: the **Clone** tab of the add-project modal,
+opened with `→` and selected with `3`) fetches a repository directly into
+`projects_root`. Only `https://`, `ssh://[user@]host[:port]/path` and
+scp-style `user@host:path` URLs are accepted; `file://`, `http://`, `git://`,
+local paths, leading dashes, whitespace/control characters and inputs over 2048
+bytes are rejected before git runs.
+
+Security model:
+
+1. `plan_clone` derives the picker name from the last URL segment (dropping
+   `.git`) and validates it with the same rules as `project create`. The target
+   must not exist.
+2. `SecurityEngine::inspect("git clone -- <url> <target>")` runs first.
+   `Block` is a hard error. `Warn` carries the inspection to the caller: the CLI
+   prints the findings and continues unless `--strict`; the TUI shows the
+   existing security modal and only starts the job on an explicit `a`.
+3. The clone runs as `git -c core.hooksPath=/dev/null -c core.fsmonitor=false
+   -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false
+   -c protocol.file.allow=never clone --no-recurse-submodules -- <url> <temp>`
+   with `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1` and
+   `GIT_OPTIONAL_LOCKS=0`. No repository hook, LFS smudge filter, fsmonitor or
+   local-file transport is executed.
+4. `<temp>` is a sibling `.clone-<name>-<pid>` inside `projects_root`, so the
+   final `rename` to `<root>/<name>` is atomic on one filesystem. Every failure
+   removes the temporary directory; an interrupted clone never appears as a
+   project.
+5. `scan_repo` reads the finished repository without modifying it and reports
+   git hooks (High), `core.hooksPath`/`core.fsmonitor`/filters (High), external
+   includes, `url.*.insteadOf`, credential helpers and `core.sshCommand`
+   (Medium), escaping/absolute symlinks, `.gitattributes` filters, `.lfsconfig`
+   URLs, package install scripts (Medium), files over 100 MiB and a working tree
+   over 1 GiB (Low), devcontainer/editor tasks and existing `AGENTS.md`/`README.md`
+   (Info). Existing `AGENTS.md` and `README.md` files are never overwritten; a
+   clone creates neither.
+6. The project is registered only after the report is accepted. The TUI report
+   modal keeps on `Esc`/`Enter` (register, then optional assignment) and deletes
+   only this fresh clone on `d`. `--strict` aborts and deletes on a security
+   warning or High findings; `--yes` keeps non-interactively; the two flags
+   conflict. Without a TTY the CLI keeps the clone and prints the report.
+
+The scan is heuristic: findings are hints, not a guarantee, which is why
+deletion is always an explicit action and never automatic.
+
 ### 5.6 Harness profiles and skills
 
 1. `hegn config init` and `hegn doctor --fix` call
    `profile::ProfileStore::write_templates`, which writes one `0600` template per
    agent harness into `profiles_dir` and never overwrites an existing file.
 2. On start, `profile::prepare_for_start` loads `profiles/<harness>.toml`,
-   validates every package, source, guest target, mode and environment entry,
-   and materializes `<vm>/profile/bundle/`.
+   resolves `vm.profiles` (built-in presets plus `profiles/configs/<slug>.toml`
+   overrides, with `requires` resolved topologically), validates every package,
+   source, guest target, mode and environment entry, and materializes
+   `<vm>/profile/bundle/`. Packages union; environment keys override; files and
+   skills append and keep the earlier source on a target conflict (with a
+   warning).
 3. Configuration files are copied fresh on every start. Skills are seeded only
    when their per-VM copy does not exist; later starts keep the copy so
    guest-created skills survive reboots and can be synced back. A bundle
@@ -498,9 +551,12 @@ checked managed path; deleting a worktree uses `git worktree remove`.
    `/etc/profile.d`. The provisioning oneshot runs it on every boot, before its
    install marker check.
 6. The provisioner grows the root partition/filesystem, waits for guest DNS,
-   retries `apt-get`, and emits `hegn-progress:` JSON lines on the serial
-   console. The TUI/`hegn open` tail the session log and render those stages as
-   a progress bar with a rough ETA.
+   retries `apt-get`, installs the selected toolchain configs (stage
+   `toolchains`, after `packages`), and emits `hegn-progress:` JSON lines on the
+   serial console. The TUI/`hegn open` tail the session log and render those
+   stages as a progress bar with a rough ETA. The package marker hashes the
+   sorted package list **and** config slugs, so changing `profiles` re-provisions
+   even when the apt set is unchanged.
 7. `hegn skills sync` merges new/changed host files into the existing skill
    copy. `hegn skills sync-back` walks the copy and writes changed/new regular
    files to the configured host source, refusing symlinks and special files; it
@@ -904,11 +960,12 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Capability | TUI | CLI |
 | --- | --- | --- |
 | List projects | dashboard | `hegn projects` |
-| Create project | `c` | `hegn project create` |
-| Import project | `h` / `←` | `hegn project import` |
+| Add project (New) | `→`/`c`, add modal tab 1 | `hegn project create` |
+| Add project (Link) | `h`/`←`, add modal tab 2 | `hegn project import` |
+| Clone project | add modal tab 3 | `hegn project clone` |
 | Delete project | `d` on the dashboard | `hegn project delete` |
 | Restore a kept project | — | `hegn project restore` |
-| Open/attach VM | `Enter` (SSH), embedded terminal (serial) | `hegn open`, `hegn attach` (SSH default; `--serial`) |
+| Open/attach VM | `Enter` (SSH; new herdr tab or tmux window when inside one), embedded terminal (serial) | `hegn open`, `hegn attach` (SSH default; `--serial`, `--vm <name>`) |
 | Assign project | assign modal | `hegn project assign` |
 | Detach project | project/VM section | `hegn project unassign` |
 | Start/stop VM | VM screen | `hegn vm start`, `hegn vm stop` |
@@ -916,12 +973,15 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Choose primary | VM screen | `hegn vm primary` |
 | Status | header/sidebar | `hegn vm list`, `hegn vm show` |
 | VM settings | `F5` (`vm.toml`) | `hegn vm config` |
+| Select toolchain configs | create-VM form (`Space` toggles) | `hegn vm create --profile <slug>` |
+| Inspect toolchain configs | VM tools pane (`configs` row) | `hegn vm profiles [--json]` |
+| Edit a toolchain config | edit `profiles/configs/<slug>.toml` | same file; `hegn vm profiles` prints its path |
 | Snapshots | snapshot panel | `hegn snapshot list/create/restore/delete` |
 | Logs | — | `hegn logs list/path/show/prune` (`--vm` on list, path and show) |
 | Security check | modal + insert-mode input | `hegn check` |
 | Fork workspace | fork modal | `hegn project fork` |
 | Launch agent/command | `L` (uses project settings) | `hegn launch`, `hegn open --command` |
-| Launch in tmux/herdr | `F6` integration → `r` | `hegn launch --integration tmux\|herdr` |
+| Launch in tmux/herdr | `F6` integration → `r`; plain attach opens a tab/window in herdr/tmux | `hegn launch --integration tmux\|herdr` |
 | Project settings | `F6` (`hegn.toml`) | edit `hegn.toml` |
 | Doctor | `F3` + automatic on first launch/failure | `hegn doctor` |
 | Automatic setup | doctor modal `s` (confirmed) | `hegn doctor --fix` (also repairs root-owned state) |
@@ -1093,10 +1153,10 @@ can build their own rootfs and point `rootfs_image`/`rootfs_*` at it.
 it. Harness binaries are installed *inside* the guest on first boot by the
 NoCloud provisioner (`src/agent/provision/`): apt packages plus a static per-preset
 installer, retried by a oneshot until `/var/lib/hegn/provisioned` exists. The
-same oneshot re-applies the user's `profiles/<harness>.toml` payload on every
-boot; profile skills live in a per-VM copy (`src/agent/profile/`), never in a
-host mount. The host image is never mutated, and a pre-baked custom rootfs
-remains an explicit opt-in.
+same oneshot re-applies the user's `profiles/<harness>.toml` payload and the
+selected `vm.profiles` toolchain configs on every boot; profile skills live in a
+per-VM copy (`src/agent/profile/`), never in a host mount. The host image is
+never mutated, and a pre-baked custom rootfs remains an explicit opt-in.
 
 ### ADR-002: Import by symlink, never copy
 
@@ -1313,7 +1373,7 @@ src/
   lib.rs         module tree and crate documentation
   shared/        dependency-free fs/process/path/text helpers
   cli/           clap commands, per-command modules, output and resolution
-  config/        schema, defaults, env overrides, validation; form/ editor model
+  config/        schema, defaults, env overrides, validation; presets.rs toolchains; form/ editor model
   project/       discovery, create, import, templates, git helpers
                  registry.rs private membership and validation
                  workspace.rs clone/worktree forks
@@ -1328,7 +1388,7 @@ src/
                  rootfs/ sparse raw/qcow2 growth
                  virtiofs/ hardened virtiofsd process construction
   agent/         launch/ named commands + integrations
-                 profile/ per-harness profiles and skill sync
+                 profile/ per-harness profiles, toolchain configs and skill sync
                  provision/ harness preset installers and first-boot script
   session/       ssh/ per-VM identity, known_hosts, OpenSSH client, title
                  relay/ detached serial relay

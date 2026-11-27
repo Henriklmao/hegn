@@ -142,7 +142,7 @@ pub(crate) struct RenderHits {
 mod tests {
     use crate::config::Harness;
     use crate::config::form::ConfigForm;
-    use crate::tui::app::{CreateProjectForm, CreateVmForm, HelpState, Modal};
+    use crate::tui::app::{AddProjectForm, AddTab, CreateVmForm, HelpState, Modal};
     use crate::tui::ui::test_support::*;
 
     #[test]
@@ -159,7 +159,7 @@ mod tests {
         for (width, height) in [(40, 10), (24, 8), (16, 6)] {
             app.modal = Some(Modal::Help(HelpState::default()));
             let _ = render_sized(&app, width, height);
-            app.modal = Some(Modal::CreateProject(CreateProjectForm::new(Harness::Shell)));
+            app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::New)));
             let _ = render_sized(&app, width, height);
             app.modal = Some(Modal::CreateVm(CreateVmForm::new(Harness::Shell, 2, 2048)));
             let _ = render_sized(&app, width, height);

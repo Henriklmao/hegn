@@ -10,15 +10,14 @@ use super::ModalHits;
 use super::screens::footer::FooterDef;
 use super::theme::{RED, YELLOW};
 
+mod add_project;
 mod assign;
 mod config;
-mod create;
 mod create_vm;
 mod delete;
 mod doctor;
 mod fork;
 mod help;
-mod import;
 mod message;
 mod security;
 
@@ -109,13 +108,11 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 ..ModalHits::default()
             }
         }
-        Modal::CreateProject(form) => {
-            let (footer, scroll) = create::render_create_form(frame, app, form, area);
-            ModalHits {
-                footer,
-                scroll,
-                ..ModalHits::default()
-            }
+        Modal::AddProject(form) => {
+            ModalHits::buttons(add_project::render_add_project(frame, app, form, area))
+        }
+        Modal::CloneReport(modal) => {
+            ModalHits::buttons(add_project::render_clone_report(frame, app, modal, area))
         }
         Modal::CreateVm(form) => {
             let (footer, scroll) = create_vm::render_create_vm_form(frame, app, form, area);
@@ -124,9 +121,6 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 scroll,
                 ..ModalHits::default()
             }
-        }
-        Modal::ImportProject(form) => {
-            ModalHits::buttons(import::render_import_form(frame, app, form, area))
         }
         Modal::AssignProject(form) => assign::render_assign_project(frame, app, form, area),
         Modal::DetachProject(modal) => assign::render_detach_project(frame, app, modal, area),

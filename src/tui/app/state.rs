@@ -99,6 +99,8 @@ impl App {
             viewport: (120, 40),
             tick: 0,
             security_engine,
+            pending_clone: None,
+            zoxide_cache: None,
             last_click: None,
         }
     }

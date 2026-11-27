@@ -13,17 +13,19 @@ mod defaults;
 mod deprecated;
 mod env;
 mod paths;
+pub mod presets;
 mod tools;
 mod types;
 mod validate;
 
 pub use self::defaults::DEFAULT_AGENTS_MD;
 pub use self::deprecated::deprecated_keys;
+pub use self::presets::{PRESETS, ToolchainPreset};
 pub use self::tools::{CLOUD_HYPERVISOR_FALLBACKS, CLOUD_HYPERVISOR_STATIC, VIRTIOFSD_FALLBACKS};
 pub use self::types::{
     BackendKind, Harness, LocalEndpoint, NetworkMode, RootfsFormat, SecurityMode, VirtiofsSandbox,
 };
-pub use self::validate::{safe_package_name, validate_local_endpoints};
+pub use self::validate::{safe_package_name, safe_profile_name, validate_local_endpoints};
 
 use std::fs;
 use std::io::Write;
