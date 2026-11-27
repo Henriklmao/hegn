@@ -92,3 +92,7 @@ pub(crate) fn render_buffer(app: &App, width: u16, height: u16) -> (String, UiHi
     }
     (text, hits, buffer)
 }
+
+pub(crate) fn key(code: crossterm::event::KeyCode) -> crossterm::event::KeyEvent {
+    crossterm::event::KeyEvent::new(code, crossterm::event::KeyModifiers::NONE)
+}

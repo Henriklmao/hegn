@@ -392,6 +392,25 @@ pub(crate) fn project_command(command: ProjectCommands, config: Config, json: bo
             keep_files,
             yes,
         } => delete_project_command(&config, &selector, delete_files, keep_files, yes, json),
+        ProjectCommands::Checkpoint { project, label } => {
+            let path = match registered_entry(&config, &project)? {
+                Some(entry) => entry.path.clone(),
+                None => resolve_project(&config, &project)?,
+            };
+            let branch = project::create_checkpoint(&path, &label)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "project": path,
+                        "checkpoint": branch,
+                    }))?
+                );
+            } else {
+                println!("Created checkpoint {branch} in {}", path.display());
+            }
+            Ok(0)
+        }
         ProjectCommands::Restore { project: selector } => {
             let entry = resolve_picker_entry(&config, &selector)?;
             let mut store =

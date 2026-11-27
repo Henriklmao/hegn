@@ -1,5 +1,5 @@
-//! Settings modals: the global (F4), VM (F5) and project presentation (F6)
-//! editors and their save/revert/launch transitions.
+//! Settings modals: global, VM and project presentation editors and their
+//! save/revert/launch transitions, opened from the action palette.
 
 use std::path::Path;
 

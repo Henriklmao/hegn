@@ -110,3 +110,88 @@ pub(crate) fn render_palette(
         ..ModalHits::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use crate::tui::app::{ActionId, Modal, PALETTE_ACTIONS};
+    use crate::tui::ui::test_support::*;
+
+    #[test]
+    fn palette_filter_is_case_insensitive_and_enter_runs_the_entry() {
+        let (_dir, mut app) = app();
+        app.handle_key(key(crossterm::event::KeyCode::Char(' ')));
+        assert!(matches!(app.modal, Some(Modal::Palette(_))));
+        for c in "DOCTOR".chars() {
+            app.handle_key(key(crossterm::event::KeyCode::Char(c)));
+        }
+        match &app.modal {
+            Some(Modal::Palette(state)) => {
+                assert_eq!(state.actions().len(), 1);
+                assert!(state.actions()[0].label.contains("doctor"));
+            }
+            other => panic!("expected palette, got {other:?}"),
+        }
+        app.handle_key(key(crossterm::event::KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Doctor(_))));
+    }
+
+    #[test]
+    fn palette_escape_closes_without_running() {
+        let (_dir, mut app) = app();
+        app.handle_key(key(crossterm::event::KeyCode::Char(' ')));
+        app.handle_key(key(crossterm::event::KeyCode::Esc));
+        assert!(app.modal.is_none());
+        assert_eq!(app.screen, crate::tui::app::Screen::Dashboard);
+    }
+
+    #[test]
+    fn palette_click_runs_the_row_and_hover_inverts() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::Palette(crate::tui::app::PaletteState {
+            query: "doctor".into(),
+            ..crate::tui::app::PaletteState::default()
+        }));
+        let (_, hits) = render_sized(&app, 100, 30);
+        assert!(!hits.config.is_empty());
+        let row = hits.config[0].rect;
+        app.config_hover = Some(0);
+        app.config_rows = hits.config;
+        let effects = app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: row.x + 1,
+            row: row.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(effects.is_empty());
+        assert!(matches!(app.modal, Some(Modal::Doctor(_))));
+    }
+
+    #[test]
+    fn palette_lists_every_former_function_and_footer_action() {
+        let actions: Vec<ActionId> = PALETTE_ACTIONS.iter().map(|entry| entry.action).collect();
+        for action in [
+            ActionId::Doctor,
+            ActionId::GlobalConfig,
+            ActionId::VmConfig,
+            ActionId::ProjectConfig,
+            ActionId::DeleteVm,
+            ActionId::DeleteProject,
+            ActionId::ForkWorkspace,
+            ActionId::DetachProject,
+            ActionId::DownloadImages,
+            ActionId::NewSnapshot,
+            ActionId::Restore,
+            ActionId::DeleteSnapshot,
+            ActionId::Open,
+            ActionId::Create,
+            ActionId::Import,
+            ActionId::NewVm,
+            ActionId::AssignProject,
+            ActionId::Refresh,
+            ActionId::Help,
+            ActionId::Quit,
+        ] {
+            assert!(actions.contains(&action), "palette misses {action:?}");
+        }
+    }
+}

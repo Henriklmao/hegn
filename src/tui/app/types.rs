@@ -1425,7 +1425,7 @@ mod tests {
 
         help.query = "terminal".into();
         assert!(
-            help.matches("Terminal", "F2", "toggle raw passthrough"),
+            help.matches("Terminal", "Enter", "attach the VM"),
             "the section title is searchable too"
         );
     }

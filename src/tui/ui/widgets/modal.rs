@@ -10,7 +10,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use crate::tui::app::{App, FooterHit};
 
 use super::super::text::{fit_line, truncate};
-use super::super::theme::{ACCENT, CYAN, MUTED, TEXT, centered};
+use super::super::theme::{ACCENT, CYAN, MUTED, ON_ACCENT, TEXT, centered};
 use super::hints::{Hint, hint_bar};
 
 /// Preferred modal geometry and chrome.
@@ -20,6 +20,8 @@ pub struct Chrome<'a> {
     pub tabs: &'a [(&'a str, &'a str)],
     pub width: u16,
     pub height: u16,
+    /// Index into `tabs` drawn inverted.
+    pub active_tab: Option<usize>,
 }
 
 impl<'a> Chrome<'a> {
@@ -29,10 +31,10 @@ impl<'a> Chrome<'a> {
             tabs: &[],
             width,
             height,
+            active_tab: None,
         }
     }
 
-    #[allow(dead_code)]
     pub const fn tabs(
         title: &'a str,
         width: u16,
@@ -44,7 +46,13 @@ impl<'a> Chrome<'a> {
             tabs,
             width,
             height,
+            active_tab: None,
         }
+    }
+
+    pub const fn with_active(mut self, index: usize) -> Chrome<'a> {
+        self.active_tab = Some(index);
+        self
     }
 }
 
@@ -68,10 +76,18 @@ pub fn chrome(frame: &mut Frame, area: Rect, c: &Chrome<'_>) -> Rect {
         return inner;
     }
     let mut spans = vec![Span::raw(" ")];
-    for (key, label) in c.tabs {
+    for (index, (key, label)) in c.tabs.iter().enumerate() {
+        let active = c.active_tab == Some(index);
         spans.push(Span::styled(
             format!(" {key} {label} "),
-            Style::default().fg(MUTED),
+            if active {
+                Style::default()
+                    .fg(ON_ACCENT)
+                    .bg(ACCENT)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED)
+            },
         ));
         spans.push(Span::raw(" "));
     }

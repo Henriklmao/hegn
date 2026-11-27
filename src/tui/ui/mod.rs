@@ -173,3 +173,80 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod stage4_tests {
+    use crate::tui::app::{Focus, Screen};
+    use crate::tui::ui::test_support::*;
+
+    #[test]
+    fn no_function_keys_are_rendered_on_any_screen() {
+        let (_dir, mut app) = app();
+        for screen in [Screen::Dashboard, Screen::Project, Screen::Vm] {
+            app.screen = screen;
+            if screen == Screen::Project {
+                app.open_project = Some(app.config.projects_root.join("demo"));
+            }
+            if screen == Screen::Vm {
+                app.vms = vec![crate::vm::registry::VmSummary {
+                    name: "rust".into(),
+                    harness: crate::config::Harness::Shell,
+                    primary: None,
+                    members: 0,
+                    project: app.config.projects_root.join("demo"),
+                    workspace: app.config.projects_root.join("demo"),
+                    created_at: chrono::Utc::now(),
+                    state: "stopped".into(),
+                    vm_pid: None,
+                    serial_log: None,
+                    config_path: app.config.vms_dir.join("rust/vm.toml"),
+                    vcpus: 2,
+                    memory_mib: 2048,
+                    error: None,
+                }];
+                app.open_vm_screen("rust".into());
+            }
+            let (text, _) = render_sized(&app, 120, 40);
+            for key in ["F1", "F2", "F3", "F4", "F5", "F6"] {
+                assert!(!text.contains(key), "{key} rendered on {screen:?}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn tiny_dashboard_hides_hint_rows_without_panicking() {
+        let (_dir, mut app) = app();
+        app.focus = Focus::Vms;
+        let (text, hits) = render_sized(&app, 40, 12);
+        assert!(!text.is_empty());
+        assert!(hits.hints.is_empty(), "40x12 has no hint row: {text}");
+        assert!(
+            hits.footer
+                .iter()
+                .any(|hit| { hit.action == crate::tui::app::ActionId::Palette })
+        );
+    }
+
+    #[test]
+    fn clicking_a_hint_chip_dispatches_its_action() {
+        let (_dir, mut app) = app();
+        let (_, hits) = render_sized(&app, 120, 40);
+        let chip = hits
+            .hints
+            .iter()
+            .find(|hit| hit.action == crate::tui::app::ActionId::NewVm)
+            .copied()
+            .expect("dashboard has a New VM chip");
+        app.footer_hits = hits.hints;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: chip.rect.x,
+            row: chip.rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(matches!(
+            app.modal,
+            Some(crate::tui::app::Modal::CreateVm(_))
+        ));
+    }
+}
