@@ -133,18 +133,11 @@ impl App {
                     form.select_row(relative * (rows - 1) / span);
                 }
             }
-            Some(Modal::CreateProject(form)) => {
-                let rows = form.packages.len();
-                if rows > 1 {
-                    form.package_cursor = relative * (rows - 1) / span;
-                    form.focus = CreateFocus::Packages;
-                }
-            }
             Some(Modal::CreateVm(form)) => {
-                let rows = form.packages.len();
+                let rows = form.configs.len();
                 if rows > 1 {
-                    form.package_cursor = relative * (rows - 1) / span;
-                    form.focus = CreateVmFocus::Packages;
+                    form.config_cursor = relative * (rows - 1) / span;
+                    form.focus = CreateVmFocus::Configs;
                 }
             }
             _ => {

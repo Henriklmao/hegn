@@ -208,7 +208,7 @@ pub enum Effect {
         harness: Harness,
         vcpus: u8,
         memory_mib: u32,
-        packages: Vec<String>,
+        profiles: Vec<String>,
     },
     AssignProject {
         project: String,
@@ -494,30 +494,29 @@ pub struct ScrollHit {
     pub offset: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct PackageOption {
-    pub name: &'static str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOption {
+    pub slug: String,
+    pub label: String,
+    pub description: String,
     pub selected: bool,
 }
 
-pub const PACKAGE_CHOICES: [&str; 10] = [
-    "git",
-    "nodejs",
-    "python3",
-    "build-essential",
-    "ripgrep",
-    "fd-find",
-    "curl",
-    "jq",
-    "less",
-    "golang",
-];
+impl ConfigOption {
+    pub fn from_entry(entry: &crate::agent::profile::ConfigEntry, selected: bool) -> Self {
+        Self {
+            slug: entry.slug.clone(),
+            label: entry.label.clone(),
+            description: entry.description.clone(),
+            selected,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CreateFocus {
     Name,
     Harness,
-    Packages,
     Create,
 }
 
@@ -526,8 +525,6 @@ pub struct CreateProjectForm {
     pub name: String,
     pub harness: Harness,
     pub focus: CreateFocus,
-    pub packages: Vec<PackageOption>,
-    pub package_cursor: usize,
     pub error: Option<String>,
 }
 
@@ -537,35 +534,12 @@ impl CreateProjectForm {
             name: String::new(),
             harness: default_harness,
             focus: CreateFocus::Name,
-            // The harness preset always provides its own runtime and base
-            // tools; these are additive convenience packages.
-            packages: PACKAGE_CHOICES
-                .iter()
-                .map(|name| PackageOption {
-                    name,
-                    selected: false,
-                })
-                .collect(),
-            package_cursor: 0,
             error: None,
         }
     }
 
-    pub fn selected_packages(&self) -> Vec<String> {
-        self.packages
-            .iter()
-            .filter(|p| p.selected)
-            .map(|p| p.name.to_string())
-            .collect()
-    }
-
     pub(super) fn cycle_focus(&mut self, backwards: bool) {
-        let order = [
-            CreateFocus::Name,
-            CreateFocus::Harness,
-            CreateFocus::Packages,
-            CreateFocus::Create,
-        ];
+        let order = [CreateFocus::Name, CreateFocus::Harness, CreateFocus::Create];
         let current = order.iter().position(|f| *f == self.focus).unwrap_or(0);
         let next = if backwards {
             (current + order.len() - 1) % order.len()
@@ -693,7 +667,7 @@ pub enum CreateVmFocus {
     Harness,
     Vcpus,
     Memory,
-    Packages,
+    Configs,
     Create,
 }
 
@@ -705,8 +679,8 @@ pub struct CreateVmForm {
     pub vcpus: u8,
     pub memory_mib: u32,
     pub focus: CreateVmFocus,
-    pub packages: Vec<PackageOption>,
-    pub package_cursor: usize,
+    pub configs: Vec<ConfigOption>,
+    pub config_cursor: usize,
     pub error: Option<String>,
 }
 
@@ -718,23 +692,41 @@ impl CreateVmForm {
             vcpus,
             memory_mib,
             focus: CreateVmFocus::Name,
-            packages: PACKAGE_CHOICES
+            configs: crate::config::PRESETS
                 .iter()
-                .map(|name| PackageOption {
-                    name,
+                .map(|preset| ConfigOption {
+                    slug: preset.slug.to_string(),
+                    label: preset.label.to_string(),
+                    description: preset.description.to_string(),
                     selected: false,
                 })
                 .collect(),
-            package_cursor: 0,
+            config_cursor: 0,
             error: None,
         }
     }
 
-    pub fn selected_packages(&self) -> Vec<String> {
-        self.packages
+    /// Replace the list with the store's built-in and user configs while
+    /// keeping the current selection.
+    pub fn load_configs(&mut self, entries: &[crate::agent::profile::ConfigEntry]) {
+        let selected: Vec<String> = self
+            .configs
             .iter()
-            .filter(|package| package.selected)
-            .map(|package| package.name.to_string())
+            .filter(|config| config.selected)
+            .map(|config| config.slug.clone())
+            .collect();
+        self.configs = entries
+            .iter()
+            .map(|entry| ConfigOption::from_entry(entry, selected.contains(&entry.slug)))
+            .collect();
+        self.config_cursor = self.config_cursor.min(self.configs.len().saturating_sub(1));
+    }
+
+    pub fn selected_configs(&self) -> Vec<String> {
+        self.configs
+            .iter()
+            .filter(|config| config.selected)
+            .map(|config| config.slug.clone())
             .collect()
     }
 
@@ -744,7 +736,7 @@ impl CreateVmForm {
             CreateVmFocus::Harness,
             CreateVmFocus::Vcpus,
             CreateVmFocus::Memory,
-            CreateVmFocus::Packages,
+            CreateVmFocus::Configs,
             CreateVmFocus::Create,
         ];
         let current = order.iter().position(|f| *f == self.focus).unwrap_or(0);
@@ -1086,43 +1078,41 @@ mod tests {
     }
 
     #[test]
-    fn create_form_focus_cycles_and_only_selected_packages_are_returned() {
+    fn create_form_focus_cycles() {
         let mut form = CreateProjectForm::new(Harness::Shell);
         assert_eq!(form.focus, CreateFocus::Name);
         form.cycle_focus(false);
         assert_eq!(form.focus, CreateFocus::Harness);
-        form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Packages);
         form.cycle_focus(false);
         assert_eq!(form.focus, CreateFocus::Create);
         form.cycle_focus(false);
         assert_eq!(form.focus, CreateFocus::Name, "forward cycles wrap");
         form.cycle_focus(true);
         assert_eq!(form.focus, CreateFocus::Create, "backward cycles wrap");
-
-        assert!(form.selected_packages().is_empty());
-        form.packages[2].selected = true;
-        form.packages[5].selected = true;
-        assert_eq!(form.selected_packages(), vec!["python3", "fd-find"]);
     }
 
     #[test]
-    fn create_vm_form_cycles_and_package_selection() {
+    fn create_vm_form_cycles_and_toggles_configs() {
         let mut form = CreateVmForm::new(Harness::Shell, 2, 2048);
         assert_eq!(form.focus, CreateVmFocus::Name);
         for expected in [
             CreateVmFocus::Harness,
             CreateVmFocus::Vcpus,
             CreateVmFocus::Memory,
-            CreateVmFocus::Packages,
+            CreateVmFocus::Configs,
             CreateVmFocus::Create,
             CreateVmFocus::Name,
         ] {
             form.cycle_focus(false);
             assert_eq!(form.focus, expected);
         }
-        form.packages[0].selected = true;
-        assert_eq!(form.selected_packages(), vec!["git"]);
+        assert!(form.selected_configs().is_empty());
+        form.configs[0].selected = true;
+        form.configs[2].selected = true;
+        assert_eq!(
+            form.selected_configs(),
+            vec!["rust".to_string(), "node".to_string()]
+        );
     }
 
     #[test]
