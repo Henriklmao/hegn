@@ -100,6 +100,22 @@ to trust them with your whole machine. hegn gives every project a boundary:
 
 See [Features in detail](docs/README.md) for the full list.
 
+### Keyboard overview
+
+| Key | Action |
+| --- | --- |
+| `1`–`4` | Focus the numbered pane or project/VM section |
+| `Space` | Action palette (settings, doctor, VM config, delete, fork, …) |
+| `?` | Context-grouped help with keys, mouse gestures and CLI equivalents |
+| `Enter` | Primary action in the focused pane (open, attach, restore, submit) |
+| `Tab` / `Shift-Tab` | Cycle panes, sections or form fields |
+| `Esc` / `q` | Back to the dashboard; `q` quits only on the dashboard |
+| `/` | Filter projects |
+| `i` | Focus the project terminal in normal mode |
+
+Every pane shows its own clickable hint chips; the footer carries only the pane
+tabs and the global actions. Function keys are no longer used.
+
 ---
 
 ## Installation

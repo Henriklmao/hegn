@@ -13,48 +13,44 @@ every key and explains what each screen does.
 - [Security prompt](#security-modal)
 - [Theming](#theming)
 
-Keys shown in a modal are also clickable buttons. Hovering a button highlights
-it. Keyboard input clears the hover state.
+Every pane shows its own actions as clickable hint chips; the footer carries
+only the four pane tabs and the global `Space`, `?` and `q` actions. Hovering a
+chip highlights it, and keyboard input clears the hover state.
 
 ---
 
 ## Dashboard
 
-The dashboard is a project picker with a preview of the selected project. It
-never boots a VM.
+The dashboard is a 2×2 workspace: `1` projects, `2` all VMs, `3` details and
+`4` preview. It never boots a VM.
 
-Each project row shows a VM badge: `⬢ <vm>` when the project is assigned, or
-`unassigned` when it is not. A VM badge also shows the member count once a VM
-hosts more than one project, for example `⬢ dev · 3p`.
-
-The preview shows the selected project's VM state, harness, member count, newest
-snapshot and guest mount path. For an unassigned project it shows the last time
-it was opened and how to assign it.
+Each project row shows a VM badge (`⬢ <vm>` or `unassigned`). The details pane
+shows harness, toolchain configs and git state; the preview shows the newest
+snapshot and the guest mount path.
 
 | Key | Action |
 | --- | --- |
-| `↑`/`↓`, `j`/`k` | Move the selection |
-| `Enter` / `o` | Open the project screen and attach its VM over SSH |
-| `/` | Fuzzy-filter projects |
-| `1` / `b` | Open the project screen on the VM section |
-| `2` / `3` / `4` | Open the project screen on snapshots / health / git |
-| `v` | Open the project's VM screen |
+| `1` / `2` / `3` / `4` | Focus projects / VMs / details / preview |
+| `↑`/`↓`, `j`/`k` | Move the selection in the focused pane |
+| `Enter` (VMs) | Open the selected VM screen |
+| `Enter` / `o` (projects, details, preview) | Open the project screen and attach its VM over SSH |
+| `/` | Filter projects |
+| `v` | Open the selected project's VM screen |
 | `c` | Create a project |
-| `h` / `←` | Import an existing directory (symlink, no copy) |
+| `h` | Import an existing directory (symlink, no copy) |
 | `a` | Assign the selected project to a VM |
 | `f` | Fork the selected project (clone or worktree) |
 | `D` | Detach the selected project from its VM |
-| `n` / `V` | Create a VM |
+| `n` | Create a VM |
 | `d` | Delete a project. Shows the git status first, then asks whether to delete the files too. |
 | `S` / `A` | Stop / apply (restart) the selected project's VM |
-| `F4` | Global settings editor (mouse supported, `Ctrl-S` saves) |
-| `F5` | VM settings editor for the selected project's `vm.toml` |
-| `e` | Open the selected project in `$EDITOR` |
-| `g` | Open the selected project in lazygit |
+| `e` / `g` | Editor / lazygit |
 | `r` | Refresh projects and VMs |
-| `F3` | Doctor modal (host checks, image download) |
-| `?` / `F1` | Help |
+| `Space` | Action palette (settings, doctor, images, configs, …) |
+| `?` | Help |
 | `q` | Quit |
+| `Tab` / `Shift-Tab` | Cycle panes |
+| `Esc` | Clear the filter |
 
 ---
 
@@ -70,36 +66,40 @@ The page has four numbered sections:
 
 The terminal is a single line until you open it.
 
+There are exactly two views: `Split` (sections stacked on the left at 45 %, the
+terminal on the right) and `Focus` (the focused section is large, the siblings
+collapse to one-line headers and the terminal becomes a one-line strip).
+
 | Key | Action |
 | --- | --- |
 | `1` / `2` / `3` / `4` | VM / snapshots / health / git |
-| `Tab` | Cycle through the sections |
+| `Tab` / `Shift-Tab` | Cycle through the sections |
 | `↑`/`↓`, `j`/`k` | Move inside the focused section |
 | `Enter` (VM) | Attach the VM over SSH, starting it if needed |
 | `Enter` (snapshots) | Restore the selected snapshot |
 | `v` | Open the VM screen (projects, snapshots, tools, health) |
-| `i` / `a` / `t` | Open or focus the terminal (starts the VM if needed) |
+| `i` | Focus the terminal in normal mode |
+| `a` | Open the terminal in insert mode (starts the VM if needed) |
 | `L` | Launch the configured agent or command in its terminal integration |
-| `Esc` | Section view → split view; again back to the dashboard |
+| `Esc` | Terminal/section → split view; again back to the dashboard |
 | `←` | Back to the dashboard (the VM keeps running) |
-| `F2` | Leave the TUI and open an external SSH session via `hegn attach` |
 | `Ctrl-B` / `Ctrl-]` | Back to the dashboard from any mode |
 | `n` | New snapshot (snapshots section) |
 | `M` / `f` | Fork the project into a clone or worktree |
 | `S` / `A` | Stop / apply (restart) the VM |
 | `d` | Detach the project (VM section) or delete the selected snapshot (snapshots section) |
 | `D` | Delete the VM |
-| `F5` | VM settings editor (`vm.toml`) |
-| `F6` | Project settings (`hegn.toml`): launch command, integration, auto-launch |
+| `e` (VM section) | VM settings editor (`vm.toml`) |
+| `c` (git section) | Create a git checkpoint |
 | `e` / `g` | Editor / lazygit for the project |
-| `F4` | Global settings editor |
-| `?` / `F1` | Help |
+| `Space` | Action palette (project settings, global settings, doctor, …) |
+| `q` / `Esc` | Back to the dashboard |
+| `?` | Help |
 
-Opening the terminal moves it to the right and takes 55% of the width. Pressing a
-section number expands that section and shrinks the terminal to 30%. All four
-sections stay visible, and the ones you did not select collapse into a single
-header row. Focusing the terminal again restores 55%. The collapsed strip shows
-the attached VM and whether it is running.
+`i` focuses the terminal in normal mode; `Esc` returns to the sections. Pressing
+a section number switches to Focus and expands that section; its siblings stay
+visible as one-line headers. The terminal becomes a one-line strip in Focus and
+returns to the 55 % pane in Split.
 
 The VM section shows the primary marker, read-only status and sibling projects.
 `Enter` attaches; the terminal title and header carry `project · vm`.
@@ -144,16 +144,15 @@ four numbered sections:
 | `D` | Delete the VM |
 | `n` (snapshots) | New snapshot |
 | `n` | Create another VM |
-| `F5` / `e` | Edit this VM's `vm.toml` |
-| `F4` | Global settings editor |
-| `F2` | External SSH attach |
+| `e` | Edit this VM's `vm.toml` |
+| `Space` | Action palette (global settings, doctor, images, …) |
 | `r` | Refresh VMs, projects and snapshots |
-| `Esc` / `←` | Back to the dashboard |
-| `?` / `F1` | Help |
+| `Esc` / `←` / `q` | Back to the dashboard |
+| `?` | Help |
 
 Creating a VM (`n` on the dashboard, or `n` outside the snapshots section here)
 opens a form for name, harness, vCPUs, memory and extra packages. Editing an
-existing VM uses `F5` or `e`, which opens `vm.toml` in the settings editor.
+existing VM uses `e`, which opens `vm.toml` in the settings editor.
 
 Assigning a project opens a candidate list and a read-only toggle. The first
 project assigned to an empty VM applies automatically without a prompt, so the
@@ -178,7 +177,7 @@ screen lists the members of one VM.
 
 ## Help modal
 
-Open it with `?` or `F1`. Type `/` to search the keys, titles and descriptions.
+Open it with `?`. Type `/` to search keys, mouse gestures, actions and CLI commands.
 Every word you type must match.
 
 - `Esc` stops searching and keeps the results.
@@ -224,7 +223,7 @@ shortcuts and nothing reaches the guest. Press `i` or `a` to enter **insert**
 mode and type commands. `Esc` returns to normal mode, and then to the section
 headers. The pane stays open.
 
-The TUI does not embed SSH, tabs or a VT emulator. `Enter`/`s`/`F2` open an
+The TUI does not embed SSH, tabs or a VT emulator. `Enter`/`s` open an
 external SSH session in the current terminal; each one gets its own guest PTY.
 The serial pane is still there for boot, provisioning, recovery and checked
 input. If a running VM has no `guest_ip`/`ssh_user` in its session record, the
@@ -238,7 +237,7 @@ TUI reports it and points at `hegn attach <vm> --serial`.
 | `←` | Return to the dashboard (the VM keeps running) |
 | `M` / `f` | Fork the open project into a clone or worktree |
 | `Enter` | In insert mode: check the command with `tirith-core`, then send it |
-| `F2` | Leave the TUI and open an external SSH session via `hegn attach` |
+| `Space` → Attach external console | Leave the TUI and open an external SSH session via `hegn attach` |
 | `Ctrl-B` / `Ctrl-]` | Return to the dashboard from any mode |
 | `PgUp` / `PgDn` | Scroll the output |
 | `Ctrl-L` | Clear the scrollback |
@@ -283,7 +282,7 @@ v1 checks. They never make the report fail, and no legacy state is deleted.
 | `d` / `Esc` | Deny the command |
 
 `Enter` never allows a flagged command. It leaves the prompt open. Every action
-is available as a button in the modal and in the footer. More about the checks in
+is available as a chip in the modal. More about the checks in
 [Security](security.md).
 
 ---

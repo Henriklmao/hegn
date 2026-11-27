@@ -8,7 +8,7 @@ hegn has four configuration layers:
 | `~/.config/hegn/profiles/<harness>.toml` | API keys, files and skills per harness | `hegn config init` |
 | `~/.config/hegn/profiles/configs/<slug>.toml` | Optional user override or extra toolchain config | `hegn vm profiles`, then create it by hand or `$EDITOR` |
 | `<vms_dir>/<vm>/vm.toml` | One VM's harness, resources and runtime policy | `hegn vm create` |
-| `hegn.toml` in a project | Presentation preferences for one project | Optional; edited by hand or `F6` |
+| `hegn.toml` in a project | Presentation preferences for one project | Optional; edited by hand or the palette’s Project settings |
 
 Membership is not configuration. Assignments, read-only flags and fork lineage
 live in the private registry `<state_dir>/projects.toml`, which hegn writes under
@@ -326,7 +326,7 @@ cannot be changed through `hegn.toml`. Use the CLI (`hegn project assign`,
 
 ## Settings editor
 
-`F4` (global settings), `F5` (selected VM) and `F6` (project presentation) open
+The palette (`Space`) opens global settings, the selected VM’s `vm.toml` and project presentation; `e` opens the VM config directly.
 an interactive editor. The editor works on the schema, so you do not have to edit
 the file by hand.
 

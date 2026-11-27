@@ -315,7 +315,7 @@ serial log is kept, exactly as today.
   project's guest path. `--command` is executed through SSH in that guest
   directory. `hegn vm shell <vm> --project <name>` starts the shell/harness
   over SSH.
-- The embedded TUI terminal remains the serial console; `F2` and the external
+- The embedded TUI terminal remains the serial console; the palette’s external-attach entry and the external
   attach path open an SSH session. There are no TUI tabs and no VT emulator
   (see §13).
 
@@ -547,11 +547,11 @@ The project picker stays the home screen.
   (harness, packages, resources, provisioning state), `4 Health`.
   Start/stop/apply/shell live here.
 - **Attach:** `Enter` on a project attaches its VM. External attachments
-  (`F2`, external/tmux/herdr integrations) open an SSH session in the current
+  (the palette’s external-attach entry, external/tmux/herdr integrations) open an SSH session in the current
   terminal; the host title is `hegn: <vm> · <project>`. The embedded terminal
   remains the serial relay, with no tabs or VT emulator. Missing
   `guest_ip`/`ssh_user` produces a TUI error that points at `--serial`.
-- **Settings:** `F4` global, `F5` VM (`vm.toml`), `F6` project presentation
+- **Settings:** palette global settings, `e` VM (`vm.toml`), palette project presentation
   preferences. The project settings modal no longer contains `harness`.
 - **Modals:** create VM, edit VM, assign project to VM, fork workspace
   (clone/worktree), detach project, delete VM.

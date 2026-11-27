@@ -168,7 +168,7 @@ The exit code tells you the verdict, so `hegn check` works in scripts and CI:
 
 ## Input that bypasses the guardrails
 
-The `F2` key and `hegn attach` hand the terminal directly to the guest. This is
+The palette’s external-attach entry and `hegn attach` hand the terminal directly to the guest. This is
 true for the default SSH session and for `--serial`: both bypass `tirith-core`,
 because the bytes go straight to a guest shell. The serial attach bar shows the
 `INPUT DIRECT` label; SSH sessions are labelled by the terminal title and by
@@ -263,7 +263,7 @@ Project import only creates a symlink. It refuses targets that would expose `/`,
   they share one `ssh_user`, one guest rootfs and one network identity. There is
   no per-session user, PTY proxy, SSH status bar or TUI VT emulator, and no vsock
   session broker. SSH agent and TCP forwarding are disabled.
-- The embedded TUI terminal stays on the serial console; only `F2`,
+- The embedded TUI terminal stays on the serial console; only the palette’s external-attach entry,
   `hegn attach`/`hegn open` and `vm shell` open SSH sessions.
 - Membership changes need a restart (`hegn vm apply`), which kills running agents
   and SSH sessions.
