@@ -45,6 +45,8 @@ pub(crate) struct MemberView {
 struct VmDetail {
     #[serde(flatten)]
     summary: crate::vm::VmSummary,
+    /// Named toolchain configs layered on top of the harness profile.
+    profiles: Vec<String>,
     /// Project membership list. Named `projects` because `VmSummary` already
     /// has a numeric `members` count.
     projects: Vec<MemberView>,
@@ -63,6 +65,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             vcpus,
             memory,
             packages,
+            profiles,
         } => {
             let store = VmStore::new(&config);
             if store.dir(&name)?.exists() {
@@ -87,7 +90,15 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                     vm.extra_packages.push(package);
                 }
             }
+            for profile in profiles {
+                if !vm.profiles.iter().any(|existing| existing == &profile) {
+                    vm.profiles.push(profile);
+                }
+            }
             vm.validate()?;
+            // Resolve the config list once so an unknown slug fails before the
+            // VM directory exists, with the available configs in the error.
+            crate::agent::profile::ProfileStore::new(&config).resolve(&vm)?;
             store.save(&vm)?;
             let path = store.config_path(&vm.name)?;
             if json {
@@ -97,6 +108,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                         "vm": vm.name,
                         "config": path,
                         "harness": vm.harness,
+                        "profiles": vm.profiles,
                         "vcpus": vm.vcpus,
                         "memory_mib": vm.memory_mib,
                         "extra_packages": vm.extra_packages,
@@ -107,10 +119,62 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                 println!("  config   {}", path.display());
                 println!("  harness  {}", vm.harness.label());
                 println!("  resources {} vCPU · {} MiB", vm.vcpus, vm.memory_mib);
+                if !vm.profiles.is_empty() {
+                    println!("  configs  {}", vm.profiles.join(", "));
+                }
                 if !vm.extra_packages.is_empty() {
                     println!("  packages {}", vm.extra_packages.join(", "));
                 }
                 println!("Next: hegn project assign <project> --vm {}", vm.name);
+            }
+            Ok(0)
+        }
+        VmCommands::Profiles => {
+            let store = crate::agent::profile::ProfileStore::new(&config);
+            let entries = store.list_configs()?;
+            let vms = registry.list().unwrap_or_default();
+            let used_by = |slug: &str| -> Vec<String> {
+                vms.iter()
+                    .filter(|vm| vm.profiles.iter().any(|used| used == slug))
+                    .map(|vm| vm.name.clone())
+                    .collect()
+            };
+            if json {
+                let rows: Vec<_> = entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "slug": entry.slug,
+                            "label": entry.label,
+                            "description": entry.description,
+                            "builtin": entry.builtin,
+                            "user_file": entry.user_file,
+                            "path": entry.path,
+                            "used_by": used_by(&entry.slug),
+                        })
+                    })
+                    .collect();
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+            } else {
+                println!(
+                    "{:<16} {:<8} {:<6} {:<24} PATH",
+                    "CONFIG", "KIND", "FILE", "USED BY"
+                );
+                for entry in &entries {
+                    let used = used_by(&entry.slug);
+                    println!(
+                        "{:<16} {:<8} {:<6} {:<24} {}",
+                        entry.slug,
+                        if entry.builtin { "builtin" } else { "user" },
+                        if entry.user_file { "yes" } else { "no" },
+                        if used.is_empty() {
+                            "-".to_string()
+                        } else {
+                            used.join(", ")
+                        },
+                        entry.path.display()
+                    );
+                }
             }
             Ok(0)
         }
@@ -119,6 +183,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let summary = registry.summary(vm.clone());
             let members = member_views(&config, &vm)?;
             let detail = VmDetail {
+                profiles: vm.profiles.clone(),
                 summary,
                 projects: members,
             };
@@ -128,6 +193,9 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                 println!("vm           {}", detail.summary.name);
                 println!("state        {}", detail.summary.state);
                 println!("harness      {}", detail.summary.harness.label());
+                if !detail.profiles.is_empty() {
+                    println!("configs      {}", detail.profiles.join(", "));
+                }
                 println!(
                     "resources    {} vCPU · {} MiB",
                     detail.summary.vcpus, detail.summary.memory_mib
@@ -325,7 +393,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let guest_path = guest_path_for(&config, &vm, &target)?;
             let spec = launch::resolve(&config, vm.harness, Some(launch::HARNESS), None)?;
             let manager = registry.manager(vm.clone())?;
-            let plan = ProvisionPlan::new(vm.harness, &vm.extra_packages).ok();
+            let plan = ProvisionPlan::for_vm(&config, &vm).ok();
             let started = !manager.is_running();
             let report = if started {
                 Some(manager.start()?)
