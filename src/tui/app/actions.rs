@@ -212,9 +212,7 @@ impl App {
                 }
                 Vec::new()
             }
-            ActionId::ToggleRaw => {
-                self.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
-            }
+            ActionId::ToggleRaw => self.attach_console_external(),
             ActionId::InsertMode => {
                 if self.screen == Screen::Project {
                     let effects = self.open_terminal();
@@ -397,6 +395,111 @@ impl App {
                 self.scroll_dragging = false;
                 Vec::new()
             }
+            ActionId::Pane1 => {
+                self.focus_pane(1);
+                Vec::new()
+            }
+            ActionId::Pane2 => {
+                self.focus_pane(2);
+                Vec::new()
+            }
+            ActionId::Pane3 => {
+                self.focus_pane(3);
+                Vec::new()
+            }
+            ActionId::Pane4 => {
+                self.focus_pane(4);
+                Vec::new()
+            }
+            ActionId::Palette => {
+                self.open_palette();
+                Vec::new()
+            }
+            ActionId::OpenCloneProject => {
+                self.open_add_project(AddTab::Clone);
+                Vec::new()
+            }
+            ActionId::GitCheckpoint => self.git_checkpoint(),
+        }
+    }
+
+    /// Focus the numbered pane/section of the current screen.
+    pub(super) fn focus_pane(&mut self, number: u8) {
+        match self.screen {
+            Screen::Dashboard => {
+                self.focus = match number {
+                    1 => Focus::Projects,
+                    2 => Focus::Vms,
+                    3 => Focus::Details,
+                    _ => Focus::Preview,
+                };
+            }
+            Screen::Project => {
+                let section = match number {
+                    1 => ProjectSection::Vm,
+                    2 => ProjectSection::Snapshots,
+                    3 => ProjectSection::Health,
+                    _ => ProjectSection::Git,
+                };
+                self.focus = section.focus();
+                self.project_view = ProjectView::Focus;
+                self.terminal_focus = false;
+            }
+            Screen::Vm => {
+                let section = match number {
+                    1 => VmSection::Projects,
+                    2 => VmSection::Snapshots,
+                    3 => VmSection::Tools,
+                    _ => VmSection::Health,
+                };
+                self.focus = section.focus();
+            }
+        }
+    }
+
+    pub(super) fn open_palette(&mut self) {
+        self.modal = Some(Modal::Palette(PaletteState::default()));
+    }
+
+    /// Run the entry under the palette cursor and close the palette.
+    pub(super) fn run_palette_entry(&mut self) -> Vec<Effect> {
+        let Some(Modal::Palette(state)) = self.modal.take() else {
+            return Vec::new();
+        };
+        let actions = state.actions();
+        let Some(entry) = actions.get(state.cursor).copied() else {
+            self.modal = Some(Modal::Palette(state));
+            return Vec::new();
+        };
+        self.handle_action(entry.action)
+    }
+
+    pub(super) fn git_checkpoint(&mut self) -> Vec<Effect> {
+        let path = self
+            .open_project
+            .clone()
+            .or_else(|| self.selected_project().map(|project| project.path.clone()));
+        let Some(path) = path else {
+            self.toast("no project selected", ToastLevel::Warn);
+            return Vec::new();
+        };
+        match crate::project::create_checkpoint(&path, "manual") {
+            Ok(branch) => {
+                self.toast(format!("checkpoint {branch}"), ToastLevel::Info);
+                self.refresh_project_git(&path);
+            }
+            Err(err) => self.toast(format!("checkpoint failed: {err}"), ToastLevel::Error),
+        }
+        Vec::new()
+    }
+
+    fn refresh_project_git(&mut self, path: &std::path::Path) {
+        if let Some(project) = self
+            .projects
+            .iter_mut()
+            .find(|project| project.path == path)
+        {
+            project.git = crate::project::read_git_summary(path);
         }
     }
 }

@@ -1,0 +1,342 @@
+//! Adaptive one-line footer: clickable pane tabs on the left, the three global
+//! actions on the right. Below 70 columns the two groups stack; below 50 only
+//! `Space`, `?` and `q` remain.
+
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
+
+use crate::tui::app::{ActionId, App, Focus, FooterHit, Screen};
+
+use super::theme::{ACCENT, MUTED, ON_ACCENT};
+
+/// Below this width the footer wraps onto two rows.
+pub(crate) const FOOTER_WRAP_WIDTH: u16 = 70;
+/// Below this width only the global actions remain.
+pub(crate) const FOOTER_GLOBAL_ONLY_WIDTH: u16 = 50;
+
+/// Height reserved for the footer at `width`.
+pub(crate) fn footer_height(width: u16) -> u16 {
+    if width < FOOTER_WRAP_WIDTH { 2 } else { 1 }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PaneTab {
+    pub number: u8,
+    pub label: &'static str,
+    pub action: ActionId,
+    pub active: bool,
+}
+
+pub(crate) fn pane_tabs(app: &App) -> Vec<PaneTab> {
+    let active = |focus: Focus| app.focus == focus;
+    match app.screen {
+        Screen::Dashboard => vec![
+            PaneTab {
+                number: 1,
+                label: "Projects",
+                action: ActionId::Pane1,
+                active: active(Focus::Projects),
+            },
+            PaneTab {
+                number: 2,
+                label: "VMs",
+                action: ActionId::Pane2,
+                active: active(Focus::Vms),
+            },
+            PaneTab {
+                number: 3,
+                label: "Details",
+                action: ActionId::Pane3,
+                active: active(Focus::Details),
+            },
+            PaneTab {
+                number: 4,
+                label: "Preview",
+                action: ActionId::Pane4,
+                active: active(Focus::Preview),
+            },
+        ],
+        Screen::Project => vec![
+            PaneTab {
+                number: 1,
+                label: "VM",
+                action: ActionId::Pane1,
+                active: active(Focus::Vm),
+            },
+            PaneTab {
+                number: 2,
+                label: "Snapshots",
+                action: ActionId::Pane2,
+                active: active(Focus::Snapshots),
+            },
+            PaneTab {
+                number: 3,
+                label: "Health",
+                action: ActionId::Pane3,
+                active: active(Focus::Health),
+            },
+            PaneTab {
+                number: 4,
+                label: "Git",
+                action: ActionId::Pane4,
+                active: active(Focus::Git),
+            },
+        ],
+        Screen::Vm => vec![
+            PaneTab {
+                number: 1,
+                label: "Projects",
+                action: ActionId::Pane1,
+                active: active(Focus::Projects),
+            },
+            PaneTab {
+                number: 2,
+                label: "Snapshots",
+                action: ActionId::Pane2,
+                active: active(Focus::Snapshots),
+            },
+            PaneTab {
+                number: 3,
+                label: "Tools",
+                action: ActionId::Pane3,
+                active: active(Focus::Tools),
+            },
+            PaneTab {
+                number: 4,
+                label: "Health",
+                action: ActionId::Pane4,
+                active: active(Focus::Health),
+            },
+        ],
+    }
+}
+
+fn global_actions(app: &App) -> Vec<(&'static str, &'static str, ActionId)> {
+    let back: (&'static str, &'static str, ActionId) = match app.screen {
+        Screen::Dashboard => ("q", "Quit", ActionId::Quit),
+        Screen::Project | Screen::Vm => ("q", "Back", ActionId::Back),
+    };
+    vec![
+        ("Space", "Actions", ActionId::Palette),
+        ("?", "Keys", ActionId::Help),
+        back,
+    ]
+}
+
+pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<FooterHit> {
+    if area.width == 0 || area.height == 0 {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let globals = global_actions(app);
+    if area.width < FOOTER_GLOBAL_ONLY_WIDTH {
+        let mut spans = Vec::new();
+        let mut x = area.x;
+        for (key, label, action) in globals {
+            push_chip(
+                frame, app, &mut spans, &mut hits, area, &mut x, area.y, key, label, action, false,
+            );
+        }
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        return hits;
+    }
+
+    let tabs = pane_tabs(app);
+    let wrap = area.width < FOOTER_WRAP_WIDTH;
+    let mut tab_spans = Vec::new();
+    let mut x = area.x;
+    for tab in &tabs {
+        let label = format!("{} {}", tab.number, tab.label);
+        push_chip(
+            frame,
+            app,
+            &mut tab_spans,
+            &mut hits,
+            area,
+            &mut x,
+            area.y,
+            "",
+            &label,
+            tab.action,
+            tab.active,
+        );
+    }
+
+    let mut global_spans = Vec::new();
+    let global_row = if wrap { area.y + 1 } else { area.y };
+    if wrap {
+        // Tabs get the first row, the global actions the second.
+        frame.render_widget(Paragraph::new(Line::from(tab_spans)), area);
+        let mut gx = area.x;
+        for (key, label, action) in globals {
+            push_chip(
+                frame,
+                app,
+                &mut global_spans,
+                &mut hits,
+                area,
+                &mut gx,
+                global_row,
+                key,
+                label,
+                action,
+                false,
+            );
+        }
+        frame.render_widget(
+            Paragraph::new(Line::from(global_spans)),
+            Rect {
+                y: global_row,
+                height: 1,
+                ..area
+            },
+        );
+    } else {
+        // Right-align the globals; keep a gap before the tabs.
+        let widths: Vec<u16> = globals
+            .iter()
+            .map(|(key, label, _)| chip_text(key, label).width() as u16 + 1)
+            .collect();
+        let total: u16 = widths.iter().sum();
+        let mut gx = (area.x + area.width).saturating_sub(total).max(x + 1);
+        for (key, label, action) in globals {
+            push_chip(
+                frame,
+                app,
+                &mut global_spans,
+                &mut hits,
+                area,
+                &mut gx,
+                global_row,
+                key,
+                label,
+                action,
+                false,
+            );
+        }
+        let mut spans = tab_spans;
+        spans.extend(global_spans);
+        frame.render_widget(Paragraph::new(Line::from(spans)), area);
+    }
+    hits
+}
+
+fn chip_text(key: &str, label: &str) -> String {
+    if key.is_empty() {
+        format!(" {label} ")
+    } else {
+        format!(" <{key}> {label} ")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_chip(
+    _frame: &mut Frame,
+    app: &App,
+    spans: &mut Vec<Span<'static>>,
+    hits: &mut Vec<FooterHit>,
+    area: Rect,
+    x: &mut u16,
+    y: u16,
+    key: &str,
+    label: &str,
+    action: ActionId,
+    active: bool,
+) {
+    let text = chip_text(key, label);
+    let width = text.width() as u16;
+    if x.saturating_add(width) > area.x + area.width {
+        return;
+    }
+    let style = if app.hovered == Some(action) || active {
+        Style::default()
+            .fg(ON_ACCENT)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD)
+    } else if key.is_empty() {
+        Style::default().fg(MUTED).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default()
+            .fg(ON_ACCENT)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD)
+    };
+    spans.push(Span::styled(text, style));
+    spans.push(Span::raw(" "));
+    hits.push(FooterHit {
+        rect: Rect {
+            x: *x,
+            y,
+            width,
+            height: 1,
+        },
+        action,
+    });
+    *x += width + 1;
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tui::app::{ActionId, Screen};
+    use crate::tui::ui::test_support::*;
+
+    #[test]
+    fn footer_has_pane_tabs_and_only_global_actions() {
+        let (_dir, app) = app();
+        let (text, hits) = render_sized(&app, 120, 24);
+        for needle in ["1 Projects", "2 VMs", "3 Details", "4 Preview"] {
+            assert!(text.contains(needle), "missing {needle}:\n{text}");
+        }
+        for action in [
+            ActionId::Pane1,
+            ActionId::Pane2,
+            ActionId::Pane3,
+            ActionId::Pane4,
+            ActionId::Palette,
+            ActionId::Help,
+            ActionId::Quit,
+        ] {
+            assert!(
+                hits.footer.iter().any(|hit| hit.action == action),
+                "missing {action:?}"
+            );
+        }
+        assert!(!hits.footer.is_empty());
+    }
+
+    #[test]
+    fn footer_drops_the_tabs_below_fifty_columns() {
+        let (_dir, app) = app();
+        let (text, hits) = render_sized(&app, 44, 20);
+        assert!(!text.contains("1 Projects"), "{text}");
+        assert!(
+            hits.footer
+                .iter()
+                .any(|hit| hit.action == ActionId::Palette)
+        );
+        assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Help));
+        assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Quit));
+    }
+
+    #[test]
+    fn footer_wraps_onto_two_rows_below_seventy_columns() {
+        let (_dir, app) = app();
+        let (text, hits) = render_sized(&app, 60, 20);
+        let rows: std::collections::BTreeSet<u16> =
+            hits.footer.iter().map(|hit| hit.rect.y).collect();
+        assert_eq!(rows.len(), 2, "tabs and globals use separate rows:\n{text}");
+    }
+
+    #[test]
+    fn project_footer_says_back_instead_of_quit() {
+        let (_dir, mut app) = app();
+        app.screen = Screen::Project;
+        let (text, _) = render_sized(&app, 100, 24);
+        assert!(text.contains("<q> Back"), "{text}");
+        assert!(!text.contains("<q> Quit"), "{text}");
+    }
+}

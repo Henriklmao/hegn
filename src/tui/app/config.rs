@@ -320,7 +320,7 @@ mod tests {
         let (_dir, mut app) = test_app();
         let project = selected_project_app(&mut app);
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         assert!(matches!(app.modal, Some(Modal::ProjectConfig(_))));
 
         // Row 0 is the launch command; row 1 is the integration.
@@ -348,7 +348,7 @@ mod tests {
     fn project_settings_have_no_harness_field() {
         let (_dir, mut app) = test_app();
         selected_project_app(&mut app);
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         let Some(Modal::ProjectConfig(form)) = &app.modal else {
             panic!("expected project settings");
         };
@@ -366,7 +366,7 @@ mod tests {
         app.terminal_focus = true;
         app.terminal_mode = TerminalMode::Insert;
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         assert!(matches!(app.modal, Some(Modal::ProjectConfig(_))));
     }
 
@@ -380,7 +380,7 @@ mod tests {
         app.screen = Screen::Project;
         app.open_project = Some(project);
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         assert!(app.modal.is_none(), "the editor must not open");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "launch = [\n");
     }
@@ -391,7 +391,7 @@ mod tests {
         let project = selected_project_app(&mut app);
         app.config.launch.default = Some(launch::HARNESS.to_string());
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         app.handle_key(key(KeyCode::Down));
         for _ in 0..4 {
             app.handle_key(key(KeyCode::Right));
@@ -419,7 +419,7 @@ mod tests {
     #[test]
     fn config_menus_open_for_global_and_vm() {
         let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         match &app.modal {
             Some(Modal::Config(form)) => {
                 assert_eq!(form.kind, ConfigKind::Global);
@@ -444,7 +444,7 @@ mod tests {
         crate::vm::config::VmStore::new(&app.config)
             .save(&stored)
             .unwrap();
-        app.handle_key(key(KeyCode::F(5)));
+        app.handle_action(ActionId::VmConfig);
         match &app.modal {
             Some(Modal::Config(form)) => assert_eq!(form.kind, ConfigKind::Vm),
             other => panic!("expected VM settings, got {other:?}"),
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn invalid_inline_edit_keeps_the_settings_page() {
         let (dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         let row = crate::config::form::row_of(ConfigKind::Global, ConfigField::SharedTag).unwrap();
         if let Some(Modal::Config(form)) = app.modal.as_mut() {
             form.path = dir.path().join("config.toml");
@@ -499,7 +499,7 @@ mod tests {
     fn saving_global_settings_applies_and_persists_them() {
         let (dir, mut app) = test_app();
         let path = dir.path().join("config.toml");
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         if let Some(Modal::Config(form)) = app.modal.as_mut() {
             // Never write the real user config from a unit test.
             form.path = path.clone();
@@ -543,7 +543,7 @@ mod tests {
         assign_fake_project(&mut app, &project, "demo");
         app.focus = Focus::Vm;
 
-        app.handle_key(key(KeyCode::F(5)));
+        app.handle_action(ActionId::VmConfig);
         app.handle_key(key(KeyCode::Down)); // Harness -> vCPUs
         app.handle_key(key(KeyCode::Right));
         assert!(matches!(
@@ -572,7 +572,7 @@ mod tests {
         app.screen = Screen::Project;
         app.open_project = Some(project.clone());
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         app.handle_key(key(KeyCode::Down)); // launch -> integration
         app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Esc));
@@ -587,7 +587,7 @@ mod tests {
     #[test]
     fn config_profiles_tab_opens_the_profile_editor() {
         let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         app.handle_key(key(KeyCode::Char(']')));
         match &app.modal {
             Some(Modal::Config(form)) => {
@@ -609,7 +609,7 @@ mod tests {
     #[test]
     fn config_modal_changes_values_with_keys_and_mouse() {
         let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         let harness_row = match &app.modal {
             Some(Modal::Config(form)) => form.selected_row(),
             _ => panic!("expected settings modal"),

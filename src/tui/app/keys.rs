@@ -79,14 +79,12 @@ impl App {
                 self.searching = true;
                 Vec::new()
             }
-            KeyCode::Char('?') | KeyCode::F(1) => {
+            KeyCode::Char('?') => {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
-            KeyCode::F(3) => {
-                self.modal = Some(Modal::Doctor(DoctorModal::new(
-                    crate::diagnostics::doctor::run(&self.config),
-                )));
+            KeyCode::Char(' ') => {
+                self.open_palette();
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -104,6 +102,13 @@ impl App {
             KeyCode::PageUp => {
                 self.select_next(-5);
                 Vec::new()
+            }
+            KeyCode::Enter | KeyCode::Char('o') if self.focus == Focus::Vms => {
+                let Some(vm) = self.selected_dashboard_vm().map(|vm| vm.name.clone()) else {
+                    self.toast("no VM selected", ToastLevel::Warn);
+                    return Vec::new();
+                };
+                self.open_vm_screen(vm)
             }
             KeyCode::Enter | KeyCode::Char('o') => self.open_selected(),
             KeyCode::Char('c') | KeyCode::Right => {
@@ -134,20 +139,12 @@ impl App {
             KeyCode::Char('a') => self.assign_selected_project(),
             KeyCode::Char('f') => self.fork_selected_project(),
             KeyCode::Char('D') => self.confirm_detach_project(),
-            KeyCode::Char('b') | KeyCode::Char('1') => {
-                if self.selected_project().is_some() {
-                    self.open_project_section(Focus::Vm)
-                } else {
-                    Vec::new()
-                }
+            KeyCode::Char(number @ '1'..='4') => {
+                self.focus_pane(number as u8 - b'0');
+                Vec::new()
             }
-            KeyCode::Char('2') => self.open_project_section(Focus::Snapshots),
-            KeyCode::Char('3') => self.open_project_section(Focus::Health),
-            KeyCode::Char('4') => self.open_project_section(Focus::Git),
             KeyCode::Char('S') => self.stop_selected_vm(),
             KeyCode::Char('A') => self.apply_selected_vm(),
-            KeyCode::F(4) => self.open_global_config(),
-            KeyCode::F(5) => self.open_vm_config(),
             KeyCode::Char('t') => {
                 if self.session.is_some() {
                     self.show_session_project();
@@ -227,12 +224,6 @@ impl App {
             self.leave_project();
             return Vec::new();
         }
-        if key.code == KeyCode::F(2) {
-            return self.attach_console_external();
-        }
-        if key.code == KeyCode::F(6) {
-            return self.open_project_config();
-        }
         // Left leaves the project unless the guest is actively receiving text.
         if key.code == KeyCode::Left && self.terminal_mode == TerminalMode::Normal {
             self.leave_project();
@@ -241,17 +232,7 @@ impl App {
         if self.terminal_mode != TerminalMode::Insert
             && let KeyCode::Char(number @ '1'..='4') = key.code
         {
-            let section = match number {
-                '1' => ProjectSection::Vm,
-                '2' => ProjectSection::Snapshots,
-                '3' => ProjectSection::Health,
-                _ => ProjectSection::Git,
-            };
-            self.focus = section.focus();
-            if self.project_view != ProjectView::Compact {
-                self.project_view = ProjectView::Section;
-                self.terminal_focus = false;
-            }
+            self.focus_pane(number as u8 - b'0');
             return Vec::new();
         }
         if self.terminal_mode != TerminalMode::Insert
@@ -260,12 +241,18 @@ impl App {
             self.focus_next();
             return Vec::new();
         }
+        if key.code == KeyCode::Char(' ')
+            && (!self.terminal_focus || self.terminal_mode == TerminalMode::Normal)
+        {
+            self.open_palette();
+            return Vec::new();
+        }
         if self.terminal_focus {
             return self.handle_project_terminal_key(key);
         }
 
         if key.code == KeyCode::Esc {
-            if self.project_view == ProjectView::Section {
+            if self.project_view == ProjectView::Focus {
                 self.project_view = ProjectView::Split;
                 self.terminal_focus = false;
             } else {
@@ -277,9 +264,6 @@ impl App {
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
                 self.focus_next();
-                if self.project_view == ProjectView::Section {
-                    self.project_section();
-                }
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -302,7 +286,8 @@ impl App {
             KeyCode::Enter if matches!(self.focus, Focus::Vm | Focus::Projects) => {
                 self.attach_project_vm()
             }
-            KeyCode::Char('i') | KeyCode::Char('a') | KeyCode::Char('t') => self.open_terminal(),
+            KeyCode::Char('i') | KeyCode::Char('t') => self.focus_project_terminal(),
+            KeyCode::Char('a') => self.open_terminal(),
             KeyCode::Char('L') => self.request_launch(None),
             KeyCode::Char('n') if self.focus == Focus::Snapshots => {
                 self.handle_action(ActionId::NewSnapshot)
@@ -314,25 +299,39 @@ impl App {
             KeyCode::Char('d') if self.focus == Focus::Vm => self.confirm_detach_project(),
             KeyCode::Char('D') => self.confirm_delete_vm(),
             KeyCode::Char('v') => self.open_selected_projects_vm(),
+            KeyCode::Char('e') if self.focus == Focus::Vm => self.open_vm_config(),
             KeyCode::Char('e') => self.effect_for_open_project(Effect::OpenEditor),
             KeyCode::Char('g') => self.effect_for_open_project(Effect::OpenLazygit),
+            KeyCode::Char('c') if self.focus == Focus::Git => self.git_checkpoint(),
             KeyCode::Char('r') => {
                 self.refresh_snapshots();
                 self.refresh_project_entries();
                 vec![Effect::RefreshProjects, Effect::RefreshVms]
             }
-            KeyCode::F(4) => self.open_global_config(),
-            KeyCode::F(5) => self.open_vm_config(),
-            KeyCode::Char('?') | KeyCode::F(1) => {
+            KeyCode::Char('?') => {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
             KeyCode::Char('q') => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.leave_project();
+                Vec::new()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Focus the terminal pane in normal mode; starting a console is left to
+    /// the explicit insert path so navigation never turns into a typing trap.
+    pub(super) fn focus_project_terminal(&mut self) -> Vec<Effect> {
+        let effects = if self.session.is_none() {
+            self.open_terminal()
+        } else {
+            Vec::new()
+        };
+        self.project_view = ProjectView::Split;
+        self.terminal_focus = true;
+        self.terminal_mode = TerminalMode::Normal;
+        effects
     }
 
     pub(super) fn handle_vm_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -340,11 +339,9 @@ impl App {
             self.leave_vm();
             return Vec::new();
         }
-        if key.code == KeyCode::F(2) {
-            return self.attach_console_external();
-        }
-        if key.code == KeyCode::F(5) {
-            return self.open_vm_config();
+        if key.code == KeyCode::Char(' ') {
+            self.open_palette();
+            return Vec::new();
         }
         if key.code == KeyCode::Left {
             self.leave_vm();
@@ -415,14 +412,13 @@ impl App {
                 self.refresh_snapshots();
                 vec![Effect::RefreshVms, Effect::RefreshProjects]
             }
-            KeyCode::F(4) => self.open_global_config(),
-            KeyCode::Char('?') | KeyCode::F(1) => {
+            KeyCode::Char('?') => {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
             KeyCode::Char('q') => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.leave_vm();
+                Vec::new()
             }
             _ => Vec::new(),
         }
@@ -697,6 +693,57 @@ impl App {
                 Vec::new()
             }
             Modal::Error { .. } => Vec::new(),
+            Modal::Palette(mut palette) => {
+                match key.code {
+                    KeyCode::Esc => return Vec::new(),
+                    KeyCode::Enter => return self.run_palette_entry(),
+                    KeyCode::Up => {
+                        palette.cursor = palette.cursor.saturating_sub(1);
+                        if palette.cursor < palette.scroll {
+                            palette.scroll = palette.cursor;
+                        }
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::Down => {
+                        let len = palette.actions().len();
+                        if len > 0 && palette.cursor + 1 < len {
+                            palette.cursor += 1;
+                        }
+                        if palette.cursor >= palette.scroll + 10 {
+                            palette.scroll = palette.cursor.saturating_sub(9);
+                        }
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::PageDown => {
+                        palette.cursor =
+                            (palette.cursor + 10).min(palette.actions().len().saturating_sub(1));
+                        palette.scroll = palette.scroll.saturating_add(10);
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::PageUp => {
+                        palette.cursor = palette.cursor.saturating_sub(10);
+                        palette.scroll = palette.scroll.saturating_sub(10);
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::Backspace => {
+                        palette.query.pop();
+                        palette.cursor = 0;
+                        palette.scroll = 0;
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        palette.query.push(c);
+                        palette.cursor = 0;
+                        palette.scroll = 0;
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    _ => self.modal = Some(Modal::Palette(palette)),
+                }
+                Vec::new()
+            }
             Modal::Confirm(prompt) => self.handle_confirm_key(key, prompt),
             Modal::Config(mut form) => match form.handle_key(key) {
                 FormOutcome::Stay => {
@@ -1312,6 +1359,7 @@ mod tests {
         let (_dir, mut app) = test_app();
         app.screen = Screen::Project;
         app.handle_key(key(KeyCode::Char('i')));
+        app.handle_key(key(KeyCode::Char('i')));
         app.handle_key(key(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('s')));
         assert_eq!(app.input, "ls");
@@ -1329,6 +1377,8 @@ mod tests {
         // Normal mode swallows printable keys instead of forwarding them.
         app.handle_key(key(KeyCode::Char('x')));
         assert!(app.input.is_empty());
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.terminal_mode, TerminalMode::Normal);
         app.handle_key(key(KeyCode::Char('i')));
         assert_eq!(app.terminal_mode, TerminalMode::Insert);
         app.handle_key(key(KeyCode::Char('x')));
@@ -1559,25 +1609,32 @@ mod tests {
 
         assert!(app.handle_key(key(KeyCode::Char('2'))).is_empty());
         assert_eq!(app.screen, Screen::Dashboard);
-        assert_eq!(app.focus, Focus::Projects);
-        assert!(app.toast.is_none());
+        assert_eq!(app.focus, Focus::Vms);
 
         assert!(app.handle_key(key(KeyCode::Char('3'))).is_empty());
         assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.focus, Focus::Details);
+
+        assert!(app.handle_key(key(KeyCode::Char('4'))).is_empty());
+        assert_eq!(app.focus, Focus::Preview);
+        assert!(app.handle_key(key(KeyCode::Char('1'))).is_empty());
         assert_eq!(app.focus, Focus::Projects);
+        assert!(app.toast.is_none());
     }
 
     #[test]
-    fn number_keys_open_a_selected_project_on_that_section() {
+    fn number_keys_focus_panes_on_the_open_screens() {
         let (_dir, mut app) = test_app();
         let mut project = fake_project("demo");
         project.path = app.config.projects_root.join("demo");
         std::fs::create_dir_all(&project.path).unwrap();
         app.set_projects(vec![project]);
+        app.screen = Screen::Project;
 
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.screen, Screen::Project);
         assert_eq!(app.focus, Focus::Snapshots);
+        assert_eq!(app.project_view, ProjectView::Focus);
     }
 
     #[test]
@@ -1637,7 +1694,7 @@ mod tests {
         app.project_view = ProjectView::Split;
         app.focus = Focus::Vm;
         app.handle_key(key(KeyCode::Char('2')));
-        assert_eq!(app.project_view, ProjectView::Section);
+        assert_eq!(app.project_view, ProjectView::Focus);
         assert_eq!(app.focus, Focus::Snapshots);
         assert!(!app.terminal_focus);
     }

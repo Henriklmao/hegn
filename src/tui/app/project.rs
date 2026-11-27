@@ -28,24 +28,12 @@ impl App {
         Vec::new()
     }
 
-    /// Open the selected project on a section, or do nothing when the picker
-    /// has no selection. Dashboard section shortcuts must never change focus
-    /// into a project view that was not actually opened.
-    pub(super) fn open_project_section(&mut self, focus: Focus) -> Vec<Effect> {
-        if self.selected_project().is_none() {
-            return Vec::new();
-        }
-        let effects = self.open_project();
-        self.focus = focus;
-        effects
-    }
-
     pub(super) fn enter_project(&mut self, path: PathBuf) {
         self.project_meta = project::read_meta(&path);
         self.vm_open = None;
         self.open_project = Some(path);
         self.screen = Screen::Project;
-        self.project_view = ProjectView::Compact;
+        self.project_view = ProjectView::Split;
         self.terminal_focus = false;
         self.focus = Focus::Vm;
         self.terminal_mode = TerminalMode::Normal;
@@ -68,7 +56,7 @@ impl App {
         self.screen = Screen::Dashboard;
         self.open_project = None;
         self.vm_open = None;
-        self.project_view = ProjectView::Compact;
+        self.project_view = ProjectView::Split;
         self.terminal_focus = false;
         self.focus = Focus::Projects;
         self.refresh_filter();
@@ -355,12 +343,12 @@ impl App {
                 }
                 Focus::Snapshots => self.confirm_restore_snapshot(),
                 Focus::Tools => self.attach_active_vm(),
-                Focus::Health | Focus::Git | Focus::Vm => Vec::new(),
+                _ => Vec::new(),
             },
             Screen::Project => match self.focus {
                 Focus::Snapshots => self.confirm_restore_snapshot(),
                 Focus::Vm | Focus::Projects => self.attach_project_vm(),
-                Focus::Health | Focus::Git | Focus::Tools => Vec::new(),
+                _ => Vec::new(),
             },
             Screen::Dashboard => {
                 let mut effects = self.open_project();
@@ -415,7 +403,7 @@ mod tests {
         app.attach_console(log.console("/projects/demo"));
         app.attached_vm = None;
 
-        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_key(key(KeyCode::Char('a')));
         for c in "echo hi".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
@@ -495,7 +483,7 @@ mod tests {
     fn benign_submit_without_session_warns_instead_of_crashing() {
         let (_dir, mut app) = test_app();
         app.screen = Screen::Project;
-        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_key(key(KeyCode::Char('a')));
         for c in "ls".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
@@ -508,7 +496,7 @@ mod tests {
     fn destructive_submit_opens_security_modal() {
         let (_dir, mut app) = test_app();
         app.screen = Screen::Project;
-        app.handle_key(key(KeyCode::Char('i')));
+        app.handle_key(key(KeyCode::Char('a')));
         for c in "rm -rf /workspace".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
@@ -535,7 +523,7 @@ mod tests {
             "opening a project must not boot: {effects:?}"
         );
         assert_eq!(app.screen, Screen::Project);
-        assert_eq!(app.project_view, ProjectView::Compact);
+        assert_eq!(app.project_view, ProjectView::Split);
         assert_eq!(app.vm.state, VmUiState::Stopped);
         assert_eq!(app.open_project.as_deref(), Some(project.path.as_path()));
     }

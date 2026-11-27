@@ -19,10 +19,12 @@ mod doctor;
 mod fork;
 mod help;
 mod message;
+mod palette;
 mod security;
 
 pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) -> ModalHits {
     match modal {
+        Modal::Palette(state) => palette::render_palette(frame, app, state, area),
         Modal::Config(form) => config::render_config_form(frame, app, form, area),
         Modal::Help(help) => {
             let (footer, scroll) = help::render_help(frame, app, help, area);

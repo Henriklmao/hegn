@@ -16,6 +16,7 @@ use crate::tui::app::{
     VmSectionHit,
 };
 
+mod footer;
 mod header;
 mod modals;
 mod screens;
@@ -29,6 +30,8 @@ mod widgets;
 #[derive(Debug, Default)]
 pub struct UiHits {
     pub footer: Vec<FooterHit>,
+    /// Clickable hint chips inside panes and modals.
+    pub hints: Vec<FooterHit>,
     pub projects: Vec<RowHit>,
     pub vms: Vec<RowHit>,
     /// Project rows inside the VM screen.
@@ -71,37 +74,31 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default()), area);
 
+    let footer_height = footer::footer_height(area.width);
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(3),
+            Constraint::Length(1),
+            Constraint::Min(6),
+            Constraint::Length(footer_height),
         ])
         .split(area);
 
     header::render_header(frame, app, chunks[0]);
     let hits = match app.screen {
-        Screen::Dashboard => {
-            let rows = screens::dashboard::render_dashboard(frame, app, chunks[1]);
-            RenderHits {
-                projects: rows.0,
-                vms: rows.1,
-                snapshots: rows.2,
-                ..RenderHits::default()
-            }
-        }
+        Screen::Dashboard => screens::dashboard::render_dashboard(frame, app, chunks[1]),
         Screen::Project => screens::project::render_project(frame, app, chunks[1]),
         Screen::Vm => screens::vm::render_vm(frame, app, chunks[1]),
     };
-    let mut footer = screens::footer::render_footer(frame, app, chunks[2]);
+    let mut footer_hits = footer::render_footer(frame, app, chunks[2]);
+    let hints = hits.hints;
     let mut config = Vec::new();
     let mut config_steppers = Vec::new();
     let mut config_tabs = Vec::new();
     let mut modal_scroll = None;
     if let Some(modal) = &app.modal {
         let modal_hits = modals::render_modal(frame, app, modal, area);
-        footer.extend(modal_hits.footer);
+        footer_hits.extend(modal_hits.footer);
         config = modal_hits.config;
         config_steppers = modal_hits.config_steppers;
         config_tabs = modal_hits.config_tabs;
@@ -110,7 +107,8 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
     toast::render_toast(frame, app, chunks[1]);
 
     UiHits {
-        footer,
+        footer: footer_hits,
+        hints,
         projects: hits.projects,
         vms: hits.vms,
         vm_members: hits.vm_members,
@@ -130,6 +128,7 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
 pub(crate) struct RenderHits {
     pub(crate) projects: Vec<RowHit>,
     pub(crate) vms: Vec<RowHit>,
+    pub(crate) hints: Vec<FooterHit>,
     pub(crate) vm_members: Vec<RowHit>,
     pub(crate) snapshots: Vec<RowHit>,
     pub(crate) sections: Vec<SectionHit>,

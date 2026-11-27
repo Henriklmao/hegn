@@ -1,54 +1,245 @@
-//! Dashboard screen: project list and the right-hand preview column.
+//! Dashboard: projects and all VMs on the left, details and preview on the
+//! right.
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::Style;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
-use crate::tui::app::{App, RowHit};
+use crate::tui::app::{ActionId, App, Focus, RowHit};
+use crate::tui::ui::RenderHits;
 
-use super::super::theme::{GREEN, MUTED, TEXT, YELLOW, panel_block};
+use super::super::theme::{ACCENT, GREEN, MUTED, ON_ACCENT, TEXT, YELLOW, panel_block, tab_block};
+use super::super::widgets::{Hint, hint_bar};
 use super::project::render_project_panel;
 use super::projects::render_projects;
 
-pub(crate) fn render_dashboard(
+const MIN_HINT_HEIGHT: u16 = 6;
+
+pub(crate) fn project_hints() -> Vec<Hint<'static>> {
+    vec![
+        Hint::new("c", "new", ActionId::Create, "hegn project create"),
+        Hint::new("h", "link", ActionId::Import, "hegn project import"),
+        Hint::new("/", "filter", ActionId::Refresh, "hegn projects"),
+    ]
+}
+
+pub(crate) fn vm_hints() -> Vec<Hint<'static>> {
+    vec![
+        Hint::new("n", "new", ActionId::NewVm, "hegn vm create"),
+        Hint::new(
+            "a",
+            "assign",
+            ActionId::AssignProject,
+            "hegn project assign",
+        ),
+        Hint::new("s", "start", ActionId::StartVm, "hegn vm start"),
+        Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
+    ]
+}
+
+pub(crate) fn details_hints() -> Vec<Hint<'static>> {
+    vec![
+        Hint::new(
+            "Enter",
+            "open + attach",
+            ActionId::Open,
+            "hegn open <project>",
+        ),
+        Hint::new("e", "editor", ActionId::Edit, "hegn edit <project>"),
+        Hint::new("g", "lazygit", ActionId::Lazygit, "hegn lazygit <project>"),
+    ]
+}
+
+pub(crate) fn preview_hints() -> Vec<Hint<'static>> {
+    vec![
+        Hint::new("Enter", "open", ActionId::Open, "hegn open <project>"),
+        Hint::new("v", "VM screen", ActionId::FocusVm, "hegn vm show <vm>"),
+    ]
+}
+
+pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> RenderHits {
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(40), Constraint::Min(24)])
+        .split(area);
+    let left = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(8), Constraint::Min(6)])
+        .spacing(1)
+        .split(columns[0]);
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(9), Constraint::Min(6)])
+        .spacing(1)
+        .split(columns[1]);
+
+    let mut hits = RenderHits::default();
+    let (projects, project_chips) = render_pane(
+        frame,
+        app,
+        left[0],
+        app.focus == Focus::Projects,
+        project_hints(),
+        |frame, rect| render_projects(frame, app, rect),
+    );
+    hits.projects = projects;
+    hits.hints.extend(project_chips);
+
+    let (vms, vm_chips) = render_pane(
+        frame,
+        app,
+        left[1],
+        app.focus == Focus::Vms,
+        vm_hints(),
+        |frame, rect| render_vm_list(frame, app, rect),
+    );
+    hits.vms = vms;
+    hits.hints.extend(vm_chips);
+
+    let (_, details_chips) = render_pane(
+        frame,
+        app,
+        right[0],
+        app.focus == Focus::Details,
+        details_hints(),
+        |frame, rect| {
+            render_project_panel(frame, app, rect);
+            Vec::new()
+        },
+    );
+    hits.hints.extend(details_chips);
+
+    let (_, preview_chips) = render_pane(
+        frame,
+        app,
+        right[1],
+        app.focus == Focus::Preview,
+        preview_hints(),
+        |frame, rect| {
+            render_dashboard_preview(frame, app, rect);
+            Vec::new()
+        },
+    );
+    hits.hints.extend(preview_chips);
+    hits
+}
+
+/// Render a bordered pane, reserving the last row for hint chips when it is
+/// tall enough. Returns the inner content hits and the chips.
+fn render_pane<F>(
     frame: &mut Frame,
     app: &App,
     area: Rect,
-) -> (Vec<RowHit>, Vec<RowHit>, Vec<RowHit>) {
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Length(34), Constraint::Min(20)])
-        .split(area);
-    let projects = render_projects(frame, app, columns[0]);
+    _active: bool,
+    hints: Vec<Hint<'static>>,
+    body: F,
+) -> (Vec<RowHit>, Vec<crate::tui::app::FooterHit>)
+where
+    F: FnOnce(&mut Frame, Rect) -> Vec<RowHit>,
+{
+    if area.height == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let hint_rows = u16::from(area.height >= MIN_HINT_HEIGHT);
+    let content = Rect {
+        height: area.height.saturating_sub(hint_rows),
+        ..area
+    };
+    let rows = body(frame, content);
+    let mut chips = Vec::new();
+    if hint_rows == 1 {
+        let chip_area = Rect {
+            y: area.y + area.height - 1,
+            x: area.x + 1,
+            width: area.width.saturating_sub(2),
+            height: 1,
+        };
+        chips = hint_bar(frame, chip_area, &hints, app.hovered);
+    }
+    (rows, chips)
+}
 
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(8), Constraint::Min(6)])
-        .spacing(1)
-        .split(columns[1]);
-    render_project_panel(frame, app, right[0]);
-    render_dashboard_preview(frame, app, right[1]);
-    (projects, Vec::new(), Vec::new())
+fn render_vm_list(frame: &mut Frame, app: &App, area: Rect) -> Vec<RowHit> {
+    let active = app.focus == Focus::Vms;
+    let block = tab_block(format!(" vms ({}) ", app.vms.len()), 2, active);
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if app.vms.is_empty() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                " no VMs",
+                Style::default().fg(MUTED),
+            ))),
+            inner,
+        );
+        return Vec::new();
+    }
+
+    let mut lines = Vec::new();
+    let mut hits = Vec::new();
+    let offset = app
+        .dashboard_vm_selected
+        .saturating_sub(inner.height.saturating_sub(1) as usize);
+    for (row, (index, vm)) in app.vms.iter().enumerate().skip(offset).enumerate() {
+        if row as u16 >= inner.height {
+            break;
+        }
+        let selected = index == app.dashboard_vm_selected && active;
+        let style = if selected {
+            Style::default()
+                .fg(ON_ACCENT)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(TEXT)
+        };
+        let state_color = if vm.state == "running" { GREEN } else { YELLOW };
+        lines.push(Line::from(vec![
+            Span::styled(" ⬢ ", style),
+            Span::styled(vm.name.clone(), style),
+            Span::styled(
+                format!("  {:<8}", vm.state),
+                if selected {
+                    style
+                } else {
+                    Style::default().fg(state_color)
+                },
+            ),
+            Span::styled(
+                format!(" {} proj", vm.members),
+                if selected {
+                    style
+                } else {
+                    Style::default().fg(MUTED)
+                },
+            ),
+        ]));
+        hits.push(RowHit {
+            rect: Rect {
+                x: inner.x,
+                y: inner.y + row as u16,
+                width: inner.width,
+                height: 1,
+            },
+            index,
+        });
+    }
+    frame.render_widget(Paragraph::new(Text::from(lines)), inner);
+    hits
 }
 
 pub(crate) fn render_dashboard_preview(frame: &mut Frame, app: &App, area: Rect) {
-    let block = panel_block(" preview ".to_string(), false);
+    let block = panel_block(" preview ".to_string(), app.focus == Focus::Preview);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(project) = app.selected_project() else {
         frame.render_widget(
-            Paragraph::new(Text::from(vec![
-                Line::from(Span::styled(
-                    "No project selected.",
-                    Style::default().fg(TEXT),
-                )),
-                Line::from(Span::styled(
-                    "Enter opens and attaches a project; c creates one.",
-                    Style::default().fg(MUTED),
-                )),
-            ])),
+            Paragraph::new(Line::from(Span::styled(
+                " No project selected.",
+                Style::default().fg(TEXT),
+            ))),
             inner,
         );
         return;
@@ -58,13 +249,6 @@ pub(crate) fn render_dashboard_preview(frame: &mut Frame, app: &App, area: Rect)
     let mut lines = Vec::new();
     if let Some(vm) = vm_name {
         let summary = app.project_vm(&project.path);
-        let harness = summary
-            .map(|summary| summary.harness.label().to_string())
-            .unwrap_or_else(|| "—".to_string());
-        let members = summary.map(|summary| summary.members).unwrap_or(0);
-        let state = summary
-            .map(|summary| summary.state.as_str())
-            .unwrap_or("stopped");
         let newest = app
             .newest_snapshot_for_vm(vm)
             .map(|snapshot| {
@@ -78,21 +262,19 @@ pub(crate) fn render_dashboard_preview(frame: &mut Frame, app: &App, area: Rect)
         let guest = app
             .project_guest_path(&project.path)
             .unwrap_or_else(|| "not exported".into());
+        let state = summary
+            .map(|summary| summary.state.as_str())
+            .unwrap_or("stopped");
         lines.push(Line::from(vec![
             Span::styled(" vm        ", Style::default().fg(MUTED)),
-            Span::styled(format!("⬢ {vm}"), Style::default().fg(TEXT)),
+            Span::styled(
+                format!("⬢ {vm}"),
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 format!("  {state}"),
                 Style::default().fg(if state == "running" { GREEN } else { YELLOW }),
             ),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" harness   ", Style::default().fg(MUTED)),
-            Span::styled(harness, Style::default().fg(TEXT)),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled(" members   ", Style::default().fg(MUTED)),
-            Span::styled(members.to_string(), Style::default().fg(TEXT)),
         ]));
         lines.push(Line::from(vec![
             Span::styled(" snapshot  ", Style::default().fg(MUTED)),
@@ -117,51 +299,36 @@ pub(crate) fn render_dashboard_preview(frame: &mut Frame, app: &App, area: Rect)
                 Style::default().fg(TEXT),
             ),
         ]));
-        lines.push(Line::from(Span::styled(
-            " press a to pick a VM · n creates a new one",
-            Style::default().fg(MUTED),
-        )));
     }
-    lines.push(Line::from(Span::styled(
-        "Enter opens · v VM screen · F6 presentation · e editor · g lazygit",
-        Style::default().fg(MUTED),
-    )));
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::tui::app::Focus;
     use crate::tui::ui::test_support::*;
 
     #[test]
-    fn dashboard_renders_projects_and_vm_preview() {
+    fn dashboard_renders_four_panes_with_vm_list() {
         let (_dir, app) = app();
         let (text, hits) = render(&app);
-        assert!(text.contains("hegn"));
-        assert!(text.contains("projects (1)"));
-        assert!(text.contains("preview"));
-        assert!(text.contains("vm"));
-        assert!(text.contains("unassigned"));
-        assert!(text.contains("demo"));
-        assert!(!hits.footer.is_empty());
+        for needle in ["projects (1)", "vms (0)", "details", "preview", "demo"] {
+            assert!(text.contains(needle), "missing {needle} in:\n{text}");
+        }
         assert_eq!(hits.projects.len(), 1);
+        assert!(!hits.hints.is_empty(), "panes carry hint chips");
     }
 
     #[test]
-    fn preview_shows_the_assigned_vm_fields() {
+    fn dashboard_vm_rows_are_clickable() {
         let (_dir, mut app) = app();
-        let project = app.config.projects_root.join("demo");
-        std::fs::create_dir_all(&project).unwrap();
-        if let Some(row) = app.projects.get_mut(0) {
-            row.path = project.clone();
-        }
         app.vms = vec![crate::vm::registry::VmSummary {
             name: "rust".into(),
             harness: crate::config::Harness::Opencode,
             primary: Some("demo".into()),
-            members: 3,
-            project: project.clone(),
-            workspace: project.clone(),
+            members: 2,
+            project: app.config.projects_root.join("demo"),
+            workspace: app.config.projects_root.join("demo"),
             created_at: chrono::Utc::now(),
             state: "running".into(),
             vm_pid: None,
@@ -171,13 +338,18 @@ mod tests {
             memory_mib: 4096,
             error: None,
         }];
-        crate::tui::ui::test_support::assign_project(&mut app, "demo", "rust");
-        let (text, _) = render(&app);
+        app.focus = Focus::Vms;
+        let (text, hits) = render(&app);
+        assert!(text.contains("vms (1)"), "{text}");
         assert!(text.contains("⬢ rust"), "{text}");
-        assert!(text.contains("OpenCode"), "{text}");
-        assert!(text.contains("running"), "{text}");
-        assert!(text.contains("members"), "{text}");
-        assert!(text.contains("snapshot"), "{text}");
-        assert!(text.contains("guest"), "{text}");
+        assert_eq!(hits.vms.len(), 1);
+    }
+
+    #[test]
+    fn dashboard_preview_has_no_legacy_hint_line() {
+        let (_dir, app) = app();
+        let (text, _) = render(&app);
+        assert!(!text.contains("Enter opens · v VM screen"), "{text}");
+        assert!(!text.contains("press a to pick a VM"), "{text}");
     }
 }

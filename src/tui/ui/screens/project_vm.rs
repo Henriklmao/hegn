@@ -29,16 +29,10 @@ pub(crate) fn render_project_vm(frame: &mut Frame, app: &App, area: Rect, number
     };
     let Some(vm_name) = app.project_vm_name(&project.path) else {
         frame.render_widget(
-            Paragraph::new(Text::from(vec![
-                Line::from(vec![
-                    Span::styled(" unassigned ", Style::default().fg(YELLOW)),
-                    Span::styled("no VM owns this project", Style::default().fg(MUTED)),
-                ]),
-                Line::from(Span::styled(
-                    " press a to pick a VM · n creates a new one",
-                    Style::default().fg(MUTED),
-                )),
-            ])),
+            Paragraph::new(Text::from(vec![Line::from(vec![
+                Span::styled(" unassigned ", Style::default().fg(YELLOW)),
+                Span::styled("no VM owns this project", Style::default().fg(MUTED)),
+            ])])),
             inner,
         );
         return;
@@ -190,7 +184,6 @@ mod tests {
         app.open_project = Some(path);
         let (text, _) = render(&app);
         assert!(text.contains("unassigned"), "{text}");
-        assert!(text.contains("press a to pick a VM"), "{text}");
 
         assign(&mut app);
         let (text, hits) = render(&app);
