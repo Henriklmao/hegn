@@ -121,6 +121,32 @@ pub fn derive_name(url: &str) -> Option<String> {
     validate_project_name(segment).ok().map(str::to_string)
 }
 
+/// Strip credentials from a clone URL before it is shown or logged.
+///
+/// Tokens are commonly embedded as `https://user:token@host/repo`. The full
+/// URL is still handed to git, but every display, error and inspection string
+/// uses this redacted form.
+pub fn redact_clone_url(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        // scp-style URLs only carry a user name, never a secret.
+        return url.to_string();
+    };
+    let authority_start = scheme_end + 3;
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    let host = &authority[at + 1..];
+    format!(
+        "{}***@{}{}",
+        &url[..authority_start],
+        host,
+        &rest[authority_end..]
+    )
+}
+
 /// Build a clone plan after validating the URL, name and security inspection.
 ///
 /// `Decision::Block` is an error. `Decision::Warn` is carried in the plan; the
@@ -142,7 +168,11 @@ pub fn plan_clone(
         }
     }
 
-    let command = format!("git clone -- {url} {}", target.display());
+    let command = format!(
+        "git clone -- {} {}",
+        redact_clone_url(url),
+        target.display()
+    );
     let inspection = engine.inspect(&command, Some(root));
     if inspection.decision == Decision::Block {
         bail!(
@@ -265,6 +295,12 @@ fn clone_into(plan: &ClonePlan, temp: &Path, allow_file_protocol: bool) -> Resul
     } else {
         ""
     };
+    let redacted = redact_clone_url(&plan.url);
+    let stderr = if redacted != plan.url {
+        stderr.replace(&plan.url, &redacted)
+    } else {
+        stderr.to_string()
+    };
     bail!("git clone failed: {stderr}{hint}")
 }
 
@@ -311,6 +347,26 @@ mod tests {
             assert!(validate_clone_url(url).is_err(), "{url:?} must be refused");
         }
         assert!(validate_clone_url(&format!("https://example.com/{}", "a".repeat(2050))).is_err());
+    }
+
+    #[test]
+    fn redact_clone_url_hides_credentials_but_keeps_host_and_path() {
+        assert_eq!(
+            redact_clone_url("https://user:token@example.com/org/demo.git"),
+            "https://***@example.com/org/demo.git"
+        );
+        assert_eq!(
+            redact_clone_url("ssh://git@example.com:2222/org/demo.git"),
+            "ssh://***@example.com:2222/org/demo.git"
+        );
+        assert_eq!(
+            redact_clone_url("https://example.com/org/demo.git"),
+            "https://example.com/org/demo.git"
+        );
+        assert_eq!(
+            redact_clone_url("git@example.com:org/demo.git"),
+            "git@example.com:org/demo.git"
+        );
     }
 
     #[test]

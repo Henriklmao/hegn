@@ -967,7 +967,10 @@ fn clone_project_command(
     let name = match name {
         Some(name) => name.to_string(),
         None => project::derive_name(url).with_context(|| {
-            format!("cannot derive a project name from '{url}'; pass --name <NAME>")
+            format!(
+                "cannot derive a project name from '{}'; pass --name <NAME>",
+                project::redact_clone_url(url)
+            )
         })?,
     };
     let engine = SecurityEngine::new(config.security);

@@ -32,7 +32,8 @@ pub use assign::{
     unassign_project,
 };
 pub use clone::{
-    CloneOutcome, ClonePlan, derive_name, execute_clone, plan_clone, validate_clone_url,
+    CloneOutcome, ClonePlan, derive_name, execute_clone, plan_clone, redact_clone_url,
+    validate_clone_url,
 };
 pub use create::create_project;
 pub use delete::{delete_project, delete_registered_project};

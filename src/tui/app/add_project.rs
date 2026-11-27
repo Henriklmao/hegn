@@ -275,7 +275,11 @@ impl App {
                 }
                 if plan.inspection.decision == Decision::Warn {
                     let prompt = SecurityPrompt {
-                        command: format!("git clone -- {url} {}", plan.target.display()),
+                        command: format!(
+                            "git clone -- {} {}",
+                            crate::project::redact_clone_url(&url),
+                            plan.target.display()
+                        ),
                         project: self.config.projects_root.clone(),
                         inspection: plan.inspection.clone(),
                         error: None,
