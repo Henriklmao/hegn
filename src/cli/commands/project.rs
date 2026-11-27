@@ -2,6 +2,7 @@
 //! delete and restore projects. Control-plane membership always lives in the
 //! private project registry; a VM is never deleted from here.
 
+use std::io::{BufRead, IsTerminal, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -9,9 +10,10 @@ use serde::Serialize;
 
 use crate::config::{Config, Harness};
 use crate::project::{
-    self, ForkMode, ProjectEntry, ProjectKind, ProjectRegistry, WorkspaceService, assign_project,
-    registered_entry, unassign_project,
+    self, ForkMode, ProjectEntry, ProjectKind, ProjectRegistry, RepoReport, WorkspaceService,
+    assign_project, registered_entry, unassign_project,
 };
+use crate::security::{Decision, SecurityEngine};
 use crate::vm::config::{VmConfig, VmStore};
 use crate::vm::registry::VmRegistry;
 
@@ -108,6 +110,14 @@ pub(crate) fn project_command(command: ProjectCommands, config: Config, json: bo
             }
             Ok(0)
         }
+        ProjectCommands::Clone {
+            url,
+            name,
+            vm,
+            solo,
+            strict,
+            yes,
+        } => clone_project_command(&config, &url, name.as_deref(), vm, solo, strict, yes, json),
         ProjectCommands::Info { project } => {
             let (entry, path) = match registered_entry(&config, &project)? {
                 Some(entry) => {
@@ -890,6 +900,199 @@ fn print_project_git(path: &Path, info: &project::Project, json: bool) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloneChoice {
+    Keep,
+    Delete,
+    Report,
+}
+
+fn parse_clone_choice(input: &str) -> Option<CloneChoice> {
+    match input.trim().to_ascii_lowercase().as_str() {
+        "" | "k" | "keep" | "y" | "yes" => Some(CloneChoice::Keep),
+        "d" | "delete" | "remove" => Some(CloneChoice::Delete),
+        "r" | "report" | "show" => Some(CloneChoice::Report),
+        _ => None,
+    }
+}
+
+fn prompt_clone_choice() -> Result<CloneChoice> {
+    if !std::io::stdin().is_terminal() {
+        return Ok(CloneChoice::Keep);
+    }
+    loop {
+        eprint!("Keep the clone? [K]eep / [d]elete / [r]eport: ");
+        std::io::stderr().flush()?;
+        let mut line = String::new();
+        if std::io::stdin().lock().read_line(&mut line)? == 0 {
+            return Ok(CloneChoice::Keep);
+        }
+        if let Some(choice) = parse_clone_choice(&line) {
+            return Ok(choice);
+        }
+        eprintln!("please answer k, d or r");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clone_project_command(
+    config: &Config,
+    url: &str,
+    name: Option<&str>,
+    vm: Option<String>,
+    solo: bool,
+    strict: bool,
+    yes: bool,
+    json: bool,
+) -> Result<i32> {
+    let name = match name {
+        Some(name) => name.to_string(),
+        None => project::derive_name(url).with_context(|| {
+            format!("cannot derive a project name from '{url}'; pass --name <NAME>")
+        })?,
+    };
+    let engine = SecurityEngine::new(config.security);
+    let plan = project::plan_clone(&config.projects_root, url, &name, &engine)?;
+    let warned = plan.inspection.decision == Decision::Warn;
+    if warned && !json {
+        eprintln!("Security review before cloning:");
+        for finding in &plan.inspection.findings {
+            eprintln!(
+                "  [{}] {}: {}",
+                finding.severity.label(),
+                finding.rule,
+                finding.title
+            );
+            if !finding.description.is_empty() {
+                eprintln!("        {}", finding.description);
+            }
+        }
+    }
+    if strict && warned {
+        bail!("clone refused: strict mode aborts on a security warning (nothing was cloned)");
+    }
+
+    let outcome = project::execute_clone(&plan)?;
+    let report = &outcome.report;
+    if strict && report.has_high_findings() {
+        let _ = std::fs::remove_dir_all(&outcome.path);
+        bail!(
+            "clone deleted: strict mode aborts on high repository findings (see the report with \
+             a non-strict run)"
+        );
+    }
+    if !json && !report.findings.is_empty() {
+        print_clone_report(report);
+    }
+
+    let mut keep = true;
+    if !json && !yes && should_prompt(json) && !report.findings.is_empty() {
+        loop {
+            match prompt_clone_choice()? {
+                CloneChoice::Keep => break,
+                CloneChoice::Delete => {
+                    keep = false;
+                    break;
+                }
+                CloneChoice::Report => {
+                    print_clone_report(report);
+                }
+            }
+        }
+    }
+    if !keep {
+        std::fs::remove_dir_all(&outcome.path).with_context(|| {
+            format!("failed to delete rejected clone {}", outcome.path.display())
+        })?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "name": name,
+                    "path": outcome.path,
+                    "kept": false,
+                }))?
+            );
+        } else {
+            println!("Deleted clone {}.", outcome.path.display());
+        }
+        return Ok(0);
+    }
+
+    let entry = register_project(config, &name, &outcome.path, None)?;
+    let selected = select_vm_for_new_project(
+        config,
+        &entry,
+        config.harness,
+        vm,
+        solo,
+        "hegn project clone",
+        json,
+    )?;
+    if json {
+        let findings: Vec<serde_json::Value> = report
+            .findings
+            .iter()
+            .map(|finding| {
+                serde_json::json!({
+                    "severity": finding.severity.label(),
+                    "rule": finding.rule,
+                    "title": finding.title,
+                    "detail": finding.detail,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": entry.name,
+                "path": outcome.path,
+                "vm": selected.as_ref().map(|vm| vm.name.clone()),
+                "kept": true,
+                "findings": findings,
+                "large_files": report.large_files,
+            }))?
+        );
+    } else {
+        println!("Cloned {} into {}", name, outcome.path.display());
+        if let Some(vm) = &selected {
+            println!("  vm   {}", vm.name);
+        } else {
+            println!("Next: hegn project assign {} --vm <name>", entry.name);
+        }
+    }
+    Ok(0)
+}
+
+fn print_clone_report(report: &RepoReport) {
+    if report.findings.is_empty() {
+        println!("Repository scan: no findings.");
+        return;
+    }
+    println!("Repository scan:");
+    for finding in &report.findings {
+        println!(
+            "  {:<8} {:<22} {}",
+            finding.severity.label(),
+            finding.rule,
+            finding.title
+        );
+        if !finding.detail.is_empty() {
+            println!("           {}", finding.detail);
+        }
+    }
+    if !report.large_files.is_empty() {
+        println!("  largest files:");
+        for (path, size) in &report.large_files {
+            println!(
+                "    {} ({})",
+                path.display(),
+                crate::shared::text::human_bytes(*size)
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1064,6 +1267,80 @@ mod tests {
         let registry = ProjectRegistry::load(&config.state_dir).unwrap();
         let entry = registry.get("demo").unwrap();
         assert_eq!(entry.vm.as_deref(), Some("rust"));
+    }
+
+    #[test]
+    fn project_clone_parses_flags_and_rejects_conflicting_modes() {
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "project",
+            "clone",
+            "https://example.com/demo.git",
+            "--name",
+            "demo",
+            "--vm",
+            "rust",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Project {
+                command:
+                    ProjectCommands::Clone {
+                        url,
+                        name,
+                        vm,
+                        solo,
+                        strict,
+                        yes,
+                    },
+            }) => {
+                assert_eq!(url, "https://example.com/demo.git");
+                assert_eq!(name.as_deref(), Some("demo"));
+                assert_eq!(vm.as_deref(), Some("rust"));
+                assert!(!solo && !strict && !yes);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "hegn",
+                "project",
+                "clone",
+                "https://example.com/demo.git",
+                "--strict",
+                "--yes"
+            ])
+            .is_err(),
+            "--strict and --yes must conflict"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hegn",
+                "project",
+                "clone",
+                "https://example.com/demo.git",
+                "--vm",
+                "rust",
+                "--solo"
+            ])
+            .is_err(),
+            "--vm and --solo must conflict"
+        );
+    }
+
+    #[test]
+    fn clone_choices_parse_keep_delete_and_report() {
+        for input in ["", "k", "KEEP", " y "] {
+            assert_eq!(parse_clone_choice(input), Some(CloneChoice::Keep));
+        }
+        for input in ["d", "DELETE", "remove"] {
+            assert_eq!(parse_clone_choice(input), Some(CloneChoice::Delete));
+        }
+        for input in ["r", "Report", "show"] {
+            assert_eq!(parse_clone_choice(input), Some(CloneChoice::Report));
+        }
+        assert_eq!(parse_clone_choice("maybe"), None);
     }
 
     #[test]

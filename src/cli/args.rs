@@ -218,6 +218,29 @@ pub enum ProjectCommands {
         #[arg(long, conflicts_with = "vm")]
         solo: bool,
     },
+    /// Clone a repository from HTTPS or SSH into projects_root.
+    ///
+    /// The clone disables hooks, fsmonitor, LFS smudging and local protocol
+    /// access, then scans the result. Findings can be kept, deleted or shown.
+    Clone {
+        /// HTTPS, ssh:// or user@host:path repository URL.
+        url: String,
+        /// Picker name (defaults to the last URL segment without .git).
+        #[arg(long)]
+        name: Option<String>,
+        /// Assign the cloned project to an existing VM.
+        #[arg(long, value_name = "VM", conflicts_with = "solo")]
+        vm: Option<String>,
+        /// Create a one-member VM named after the project without prompting.
+        #[arg(long, conflicts_with = "vm")]
+        solo: bool,
+        /// Abort and delete the clone on warnings or high findings (CI).
+        #[arg(long, conflicts_with = "yes")]
+        strict: bool,
+        /// Keep the clone non-interactively and print the report.
+        #[arg(long, conflicts_with = "strict")]
+        yes: bool,
+    },
     /// Print project metadata, VM membership and git status.
     Info { project: String },
     /// Assign an existing project to a VM.
