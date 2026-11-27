@@ -1164,6 +1164,27 @@ mod tests {
     }
 
     #[test]
+    fn project_checkpoint_creates_a_branch_with_the_label() {
+        let (_dir, config) = config();
+        let path = repo(&config, "demo");
+        let code = project_command(
+            ProjectCommands::Checkpoint {
+                project: path.display().to_string(),
+                label: "manual".into(),
+            },
+            config,
+            true,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let branches = git_ok(&path, &["branch", "--list", "hegn/checkpoint-*"]);
+        assert!(
+            branches.contains("hegn/checkpoint-") && branches.contains("manual"),
+            "{branches}"
+        );
+    }
+
+    #[test]
     fn project_create_can_create_a_solo_vm_without_writing_profile_metadata() {
         let (_dir, config) = config();
         let code = project_command(

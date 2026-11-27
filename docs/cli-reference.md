@@ -41,6 +41,7 @@ Run `hegn <command> --help` for the full options of each command.
   project delete PROJECT [--delete-files | --keep-files] [--yes]
                                    Remove a project; a VM is never deleted
   project restore PROJECT          Show a project removed with --keep-files
+  project checkpoint PROJECT       Create a hegn/checkpoint-* branch [--label L]
 
   open PROJECT                     Boot the VM, wait for SSH, attach (default SSH)
           [--editor | --lazygit] [--no-branch] [--serial] [--no-bar] [--command C]
