@@ -7,8 +7,8 @@ use ratatui::layout::Rect;
 use crate::tui::app::{ActionId, App, Modal};
 
 use super::ModalHits;
-use super::screens::footer::FooterDef;
 use super::theme::{RED, YELLOW};
+use super::widgets::Hint;
 
 mod add_project;
 mod assign;
@@ -66,11 +66,7 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 message,
                 RED,
                 *scroll,
-                &[FooterDef {
-                    key: "Esc",
-                    label: "Close",
-                    action: ActionId::Close,
-                }],
+                &[Hint::new("Esc", "Close", ActionId::Close, "hegn --help")],
             );
             ModalHits {
                 footer,
@@ -92,16 +88,8 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 YELLOW,
                 prompt.scroll,
                 &[
-                    FooterDef {
-                        key: "y",
-                        label: "Confirm",
-                        action: ActionId::Confirm,
-                    },
-                    FooterDef {
-                        key: "n",
-                        label: "Cancel",
-                        action: ActionId::Cancel,
-                    },
+                    Hint::new("y", "Confirm", ActionId::Confirm, "hegn --help"),
+                    Hint::new("n", "Cancel", ActionId::Cancel, "hegn --help"),
                 ],
             );
             ModalHits {
@@ -178,8 +166,8 @@ mod tests {
             scroll: 0,
         }));
         let (text, hits) = render(&app);
-        assert!(text.contains("<a> Allow once"), "{text}");
-        assert!(text.contains("<d> Deny"), "{text}");
+        assert!(text.contains("<a> allow"), "{text}");
+        assert!(text.contains("<d> deny"), "{text}");
         assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Allow));
         assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Deny));
     }

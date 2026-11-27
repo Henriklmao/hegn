@@ -158,10 +158,5 @@ pub fn field(
 
 /// Draw a single bottom hint line with clickable chips.
 pub fn hint_line(frame: &mut Frame, app: &App, area: Rect, hints: &[Hint<'_>]) -> Vec<FooterHit> {
-    let area = Rect {
-        y: area.y + area.height.saturating_sub(1),
-        height: 1,
-        ..area
-    };
     hint_bar(frame, area, hints, app.hovered)
 }

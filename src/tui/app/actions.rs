@@ -37,6 +37,7 @@ impl App {
                 Vec::new()
             }
             ActionId::Confirm => match &self.modal {
+                Some(Modal::Palette(_)) => self.run_palette_entry(),
                 Some(Modal::ForkWorkspace(_) | Modal::AssignProject(_)) => {
                     self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
                 }

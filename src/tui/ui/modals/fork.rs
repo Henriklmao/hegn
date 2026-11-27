@@ -4,13 +4,13 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::project::ForkMode;
 use crate::tui::app::{ActionId, App, ForkWorkspaceForm};
 
-use super::super::screens::footer::{FooterDef, hint_buttons};
-use super::super::theme::{ACCENT, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW, centered};
+use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::widgets::{Chrome, Hint, chrome, hint_line};
 
 pub(crate) fn render_fork_workspace(
     frame: &mut Frame,
@@ -18,18 +18,7 @@ pub(crate) fn render_fork_workspace(
     form: &ForkWorkspaceForm,
     area: Rect,
 ) -> Vec<crate::tui::app::FooterHit> {
-    let rect = centered(area, 70, 58);
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            " fork workspace ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ));
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(frame, area, &Chrome::new("fork workspace", 70, 58));
 
     let mut lines = vec![
         Line::from(vec![
@@ -110,7 +99,7 @@ pub(crate) fn render_fork_workspace(
             ..inner
         },
     );
-    hint_buttons(
+    hint_line(
         frame,
         app,
         Rect {
@@ -119,21 +108,14 @@ pub(crate) fn render_fork_workspace(
             ..inner
         },
         &[
-            FooterDef {
-                key: "Tab",
-                label: "Clone/worktree",
-                action: ActionId::ToggleForkMode,
-            },
-            FooterDef {
-                key: "Enter",
-                label: "Fork",
-                action: ActionId::SubmitFork,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Close,
-            },
+            Hint::new(
+                "Tab",
+                "clone/worktree",
+                ActionId::ToggleForkMode,
+                "hegn project fork --mode",
+            ),
+            Hint::new("Enter", "fork", ActionId::SubmitFork, "hegn project fork"),
+            Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
     )
 }

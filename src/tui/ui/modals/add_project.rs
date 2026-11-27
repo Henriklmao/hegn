@@ -4,15 +4,15 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::security::Severity;
 use crate::tui::app::{
     ActionId, AddFocus, AddProjectForm, AddTab, App, CloneReportModal, FooterHit,
 };
 
-use super::super::screens::footer::{FooterDef, hint_buttons};
-use super::super::theme::{ACCENT, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW, centered};
+use super::super::theme::{ACCENT, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::widgets::{Chrome, Hint, chrome, field, hint_line};
 
 pub(crate) fn render_add_project(
     frame: &mut Frame,
@@ -20,26 +20,13 @@ pub(crate) fn render_add_project(
     form: &AddProjectForm,
     area: Rect,
 ) -> Vec<FooterHit> {
-    let rect = centered(area, 82, 72);
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            " add project ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(frame, area, &Chrome::tabs("add project", 82, 72, &[]));
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(6), Constraint::Length(2)])
+        .constraints([Constraint::Min(6), Constraint::Length(1)])
         .split(inner);
 
-    let mut lines = Vec::new();
     let mut tabs = vec![Span::raw(" ")];
     for tab in AddTab::ALL {
         let active = tab == form.tab;
@@ -55,53 +42,88 @@ pub(crate) fn render_add_project(
         tabs.push(Span::styled(label, style));
         tabs.push(Span::raw(" "));
     }
-    lines.push(Line::from(tabs));
-    lines.push(Line::default());
+    frame.render_widget(
+        Paragraph::new(Line::from(tabs)),
+        Rect {
+            height: 1,
+            ..chunks[0]
+        },
+    );
 
-    let focused = |field: AddFocus| form.focus == field;
+    let focused = |focus: AddFocus| form.focus == focus;
+    let mut next_row = 2u16;
     match form.tab {
         AddTab::New => {
-            lines.push(field_line("Name", &form.name, focused(AddFocus::Name)));
-            lines.push(Line::from(Span::styled(
-                format!(
-                    "       directory under {}",
-                    app.config.projects_root.display()
-                ),
-                Style::default().fg(MUTED),
-            )));
+            let hint = format!("directory under {}", app.config.projects_root.display());
+            field(
+                frame,
+                chunks[0],
+                next_row,
+                "Name",
+                &form.name,
+                focused(AddFocus::Name),
+                &hint,
+            );
+            next_row += 3;
         }
         AddTab::Link => {
-            lines.push(field_line("Path", &form.path, focused(AddFocus::Path)));
-            lines.push(Line::from(Span::styled(
-                "       Ctrl-Space complete · Ctrl-Z zoxide · creates a symlink",
-                Style::default().fg(MUTED),
-            )));
-            lines.push(field_line("Name", &form.name, focused(AddFocus::Name)));
+            field(
+                frame,
+                chunks[0],
+                next_row,
+                "Path",
+                &form.path,
+                focused(AddFocus::Path),
+                "Ctrl-Space complete · Ctrl-Z zoxide · creates a symlink",
+            );
+            next_row += 3;
+            field(
+                frame,
+                chunks[0],
+                next_row,
+                "Name",
+                &form.name,
+                focused(AddFocus::Name),
+                "",
+            );
+            next_row += 2;
         }
         AddTab::Clone => {
-            lines.push(field_line("URL", &form.url, focused(AddFocus::Url)));
-            lines.push(Line::from(Span::styled(
-                "       https:// or ssh; name is filled from the URL",
-                Style::default().fg(MUTED),
-            )));
-            lines.push(field_line("Name", &form.name, focused(AddFocus::Name)));
+            field(
+                frame,
+                chunks[0],
+                next_row,
+                "URL",
+                &form.url,
+                focused(AddFocus::Url),
+                "https:// or ssh; name is filled from the URL",
+            );
+            next_row += 3;
+            field(
+                frame,
+                chunks[0],
+                next_row,
+                "Name",
+                &form.name,
+                focused(AddFocus::Name),
+                "",
+            );
+            next_row += 2;
         }
     }
-
     let vm = form.vm.as_deref().unwrap_or("-");
-    let vm_style = if focused(AddFocus::Vm) {
-        Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(TEXT)
-    };
-    lines.push(Line::from(vec![
-        Span::styled("VM     ", Style::default().fg(MUTED)),
-        Span::styled("◀ ", Style::default().fg(MUTED)),
-        Span::styled(vm.to_string(), vm_style),
-        Span::styled(" ▶  (unassigned when -)", Style::default().fg(MUTED)),
-    ]));
-    lines.push(Line::default());
+    field(
+        frame,
+        chunks[0],
+        next_row,
+        "VM",
+        &format!("◀ {vm} ▶"),
+        focused(AddFocus::Vm),
+        "(unassigned when -)",
+    );
+    next_row += 2;
 
+    let mut lines = Vec::new();
     if form.tab == AddTab::Link && !form.suggestions.is_empty() {
         lines.push(Line::from(Span::styled(
             " suggestions (↑↓ select, Enter takes)",
@@ -147,7 +169,6 @@ pub(crate) fn render_add_project(
             Style::default().fg(MUTED),
         ))),
     }
-
     if let Some(busy) = &form.busy {
         lines.push(Line::from(Span::styled(
             format!(" {busy} in progress…"),
@@ -160,8 +181,12 @@ pub(crate) fn render_add_project(
             Style::default().fg(RED),
         )));
     }
-    frame.render_widget(Paragraph::new(lines), chunks[0]);
-
+    let notes = Rect {
+        y: chunks[0].y + next_row.min(chunks[0].height),
+        height: chunks[0].height.saturating_sub(next_row),
+        ..chunks[0]
+    };
+    frame.render_widget(Paragraph::new(lines), notes);
     let submit = if form.busy.is_some() {
         "Working"
     } else {
@@ -171,57 +196,19 @@ pub(crate) fn render_add_project(
             AddTab::Clone => "Clone",
         }
     };
-    hint_buttons(
+    hint_line(
         frame,
         app,
         chunks[1],
         &[
-            FooterDef {
-                key: "Tab",
-                label: "Field",
-                action: ActionId::NextField,
-            },
-            FooterDef {
-                key: "1",
-                label: "New",
-                action: ActionId::AddTabNew,
-            },
-            FooterDef {
-                key: "2",
-                label: "Link",
-                action: ActionId::AddTabLink,
-            },
-            FooterDef {
-                key: "3",
-                label: "Clone",
-                action: ActionId::AddTabClone,
-            },
-            FooterDef {
-                key: "Enter",
-                label: submit,
-                action: ActionId::SubmitAdd,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Close,
-            },
+            Hint::new("Tab", "field", ActionId::NextField, "—"),
+            Hint::new("1", "new", ActionId::AddTabNew, "hegn project create"),
+            Hint::new("2", "link", ActionId::AddTabLink, "hegn project import"),
+            Hint::new("3", "clone", ActionId::AddTabClone, "hegn project clone"),
+            Hint::new("Enter", submit, ActionId::SubmitAdd, "hegn project add"),
+            Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
     )
-}
-
-fn field_line(label: &str, value: &str, focused: bool) -> Line<'static> {
-    let marker = if focused { "▌" } else { "" };
-    let style = if focused {
-        Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
-    } else {
-        Style::default().fg(TEXT)
-    };
-    Line::from(vec![
-        Span::styled(format!("{label:<6} "), Style::default().fg(MUTED)),
-        Span::styled(value.to_string(), style),
-        Span::styled(marker.to_string(), Style::default().fg(CYAN)),
-    ])
 }
 
 pub(crate) fn render_clone_report(
@@ -230,28 +217,15 @@ pub(crate) fn render_clone_report(
     modal: &CloneReportModal,
     area: Rect,
 ) -> Vec<FooterHit> {
-    let rect = centered(area, 90, 80);
-    frame.render_widget(Clear, rect);
-    let color = if modal.report.has_high_findings() {
-        RED
-    } else {
-        YELLOW
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(color))
-        .title(Span::styled(
-            format!(" clone report — {} ", modal.name),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(
+        frame,
+        area,
+        &Chrome::new(&format!("clone report — {}", modal.name), 90, 80),
+    );
 
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(4), Constraint::Length(2)])
+        .constraints([Constraint::Min(4), Constraint::Length(1)])
         .split(inner);
 
     let mut lines = Vec::new();
@@ -313,21 +287,23 @@ pub(crate) fn render_clone_report(
     let body = Paragraph::new(lines).scroll((modal.scroll.min(u16::MAX as usize) as u16, 0));
     frame.render_widget(body, chunks[0]);
 
-    hint_buttons(
+    hint_line(
         frame,
         app,
         chunks[1],
         &[
-            FooterDef {
-                key: "d",
-                label: "Delete clone",
-                action: ActionId::CloneDelete,
-            },
-            FooterDef {
-                key: "Esc/Enter",
-                label: "Keep",
-                action: ActionId::CloneKeep,
-            },
+            Hint::new(
+                "d",
+                "Delete clone",
+                ActionId::CloneDelete,
+                "hegn project delete --delete-files",
+            ),
+            Hint::new(
+                "Esc/Enter",
+                "Keep",
+                ActionId::CloneKeep,
+                "hegn project clone --yes",
+            ),
         ],
     )
 }

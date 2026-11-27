@@ -4,15 +4,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear};
 use unicode_width::UnicodeWidthStr;
 
 use crate::tui::app::{ActionId, App, FooterHit, ScrollHit};
 
-use super::super::screens::footer::{FooterDef, hint_buttons};
 use super::super::text::wrap_text;
-use super::super::theme::{CYAN, GREEN, MUTED, RED, TEXT, YELLOW, centered};
-use super::super::widgets::{render_scrolled, scroll_pane};
+use super::super::theme::{CYAN, GREEN, MUTED, RED, TEXT, YELLOW};
+use super::super::widgets::{Chrome, Hint, chrome, hint_line, render_scrolled, scroll_pane};
 
 pub(crate) fn render_doctor(
     frame: &mut Frame,
@@ -20,21 +18,7 @@ pub(crate) fn render_doctor(
     modal: &crate::tui::app::DoctorModal,
     area: Rect,
 ) -> (Vec<FooterHit>, Option<ScrollHit>) {
-    let rect = centered(area, 92, 82);
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(if modal.report.ok { GREEN } else { YELLOW }))
-        .title(Span::styled(
-            " doctor ",
-            Style::default()
-                .fg(if modal.report.ok { GREEN } else { YELLOW })
-                .add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(frame, area, &Chrome::new("doctor", 92, 82));
 
     let mut lines = Vec::new();
     if let Some(error) = &modal.error {
@@ -137,33 +121,24 @@ pub(crate) fn render_doctor(
     render_scrolled(frame, app, &pane, lines);
     let mut buttons = Vec::new();
     if modal.report.can_setup() && !modal.downloading && !modal.setting_up {
-        buttons.push(FooterDef {
-            key: "s",
-            label: "Set up everything",
-            action: ActionId::DoctorSetup,
-        });
+        buttons.push(Hint::new(
+            "s",
+            "Set up everything",
+            ActionId::DoctorSetup,
+            "hegn setup",
+        ));
     }
     if modal.report.can_download() && !modal.downloading {
-        buttons.push(FooterDef {
-            key: "d",
-            label: "Download images",
-            action: ActionId::DownloadImages,
-        });
+        buttons.push(Hint::new(
+            "d",
+            "Download images",
+            ActionId::DownloadImages,
+            "hegn image download",
+        ));
     }
-    buttons.push(FooterDef {
-        key: "r",
-        label: "Re-run",
-        action: ActionId::Doctor,
-    });
-    buttons.push(FooterDef {
-        key: "Esc",
-        label: "Close",
-        action: ActionId::Close,
-    });
-    (
-        hint_buttons(frame, app, inner_chunks[1], &buttons),
-        pane.hit,
-    )
+    buttons.push(Hint::new("r", "re-run", ActionId::Doctor, "hegn doctor"));
+    buttons.push(Hint::new("Esc", "close", ActionId::Close, "hegn doctor"));
+    (hint_line(frame, app, inner_chunks[1], &buttons), pane.hit)
 }
 
 #[cfg(test)]

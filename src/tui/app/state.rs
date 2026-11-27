@@ -67,6 +67,7 @@ impl App {
             vm_selected: 0,
             dashboard_vm_selected: 0,
             dashboard_vm_rows: Vec::new(),
+            dashboard_panes: Vec::new(),
             vm_project: None,
             vm_rows: Vec::new(),
             vm_members: Vec::new(),

@@ -9,8 +9,8 @@ use ratatui::widgets::Paragraph;
 use crate::tui::app::{ActionId, App, DeleteProjectModal, DeleteVmModal, DeleteVmStage};
 
 use super::super::ModalHits;
-use super::super::screens::footer::FooterDef;
 use super::super::theme::{RED, YELLOW, centered};
+use super::super::widgets::Hint;
 use super::message::render_message;
 
 pub(crate) fn render_delete_vm(
@@ -19,7 +19,7 @@ pub(crate) fn render_delete_vm(
     modal: &DeleteVmModal,
     area: Rect,
 ) -> ModalHits {
-    let (body, color, buttons): (String, Color, &[FooterDef]) = match modal.stage {
+    let (body, color, buttons): (String, Color, &[Hint<'_>]) = match modal.stage {
         DeleteVmStage::Confirm => (
             format!(
                 "Delete VM '{}'?\n\nHarness: {}\nMembers: {}\n\nThe VM is stopped first. \
@@ -30,16 +30,8 @@ pub(crate) fn render_delete_vm(
             ),
             YELLOW,
             &[
-                FooterDef {
-                    key: "y",
-                    label: "Continue",
-                    action: ActionId::Confirm,
-                },
-                FooterDef {
-                    key: "n",
-                    label: "Cancel",
-                    action: ActionId::Cancel,
-                },
+                Hint::new("y", "Continue", ActionId::Confirm, "hegn --help"),
+                Hint::new("n", "Cancel", ActionId::Cancel, "hegn --help"),
             ],
         ),
         DeleteVmStage::Files => (
@@ -51,21 +43,9 @@ pub(crate) fn render_delete_vm(
             ),
             RED,
             &[
-                FooterDef {
-                    key: "y",
-                    label: "Delete files",
-                    action: ActionId::Confirm,
-                },
-                FooterDef {
-                    key: "n",
-                    label: "Keep files",
-                    action: ActionId::KeepFiles,
-                },
-                FooterDef {
-                    key: "Esc",
-                    label: "Cancel",
-                    action: ActionId::Cancel,
-                },
+                Hint::new("y", "Delete files", ActionId::Confirm, "hegn --help"),
+                Hint::new("n", "Keep files", ActionId::KeepFiles, "hegn --help"),
+                Hint::new("Esc", "Cancel", ActionId::Cancel, "hegn --help"),
             ],
         ),
     };
@@ -156,21 +136,14 @@ pub(crate) fn render_delete_project(
         color,
         modal.scroll,
         &[
-            FooterDef {
-                key: "y",
-                label: "Remove, keep files",
-                action: ActionId::Confirm,
-            },
-            FooterDef {
-                key: "f",
-                label: "Delete files",
-                action: ActionId::DeleteProjectFiles,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Cancel,
-            },
+            Hint::new("y", "Remove, keep files", ActionId::Confirm, "hegn --help"),
+            Hint::new(
+                "f",
+                "Delete files",
+                ActionId::DeleteProjectFiles,
+                "hegn --help",
+            ),
+            Hint::new("Esc", "Cancel", ActionId::Cancel, "hegn --help"),
         ],
     );
     ModalHits {

@@ -1,16 +1,13 @@
 //! New-VM modal: name, harness, resources and extra packages.
 
+use crate::tui::app::{ActionId, App, CreateVmFocus, FooterHit, ScrollHit};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::tui::app::{ActionId, App, CreateVmFocus, FooterHit, ScrollHit};
-
-use super::super::screens::footer::{FooterDef, hint_buttons};
-use super::super::theme::{ACCENT, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, centered};
-use super::super::widgets::{render_scrolled, scroll_pane};
+use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT};
+use super::super::widgets::{Chrome, Hint, chrome, field, hint_line, render_scrolled, scroll_pane};
 
 pub(crate) fn render_create_vm_form(
     frame: &mut Frame,
@@ -18,135 +15,67 @@ pub(crate) fn render_create_vm_form(
     form: &crate::tui::app::CreateVmForm,
     area: Rect,
 ) -> (Vec<FooterHit>, Option<ScrollHit>) {
-    let rect = centered(area, 74, 84);
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(
-            " new VM ",
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-
+    let inner = chrome(frame, area, &Chrome::new("new VM", 74, 84));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Length(3),
-            Constraint::Min(6),
-            Constraint::Length(2),
+            Constraint::Length(10),
+            Constraint::Min(4),
+            Constraint::Length(1),
         ])
-        .spacing(1)
         .split(inner);
 
-    let field_style = |focus: bool| {
-        if focus {
-            Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(MUTED)
-        }
-    };
-
-    let name_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(field_style(form.focus == CreateVmFocus::Name))
-        .title(Span::styled(
-            " name ",
-            field_style(form.focus == CreateVmFocus::Name),
-        ));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(form.name.clone(), Style::default().fg(TEXT)),
-            Span::styled(
-                if form.focus == CreateVmFocus::Name {
-                    "▌"
-                } else {
-                    ""
-                },
-                Style::default().fg(CYAN),
-            ),
-        ]))
-        .block(name_block),
+    field(
+        frame,
         chunks[0],
+        0,
+        "Name",
+        &form.name,
+        form.focus == CreateVmFocus::Name,
+        "letters, digits and dashes",
+    );
+    field(
+        frame,
+        chunks[0],
+        2,
+        "Harness",
+        &format!("◀ {} ▶", form.harness.label()),
+        form.focus == CreateVmFocus::Harness,
+        "←/→ selects; configs are added on top",
+    );
+    field(
+        frame,
+        chunks[0],
+        4,
+        "vCPUs",
+        &form.vcpus.to_string(),
+        form.focus == CreateVmFocus::Vcpus,
+        "←/→ (1-32)",
+    );
+    field(
+        frame,
+        chunks[0],
+        6,
+        "Memory",
+        &format!("{} MiB", form.memory_mib),
+        form.focus == CreateVmFocus::Memory,
+        "←/→ in 256 MiB steps",
     );
 
-    let harness_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(field_style(form.focus == CreateVmFocus::Harness))
-        .title(Span::styled(
-            " tool profile (←/→) ",
-            field_style(form.focus == CreateVmFocus::Harness),
-        ));
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("◀ ", Style::default().fg(MUTED)),
-            Span::styled(
-                form.harness.label(),
-                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" ▶", Style::default().fg(MUTED)),
-            Span::styled(
-                format!("  {}", form.harness.packages().join(", ")),
-                Style::default().fg(MUTED),
-            ),
-        ]))
-        .block(harness_block),
-        chunks[1],
-    );
-
-    let resources = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[2]);
-    let vcpu_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(field_style(form.focus == CreateVmFocus::Vcpus))
-        .title(Span::styled(
-            " vCPUs (←/→) ",
-            field_style(form.focus == CreateVmFocus::Vcpus),
-        ));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{}", form.vcpus),
-            Style::default().fg(TEXT),
-        )))
-        .block(vcpu_block),
-        resources[0],
-    );
-    let memory_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(field_style(form.focus == CreateVmFocus::Memory))
-        .title(Span::styled(
-            " memory MiB (←/→) ",
-            field_style(form.focus == CreateVmFocus::Memory),
-        ));
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            format!("{}", form.memory_mib),
-            Style::default().fg(TEXT),
-        )))
-        .block(memory_block),
-        resources[1],
-    );
-
-    let config_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(field_style(form.focus == CreateVmFocus::Configs))
-        .title(Span::styled(
-            " configs (space toggles) ",
-            field_style(form.focus == CreateVmFocus::Configs),
-        ));
-    let config_inner = config_block.inner(chunks[3]);
-    frame.render_widget(config_block, chunks[3]);
-    let visible = config_inner.height.max(1) as usize;
+    let config_inner = chunks[1];
+    let visible = config_inner.height.saturating_sub(1).max(1) as usize;
     let config_offset = form.config_cursor.saturating_sub(visible.saturating_sub(1));
     let config_pane = scroll_pane(config_inner, form.configs.len() + 2, config_offset);
-    let mut lines = Vec::new();
+    let mut lines = vec![Line::from(Span::styled(
+        " configs (space toggles)",
+        Style::default()
+            .fg(if form.focus == CreateVmFocus::Configs {
+                CYAN
+            } else {
+                MUTED
+            })
+            .add_modifier(Modifier::BOLD),
+    ))];
     for (index, config) in form.configs.iter().enumerate() {
         let cursor = index == form.config_cursor && form.focus == CreateVmFocus::Configs;
         let marker = if config.selected { "[x]" } else { "[ ]" };
@@ -162,7 +91,12 @@ pub(crate) fn render_create_vm_form(
             style,
         )));
     }
-    lines.push(Line::default());
+    if let Some(error) = &form.error {
+        lines.push(Line::from(Span::styled(
+            format!(" error: {error}"),
+            Style::default().fg(crate::tui::ui::theme::RED),
+        )));
+    }
     lines.push(Line::from(Span::styled(
         format!(
             " {}",
@@ -176,44 +110,14 @@ pub(crate) fn render_create_vm_form(
     )));
     render_scrolled(frame, app, &config_pane, lines);
 
-    let mut bottom = Vec::new();
-    if let Some(error) = &form.error {
-        bottom.push(Line::from(Span::styled(
-            format!(" error: {error}"),
-            Style::default().fg(RED),
-        )));
-    }
-    frame.render_widget(
-        Paragraph::new(bottom),
-        Rect {
-            height: 1,
-            ..chunks[4]
-        },
-    );
-    let footer = hint_buttons(
+    let footer = hint_line(
         frame,
         app,
-        Rect {
-            y: chunks[4].y + 1,
-            height: 1,
-            ..chunks[4]
-        },
+        chunks[2],
         &[
-            FooterDef {
-                key: "Tab",
-                label: "Next field",
-                action: ActionId::NextField,
-            },
-            FooterDef {
-                key: "Enter",
-                label: "Create VM",
-                action: ActionId::SubmitVm,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Close,
-            },
+            Hint::new("Tab", "field", ActionId::NextField, "—"),
+            Hint::new("Enter", "create", ActionId::SubmitVm, "hegn vm create"),
+            Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
     );
     (footer, config_pane.hit)
