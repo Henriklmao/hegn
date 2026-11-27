@@ -46,13 +46,15 @@ pub fn prepare_for_start(config: &Config, vm: &VmConfig) -> Result<ProfilePlan> 
 /// immediately.
 pub fn sync_skills(config: &Config, vm: &VmConfig) -> Result<SyncReport> {
     let store = ProfileStore::new(config);
-    let profile = store.load(vm.harness)?;
+    let resolved = store.resolve(vm)?;
+    let configs = resolved.configs();
+    let profile = resolved.profile;
     let mut report = SyncReport {
         vm: vm.name.clone(),
         harness: vm.harness,
         sources: 0,
         copied_files: 0,
-        warnings: Vec::new(),
+        warnings: resolved.warnings,
     };
     let layout = ProfileLayout::new(config, vm)?;
     let mut state = layout
@@ -61,9 +63,11 @@ pub fn sync_skills(config: &Config, vm: &VmConfig) -> Result<SyncReport> {
         .unwrap_or_else(|| ProfileState {
             version: PROFILE_VERSION,
             harness: vm.harness,
+            profiles: configs.clone(),
             files: Vec::new(),
             skills: Vec::new(),
         });
+    state.profiles = configs;
     let previous_skills = state.skills.clone();
     state.skills.clear();
     for skill in profile.skills.iter() {
@@ -343,7 +347,9 @@ fn temporary_name() -> String {
 
 fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<ProfilePlan> {
     let store = ProfileStore::new(config);
-    let profile = store.load(vm.harness)?;
+    let resolved = store.resolve(vm)?;
+    let configs = resolved.configs();
+    let profile = resolved.profile;
     let layout = ProfileLayout::new(config, vm)?;
     let previous = layout
         .load_state()
@@ -356,13 +362,15 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
     .unwrap_or_else(|| ProfileState {
         version: PROFILE_VERSION,
         harness: vm.harness,
+        profiles: configs.clone(),
         files: Vec::new(),
         skills: Vec::new(),
     });
+    state.profiles = configs.clone();
     let mut plan = ProfilePlan {
         packages: profile.packages.clone(),
         share: None,
-        warnings: Vec::new(),
+        warnings: resolved.warnings,
     };
 
     if refresh == Refresh::Start {
@@ -470,7 +478,7 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
     if has_payload {
         plan.share = Some(ProfileShare {
             bundle_dir: layout.bundle_dir.clone(),
-            manifest_id: profile.manifest_id(&manifest, &env),
+            manifest_id: profile.manifest_id(&configs, &manifest, &env),
         });
     }
     Ok(plan)
