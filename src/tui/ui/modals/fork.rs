@@ -7,8 +7,9 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::project::ForkMode;
-use crate::tui::app::{ActionId, App, ForkWorkspaceForm};
+use crate::tui::app::{ActionId, App, ForkWorkspaceForm, RowHit};
 
+use super::super::ModalHits;
 use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
 use super::super::widgets::{Chrome, Hint, chrome, hint_line};
 
@@ -17,7 +18,7 @@ pub(crate) fn render_fork_workspace(
     app: &App,
     form: &ForkWorkspaceForm,
     area: Rect,
-) -> Vec<crate::tui::app::FooterHit> {
+) -> ModalHits {
     let inner = chrome(frame, area, &Chrome::new("fork workspace", 70, 58));
 
     let mut lines = vec![
@@ -99,7 +100,31 @@ pub(crate) fn render_fork_workspace(
             ..inner
         },
     );
-    hint_line(
+    // Mode segments on body line 4: " mode    " is nine columns, then "clone",
+    // two spaces and "worktree".
+    let mode_y = inner.y + 4;
+    let mut rows = Vec::new();
+    if inner.height > 4 {
+        rows.push(RowHit {
+            rect: Rect {
+                x: inner.x + 9,
+                y: mode_y,
+                width: 5,
+                height: 1,
+            },
+            index: 0,
+        });
+        rows.push(RowHit {
+            rect: Rect {
+                x: inner.x + 9 + 5 + 2,
+                y: mode_y,
+                width: 8,
+                height: 1,
+            },
+            index: 1,
+        });
+    }
+    let footer = hint_line(
         frame,
         app,
         Rect {
@@ -117,7 +142,12 @@ pub(crate) fn render_fork_workspace(
             Hint::new("Enter", "fork", ActionId::SubmitFork, "hegn project fork"),
             Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
-    )
+    );
+    ModalHits {
+        footer,
+        rows,
+        ..ModalHits::default()
+    }
 }
 
 #[cfg(test)]
@@ -137,6 +167,17 @@ mod tests {
         assert!(text.contains("clone"), "{text}");
         assert!(text.contains("isolated git state"), "{text}");
         assert!(hits.footer.iter().any(|h| h.action == ActionId::SubmitFork));
+        assert_eq!(
+            hits.rows.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0, 1],
+            "clone and worktree are clickable"
+        );
+        assert_eq!(
+            hits.rows[1].rect.x,
+            hits.rows[0].rect.x + 7,
+            "worktree starts after clone plus the two-space separator"
+        );
+        assert_eq!(hits.rows[0].rect.y, hits.rows[1].rect.y);
 
         let Some(Modal::ForkWorkspace(mut form)) = app.modal.take() else {
             panic!("expected fork modal");
