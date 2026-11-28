@@ -148,6 +148,49 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
     }
 }
 
+pub(super) fn spawn_attach_ssh(config: Config, vm: String, tx: mpsc::Sender<ScanMessage>) {
+    let thread_tx = tx.clone();
+    let thread_vm = vm.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-attach-ssh".into())
+        .spawn(move || {
+            let registry = VmRegistry::new(config);
+            let manager = match registry.manager_by_name(&thread_vm) {
+                Ok(manager) => manager,
+                Err(err) => {
+                    let _ = thread_tx.send(ScanMessage::SshFailed {
+                        vm: thread_vm.clone(),
+                        error: err.to_string(),
+                    });
+                    return;
+                }
+            };
+            if let Some(warning) = manager.membership_warning() {
+                let _ = thread_tx.send(ScanMessage::VmsChanged {
+                    note: warning,
+                    level: ToastLevel::Warn,
+                });
+            }
+            match manager.ensure_ssh_ready() {
+                Ok(()) => {
+                    let _ = thread_tx.send(ScanMessage::SshReady { vm: thread_vm });
+                }
+                Err(err) => {
+                    let _ = thread_tx.send(ScanMessage::SshFailed {
+                        vm: thread_vm.clone(),
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::SshFailed {
+            vm,
+            error: format!("could not start the SSH attach thread: {err}"),
+        });
+    }
+}
+
 pub(super) fn spawn_start_vm(
     config: Config,
     vm: String,

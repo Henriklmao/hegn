@@ -21,6 +21,15 @@ pub(super) enum ScanMessage {
         started: bool,
     },
     StartFailed(String),
+    /// The VM is running and SSH accepts connections; open the external
+    /// session from the event loop.
+    SshReady {
+        vm: String,
+    },
+    SshFailed {
+        vm: String,
+        error: String,
+    },
     VmsChanged {
         note: String,
         level: ToastLevel,
@@ -157,8 +166,13 @@ mod tests {
             },
             ScanMessage::CloneFailed("git clone failed".into()),
             ScanMessage::Error("scan failed".into()),
+            ScanMessage::SshReady { vm: "rust".into() },
+            ScanMessage::SshFailed {
+                vm: "rust".into(),
+                error: "sshd did not start".into(),
+            },
         ];
-        assert_eq!(messages.len(), 16);
+        assert_eq!(messages.len(), 18);
 
         if let ScanMessage::Started {
             console,
@@ -193,6 +207,8 @@ mod tests {
             matches!(&messages[13], ScanMessage::CloneReady { .. }),
             matches!(&messages[14], ScanMessage::CloneFailed(_)),
             matches!(&messages[15], ScanMessage::Error(_)),
+            matches!(&messages[16], ScanMessage::SshReady { .. }),
+            matches!(&messages[17], ScanMessage::SshFailed { .. }),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }

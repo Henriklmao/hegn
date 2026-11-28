@@ -197,6 +197,11 @@ pub enum Effect {
     AttachVm {
         vm: String,
     },
+    /// Boot the VM when needed, wait for SSH, then attach an external SSH
+    /// session. The embedded serial console is not touched.
+    AttachSsh {
+        vm: String,
+    },
     /// Restart a running VM so a changed config or membership takes effect.
     ApplyVm {
         vm: String,
@@ -1382,6 +1387,8 @@ pub struct App {
     pub provision: Option<crate::agent::provision::ProvisionProgress>,
     /// Command waiting for the VM (and its preset) to become ready.
     pub pending_launch: Option<PendingLaunch>,
+    /// VM whose SSH handshake finished; the event loop attaches it next.
+    pub pending_attach: Option<String>,
     /// Provisioning progress arrived before the console was attached.
     pub(super) provision_running: bool,
     /// The "preset ready" marker arrived before the console was attached.

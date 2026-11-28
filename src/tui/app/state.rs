@@ -86,6 +86,7 @@ impl App {
             download: None,
             provision: None,
             pending_launch: None,
+            pending_attach: None,
             provision_running: false,
             provision_ready_seen: false,
             footer_hits: Vec::new(),

@@ -89,15 +89,7 @@ impl App {
             return Vec::new();
         };
         match self.project_vm_name(&project).map(str::to_string) {
-            Some(vm) => {
-                self.vm.state = VmUiState::Starting;
-                self.vm.started_at = None;
-                self.vm.note = Some(format!("starting VM {vm}"));
-                vec![Effect::StartVm {
-                    vm,
-                    project: Some(project),
-                }]
-            }
+            Some(vm) => self.request_ssh_attach(vm),
             None => self.open_assign_form(project, None),
         }
     }
@@ -348,7 +340,7 @@ impl App {
                     self.attach_project_vm()
                 }
                 Focus::Snapshots => self.confirm_restore_snapshot(),
-                Focus::Tools => self.attach_active_vm(),
+                Focus::Tools => self.attach_active_vm_ssh(),
                 _ => Vec::new(),
             },
             Screen::Project => match self.focus {
@@ -545,7 +537,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_on_an_assigned_project_starts_its_vm() {
+    fn enter_on_an_assigned_project_attaches_its_vm_over_ssh() {
         let (_dir, mut app) = test_app();
         let project = app.config.projects_root.join("demo");
         std::fs::create_dir_all(&project).unwrap();
@@ -561,10 +553,10 @@ mod tests {
         let effects = app.open_selected();
         assert!(matches!(
             effects.as_slice(),
-            [Effect::StartVm { vm, project: Some(path) }]
-                if vm == "rust" && path == &project
+            [Effect::AttachSsh { vm }] if vm == "rust"
         ));
         assert_eq!(app.screen, Screen::Project);
+        assert_ne!(app.vm.state, VmUiState::Starting);
     }
 
     #[test]
