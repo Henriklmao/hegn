@@ -27,7 +27,12 @@ const MIN_HINT_HEIGHT: u16 = 6;
 pub(crate) fn hints(section: ProjectSection) -> Vec<Hint<'static>> {
     match section {
         ProjectSection::Vm => vec![
-            Hint::new("Enter", "attach", ActionId::StartVm, "hegn attach <vm>"),
+            Hint::new(
+                "Enter",
+                "attach",
+                ActionId::StartVm,
+                "hegn attach --vm <vm>",
+            ),
             Hint::new("L", "launch", ActionId::Launch, "hegn launch <project>"),
             Hint::new(
                 "e",
