@@ -532,7 +532,7 @@ fn running_vm_check(config: &Config, vm: &RunningVm) -> Check {
         false,
         has_record,
         format!(
-            "{}; run `hegn vm apply {}` and restart the VM, or use `hegn attach {} --serial`",
+            "{}; run `hegn vm apply {}` and restart the VM, or use `hegn attach --vm {} --serial`",
             problems.join("; "),
             vm.name,
             vm.name
@@ -1864,7 +1864,7 @@ mod tests {
             "guest_ip and ssh_user",
             "before SSH support",
             "hegn vm apply old",
-            "hegn attach old --serial",
+            "hegn attach --vm old --serial",
         ] {
             assert!(
                 check.detail.contains(needle),
@@ -1903,7 +1903,7 @@ mod tests {
             check.detail
         );
         assert!(
-            check.detail.contains("hegn attach demo --serial"),
+            check.detail.contains("hegn attach --vm demo --serial"),
             "{}",
             check.detail
         );

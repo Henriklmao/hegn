@@ -117,7 +117,7 @@ pub(super) fn user_data_with_id(
     );
     let motd = format!(
         "hegn · {project} · {workspace}\nVM {vm} · harness {harness}\n\n\
-         Serial recovery: hegn attach {vm} --serial\n"
+         Serial recovery: hegn attach --vm {vm} --serial\n"
     );
     let issue = format!("hegn · {project} · {workspace}\nVM {vm} · harness {harness}\n");
     let script = indent(&provision.script_with_id(provision_id), 6);

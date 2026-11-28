@@ -221,7 +221,7 @@ pub fn run_interactive_with_command(
         println!("Serial console closed: the VM for {project} exited.");
     } else {
         println!(
-            "Detached from {project}. The VM keeps running; re-attach with `hegn attach {vm}`."
+            "Detached from {project}. The VM keeps running; re-attach with `hegn attach --vm {vm}`."
         );
     }
     if let Some(log) = &log {

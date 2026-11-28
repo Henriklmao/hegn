@@ -106,7 +106,7 @@ pub(super) fn ssh_session_from_record(
     let identity = SshIdentity::new(&config.vms_dir, vm);
     identity.load().with_context(|| {
         format!(
-            "cannot open an SSH session to VM '{vm}'; use 'hegn attach {vm} --serial' for the \
+            "cannot open an SSH session to VM '{vm}'; use 'hegn attach --vm {vm} --serial' for the \
              serial console"
         )
     })?;
@@ -209,7 +209,7 @@ fn validated_ssh_endpoint(
 }
 
 fn ssh_record_hint(vm: &str) -> String {
-    format!("Run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach {vm} --serial'.")
+    format!("Run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach --vm {vm} --serial'.")
 }
 
 /// Look up a running VM and resolve its interactive SSH target.
@@ -219,13 +219,13 @@ pub(super) fn prepare_ssh_session(config: &crate::config::Config, vm: &str) -> R
     if !manager.is_running() {
         anyhow::bail!(
             "VM '{vm}' is not running. Start it with 'hegn vm start {vm}', or attach the serial \
-             console with 'hegn attach {vm} --serial'."
+             console with 'hegn attach --vm {vm} --serial'."
         );
     }
     let record = manager.session().with_context(|| {
         format!(
             "VM '{vm}' has no session record. Run 'hegn vm apply {vm}' and restart the VM, or \
-             use 'hegn attach {vm} --serial'."
+             use 'hegn attach --vm {vm} --serial'."
         )
     })?;
     ssh_session_from_record(config, vm, &record)
@@ -768,7 +768,7 @@ mod tests {
             ssh_session_from_record(&config, "rust", &record).unwrap_err()
         );
 
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -789,7 +789,7 @@ mod tests {
         );
 
         assert!(error.contains("no SSH user"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -809,7 +809,7 @@ mod tests {
             ssh_session_from_record(&config, "rust", &record).unwrap_err()
         );
 
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
         assert!(!config.vms_dir.join("rust/ssh").exists());
     }
@@ -854,7 +854,7 @@ mod tests {
 
         assert!(error.contains("control slot 0"), "{error}");
         assert!(error.contains("owns 10.214.0.2"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -875,7 +875,7 @@ mod tests {
         );
 
         assert!(error.contains("selects 'hegn'"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -896,7 +896,7 @@ mod tests {
         );
 
         assert!(error.contains("not a hegn guest account"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
     }
 
     #[test]
@@ -916,7 +916,7 @@ mod tests {
         );
 
         assert!(error.contains("network_index is unset"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 

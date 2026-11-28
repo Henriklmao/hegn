@@ -143,7 +143,7 @@ fn measure_project(config: &Config, project: &str, json: bool) -> Result<i32> {
     report.started = true;
     report.notes.push(format!(
         "VM '{}' started; measured right after the VMM socket came up, so guest RSS \
-         grows while the guest boots (attach with `hegn attach {}`, stop it with \
+         grows while the guest boots (attach with `hegn attach --vm {}`, stop it with \
          `hegn vm stop {}`)",
         vm.name, vm.name, vm.name
     ));

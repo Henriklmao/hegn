@@ -355,7 +355,7 @@ impl VmManager {
         }
         identity.remove_known_hosts().ok();
         bail!(
-            "VM '{}' restarted, but SSH did not become ready: {}. Use 'hegn attach {} --serial' \
+            "VM '{}' restarted, but SSH did not become ready: {}. Use 'hegn attach --vm {} --serial' \
              if the guest did not boot.",
             self.vm.name,
             last.as_deref().unwrap_or("no probe completed"),
@@ -376,7 +376,7 @@ impl VmManager {
                 ProvisionState::Ready => return Ok(()),
                 ProvisionState::Failed(reason) => bail!(
                     "VM '{}' is running, but the harness setup failed: {reason}. \
-                     Attach with 'hegn attach {} --serial' to inspect the guest.",
+                     Attach with 'hegn attach --vm {} --serial' to inspect the guest.",
                     self.vm.name,
                     self.vm.name
                 ),
@@ -385,7 +385,7 @@ impl VmManager {
             if Instant::now() >= deadline {
                 bail!(
                     "VM '{}' is running, but the harness setup did not finish within 15 minutes. \
-                     Attach with 'hegn attach {} --serial' to follow the provisioning log.",
+                     Attach with 'hegn attach --vm {} --serial' to follow the provisioning log.",
                     self.vm.name,
                     self.vm.name
                 );
