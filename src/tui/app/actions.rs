@@ -449,6 +449,7 @@ impl App {
                     _ => ProjectSection::Git,
                 };
                 self.focus = section.focus();
+                self.project_view = ProjectView::Split;
                 self.terminal_focus = false;
             }
             Screen::Vm => {
