@@ -192,12 +192,13 @@ impl App {
     }
 
     pub(super) fn confirm_delete_vm(&mut self) -> Vec<Effect> {
-        let Some(vm) = self
-            .active_vm_summary()
-            .or_else(|| self.selected_vm())
-            .or_else(|| self.vms.first())
-            .cloned()
-        else {
+        let on_dashboard_vm_pane = self.screen == Screen::Dashboard && self.focus == Focus::Vms;
+        let dashboard_vm = if on_dashboard_vm_pane {
+            self.selected_dashboard_vm().cloned()
+        } else {
+            None
+        };
+        let Some(vm) = dashboard_vm.or_else(|| self.active_vm_summary().cloned()) else {
             self.toast("no VM selected", ToastLevel::Warn);
             return Vec::new();
         };

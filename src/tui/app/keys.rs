@@ -1583,9 +1583,15 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_vm_pane_delete_key_deletes_the_vm() {
+    fn dashboard_vm_pane_delete_key_deletes_the_highlighted_vm() {
         let (_dir, mut app) = test_app();
         project_with_vm(&mut app);
+        app.vms.push(fake_vm(
+            &app,
+            "other",
+            app.config.vms_dir.join("other").join("workspace"),
+        ));
+        app.dashboard_vm_selected = 1;
         app.screen = Screen::Dashboard;
         app.focus = Focus::Vms;
 
@@ -1593,8 +1599,8 @@ mod tests {
         let Some(Modal::DeleteVm(modal)) = &app.modal else {
             panic!("the VM pane must delete the VM, not detach a project");
         };
-        assert_eq!(modal.vm.name, "rust");
-        assert_eq!(modal.members, 1);
+        assert_eq!(modal.vm.name, "other");
+        assert_eq!(modal.members, 0);
     }
 
     #[test]
