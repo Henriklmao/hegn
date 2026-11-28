@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use crate::config::form::FormOutcome;
-use crate::project::Project;
 
 use super::util::rect_contains;
 use super::*;

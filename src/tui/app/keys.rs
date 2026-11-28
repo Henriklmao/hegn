@@ -7,7 +7,6 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Harness;
 use crate::config::form::FormOutcome;
-use crate::project::Project;
 
 use super::*;
 
