@@ -1222,6 +1222,28 @@ mod tests {
         assert_eq!(app.focus, Focus::Git);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Vm);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Git);
+    }
+
+    #[test]
+    fn shift_tab_walks_focus_backwards_on_every_screen() {
+        let (_dir, mut app) = test_app();
+        app.focus = Focus::Projects;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Preview);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Projects);
+
+        app.screen = Screen::Project;
+        app.focus = Focus::Vm;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Git);
+
+        app.screen = Screen::Vm;
+        app.focus = Focus::Projects;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Health);
     }
 
     #[test]
