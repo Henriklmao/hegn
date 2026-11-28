@@ -29,7 +29,9 @@ pub(crate) fn footer_height(width: u16) -> u16 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PaneTab {
-    pub number: u8,
+    /// Numeric shortcut prefix shown before the label. The Dashboard keeps its
+    /// tabs unnumbered; the Project and VM screens still show them.
+    pub number: Option<u8>,
     pub label: &'static str,
     pub action: ActionId,
     pub active: bool,
@@ -40,25 +42,25 @@ pub(crate) fn pane_tabs(app: &App) -> Vec<PaneTab> {
     match app.screen {
         Screen::Dashboard => vec![
             PaneTab {
-                number: 1,
+                number: None,
                 label: "Projects",
                 action: ActionId::Pane1,
                 active: active(Focus::Projects),
             },
             PaneTab {
-                number: 2,
+                number: None,
                 label: "VMs",
                 action: ActionId::Pane2,
                 active: active(Focus::Vms),
             },
             PaneTab {
-                number: 3,
+                number: None,
                 label: "Details",
                 action: ActionId::Pane3,
                 active: active(Focus::Details),
             },
             PaneTab {
-                number: 4,
+                number: None,
                 label: "Preview",
                 action: ActionId::Pane4,
                 active: active(Focus::Preview),
@@ -66,25 +68,25 @@ pub(crate) fn pane_tabs(app: &App) -> Vec<PaneTab> {
         ],
         Screen::Project => vec![
             PaneTab {
-                number: 1,
+                number: Some(1),
                 label: "VM",
                 action: ActionId::Pane1,
                 active: active(Focus::Vm),
             },
             PaneTab {
-                number: 2,
+                number: Some(2),
                 label: "Snapshots",
                 action: ActionId::Pane2,
                 active: active(Focus::Snapshots),
             },
             PaneTab {
-                number: 3,
+                number: Some(3),
                 label: "Health",
                 action: ActionId::Pane3,
                 active: active(Focus::Health),
             },
             PaneTab {
-                number: 4,
+                number: Some(4),
                 label: "Git",
                 action: ActionId::Pane4,
                 active: active(Focus::Git),
@@ -92,25 +94,25 @@ pub(crate) fn pane_tabs(app: &App) -> Vec<PaneTab> {
         ],
         Screen::Vm => vec![
             PaneTab {
-                number: 1,
+                number: Some(1),
                 label: "Projects",
                 action: ActionId::Pane1,
                 active: active(Focus::Projects),
             },
             PaneTab {
-                number: 2,
+                number: Some(2),
                 label: "Snapshots",
                 action: ActionId::Pane2,
                 active: active(Focus::Snapshots),
             },
             PaneTab {
-                number: 3,
+                number: Some(3),
                 label: "Tools",
                 action: ActionId::Pane3,
                 active: active(Focus::Tools),
             },
             PaneTab {
-                number: 4,
+                number: Some(4),
                 label: "Health",
                 action: ActionId::Pane4,
                 active: active(Focus::Health),
@@ -158,7 +160,10 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
     let mut tab_spans = Vec::new();
     let mut x = area.x;
     for tab in &tabs {
-        let label = format!("{} {}", tab.number, tab.label);
+        let label = match tab.number {
+            Some(number) => format!("{number} {}", tab.label),
+            None => tab.label.to_string(),
+        };
         push_chip(
             frame,
             app,
@@ -307,11 +312,35 @@ mod tests {
     use crate::tui::ui::test_support::*;
 
     #[test]
-    fn footer_has_pane_tabs_and_only_global_actions() {
+    fn dashboard_footer_tabs_have_no_numeric_prefix() {
         let (_dir, app) = app();
         let (text, hits) = render_sized(&app, 120, 24);
-        for needle in ["1 Projects", "2 VMs", "3 Details", "4 Preview"] {
-            assert!(text.contains(needle), "missing {needle}:\n{text}");
+        for (label, action) in [
+            ("Projects", ActionId::Pane1),
+            ("VMs", ActionId::Pane2),
+            ("Details", ActionId::Pane3),
+            ("Preview", ActionId::Pane4),
+        ] {
+            let hit = hits
+                .footer
+                .iter()
+                .find(|hit| hit.action == action)
+                .unwrap_or_else(|| panic!("missing {action:?}"));
+            let line = text
+                .lines()
+                .nth(hit.rect.y as usize)
+                .unwrap_or_else(|| panic!("missing footer row {}", hit.rect.y));
+            let rendered: String = line
+                .chars()
+                .skip(hit.rect.x as usize)
+                .take(hit.rect.width as usize)
+                .collect();
+            assert_eq!(
+                rendered,
+                format!(" {label} "),
+                "{action:?} should be unnumbered on the Dashboard:\n{line}"
+            );
+            assert!(!rendered.contains(char::is_numeric), "{rendered}");
         }
         for action in [
             ActionId::Pane1,
@@ -328,6 +357,51 @@ mod tests {
             );
         }
         assert!(!hits.footer.is_empty());
+    }
+
+    #[test]
+    fn project_and_vm_footers_keep_numeric_tab_prefixes() {
+        let (_dir, mut app) = app();
+        for (screen, labels) in [
+            (
+                Screen::Project,
+                ["1 VM", "2 Snapshots", "3 Health", "4 Git"],
+            ),
+            (
+                Screen::Vm,
+                ["1 Projects", "2 Snapshots", "3 Tools", "4 Health"],
+            ),
+        ] {
+            app.screen = screen;
+            let (text, hits) = render_sized(&app, 120, 24);
+            let actions = [
+                ActionId::Pane1,
+                ActionId::Pane2,
+                ActionId::Pane3,
+                ActionId::Pane4,
+            ];
+            for (label, action) in labels.into_iter().zip(actions) {
+                let hit = hits
+                    .footer
+                    .iter()
+                    .find(|hit| hit.action == action)
+                    .unwrap_or_else(|| panic!("missing {action:?} on {screen:?}"));
+                let line = text
+                    .lines()
+                    .nth(hit.rect.y as usize)
+                    .unwrap_or_else(|| panic!("missing footer row {}", hit.rect.y));
+                let rendered: String = line
+                    .chars()
+                    .skip(hit.rect.x as usize)
+                    .take(hit.rect.width as usize)
+                    .collect();
+                assert_eq!(
+                    rendered,
+                    format!(" {label} "),
+                    "{action:?} on {screen:?}:\n{line}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -367,10 +441,10 @@ mod tests {
         for width in [70, 80] {
             let (text, hits) = render_sized(&app, width, 24);
             for (key, label, action) in [
-                ("", "1 Projects", ActionId::Pane1),
-                ("", "2 VMs", ActionId::Pane2),
-                ("", "3 Details", ActionId::Pane3),
-                ("", "4 Preview", ActionId::Pane4),
+                ("", "Projects", ActionId::Pane1),
+                ("", "VMs", ActionId::Pane2),
+                ("", "Details", ActionId::Pane3),
+                ("", "Preview", ActionId::Pane4),
                 ("Space", "Actions", ActionId::Palette),
                 ("?", "Keys", ActionId::Help),
                 ("q", "Quit", ActionId::Quit),
@@ -418,8 +492,18 @@ mod tests {
     #[test]
     fn footer_drops_the_tabs_below_fifty_columns() {
         let (_dir, app) = app();
-        let (text, hits) = render_sized(&app, 44, 20);
-        assert!(!text.contains("1 Projects"), "{text}");
+        let (_text, hits) = render_sized(&app, 44, 20);
+        for action in [
+            ActionId::Pane1,
+            ActionId::Pane2,
+            ActionId::Pane3,
+            ActionId::Pane4,
+        ] {
+            assert!(
+                !hits.footer.iter().any(|hit| hit.action == action),
+                "{action:?} should be dropped at 44 cols"
+            );
+        }
         assert!(
             hits.footer
                 .iter()
