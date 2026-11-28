@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 
 use crate::config::form::FormOutcome;
+use crate::project::ForkMode;
 
 use super::util::rect_contains;
 use super::*;
@@ -90,6 +91,26 @@ impl App {
                 }
                 if matches!(self.modal, Some(Modal::AddProject(_))) {
                     return self.click_add_project(pos);
+                }
+                if matches!(self.modal, Some(Modal::CreateVm(_))) {
+                    return self.click_create_vm(pos);
+                }
+                if matches!(self.modal, Some(Modal::AssignProject(_))) {
+                    return self.click_assign_project(pos);
+                }
+                if matches!(self.modal, Some(Modal::ForkWorkspace(_))) {
+                    return self.click_fork_workspace(pos);
+                }
+                if matches!(self.modal, Some(Modal::ProjectConfig(_))) {
+                    return self.click_project_config(pos);
+                }
+                if matches!(self.modal, Some(Modal::Help(_))) {
+                    return self.click_help(pos);
+                }
+                // Every remaining modal consumes its clicks: nothing behind the
+                // overlay may react to a pointer that missed an interactive row.
+                if self.modal.is_some() {
+                    return Vec::new();
                 }
                 if self
                     .terminal_strip_hit
@@ -186,6 +207,7 @@ impl App {
                 {
                     self.screen = Screen::Project;
                     self.focus = hit.section.focus();
+                    self.project_view = ProjectView::Split;
                     self.terminal_focus = false;
                     let key = format!("section:{}", hit.section.number());
                     if self.is_double_click(key) {
@@ -366,6 +388,127 @@ impl App {
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Click inside the create-VM form: a field row moves the focus, a config
+    /// row selects and toggles that config. Double clicks never submit.
+    pub(super) fn click_create_vm(&mut self, pos: (u16, u16)) -> Vec<Effect> {
+        let field = self
+            .modal_fields
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .map(|hit| hit.index);
+        let config = self
+            .modal_rows
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .map(|hit| hit.index);
+        let Some(Modal::CreateVm(form)) = self.modal.as_mut() else {
+            return Vec::new();
+        };
+        if let Some(index) = field {
+            form.focus = match index {
+                0 => CreateVmFocus::Name,
+                1 => CreateVmFocus::Harness,
+                2 => CreateVmFocus::Vcpus,
+                _ => CreateVmFocus::Memory,
+            };
+        } else if let Some(index) = config
+            && form.configs.get(index).is_some()
+        {
+            form.focus = CreateVmFocus::Configs;
+            form.config_cursor = index;
+            if let Some(config) = form.configs.get_mut(index) {
+                config.selected = !config.selected;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Click inside the assign-project prompt: choose a candidate (a double
+    /// click submits it) or toggle the read-only option.
+    pub(super) fn click_assign_project(&mut self, pos: (u16, u16)) -> Vec<Effect> {
+        let Some(Modal::AssignProject(mut form)) = self.modal.take() else {
+            return Vec::new();
+        };
+        let Some(row) = self
+            .modal_rows
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .copied()
+        else {
+            self.modal = Some(Modal::AssignProject(form));
+            return Vec::new();
+        };
+        if row.index >= form.candidates.len() {
+            form.read_only = !form.read_only;
+            self.modal = Some(Modal::AssignProject(form));
+            return Vec::new();
+        }
+        form.cursor = row.index;
+        if self.is_double_click(format!("assign:{}", row.index)) {
+            return self.submit_assign_project(form);
+        }
+        self.modal = Some(Modal::AssignProject(form));
+        Vec::new()
+    }
+
+    /// Click a fork-mode segment instead of pressing Tab.
+    pub(super) fn click_fork_workspace(&mut self, pos: (u16, u16)) -> Vec<Effect> {
+        let Some(Modal::ForkWorkspace(mut form)) = self.modal.take() else {
+            return Vec::new();
+        };
+        if let Some(row) = self
+            .modal_rows
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+        {
+            form.mode = match row.index {
+                0 => ForkMode::Clone,
+                1 => ForkMode::Worktree,
+                _ => form.mode,
+            };
+        }
+        self.modal = Some(Modal::ForkWorkspace(form));
+        Vec::new()
+    }
+
+    /// Click a project-settings row. A double click cycles its value forward,
+    /// mirroring the arrow keys.
+    pub(super) fn click_project_config(&mut self, pos: (u16, u16)) -> Vec<Effect> {
+        let Some(Modal::ProjectConfig(mut form)) = self.modal.take() else {
+            return Vec::new();
+        };
+        let Some(row) = self
+            .modal_rows
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .copied()
+        else {
+            self.modal = Some(Modal::ProjectConfig(form));
+            return Vec::new();
+        };
+        if row.index < ProjectConfigForm::ROWS {
+            form.row = row.index;
+            if self.is_double_click(format!("project-config:{}", row.index)) {
+                self.cycle_project_config(&mut form, 1);
+            }
+        }
+        self.modal = Some(Modal::ProjectConfig(form));
+        Vec::new()
+    }
+
+    /// Click the help search field to start typing a filter.
+    pub(super) fn click_help(&mut self, pos: (u16, u16)) -> Vec<Effect> {
+        if self
+            .modal_fields
+            .iter()
+            .any(|hit| rect_contains(hit.rect, pos))
+            && let Some(Modal::Help(help)) = self.modal.as_mut()
+        {
+            help.searching = true;
+        }
+        Vec::new()
     }
 }
 
@@ -781,6 +924,109 @@ mod tests {
             panic!("the add-project modal stays open");
         };
         assert_eq!(form.focus, AddFocus::Path, "the link tab starts on Path");
+    }
+
+    #[test]
+    fn clicking_a_create_vm_field_and_config_row_updates_the_form() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::CreateVm(CreateVmForm::new(Harness::Shell, 2, 2048)));
+        app.modal_fields = vec![
+            RowHit {
+                rect: Rect::new(2, 4, 30, 1),
+                index: 0,
+            },
+            RowHit {
+                rect: Rect::new(2, 6, 30, 1),
+                index: 1,
+            },
+            RowHit {
+                rect: Rect::new(2, 8, 30, 1),
+                index: 2,
+            },
+            RowHit {
+                rect: Rect::new(2, 10, 30, 1),
+                index: 3,
+            },
+        ];
+        app.modal_rows = vec![RowHit {
+            rect: Rect::new(2, 20, 30, 1),
+            index: 1,
+        }];
+
+        app.handle_mouse(click(4, 8));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.focus, CreateVmFocus::Vcpus);
+
+        app.handle_mouse(click(4, 20));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.focus, CreateVmFocus::Configs);
+        assert_eq!(form.config_cursor, 1);
+        assert!(form.configs[1].selected);
+
+        app.handle_mouse(click(4, 20));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("a double click only toggles, it never submits");
+        };
+        assert!(!form.configs[1].selected);
+    }
+
+    #[test]
+    fn clicking_a_candidate_assigns_or_toggles_read_only() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::AssignProject(AssignProjectForm::for_project(
+            "demo",
+            vec!["rust".into(), "go".into()],
+        )));
+        app.modal_rows = vec![
+            RowHit {
+                rect: Rect::new(2, 5, 30, 1),
+                index: 0,
+            },
+            RowHit {
+                rect: Rect::new(2, 6, 30, 1),
+                index: 1,
+            },
+            RowHit {
+                rect: Rect::new(2, 8, 30, 1),
+                index: 2,
+            },
+        ];
+
+        app.handle_mouse(click(4, 6));
+        let Some(Modal::AssignProject(form)) = &app.modal else {
+            panic!("one click only selects");
+        };
+        assert_eq!(form.cursor, 1);
+
+        let effects = app.handle_mouse(click(4, 6));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::AssignProject {
+                    project,
+                    vm,
+                    read_only: false,
+                    ..
+                }] if project == "demo" && vm == "go"
+            ),
+            "{effects:?}"
+        );
+        assert!(app.modal.is_none(), "submitting consumes the modal");
+
+        app.modal = Some(Modal::AssignProject(AssignProjectForm::for_project(
+            "demo",
+            vec!["rust".into(), "go".into()],
+        )));
+        app.handle_mouse(click(4, 8));
+        let Some(Modal::AssignProject(form)) = &app.modal else {
+            panic!("the read-only row keeps the modal open");
+        };
+        assert!(form.read_only);
+        assert_eq!(form.cursor, 0, "the read-only row is not a candidate");
     }
 
     #[test]

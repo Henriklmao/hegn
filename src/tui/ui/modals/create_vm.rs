@@ -1,20 +1,23 @@
 //! New-VM modal: name, harness, resources and extra packages.
 
-use crate::tui::app::{ActionId, App, CreateVmFocus, FooterHit, ScrollHit};
+use crate::tui::app::{ActionId, App, CreateVmFocus, RowHit};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
+use super::super::ModalHits;
 use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT};
-use super::super::widgets::{Chrome, Hint, chrome, field, hint_line, render_scrolled, scroll_pane};
+use super::super::widgets::{
+    Chrome, Hint, chrome, field_hit, hint_line, render_scrolled, scroll_pane,
+};
 
 pub(crate) fn render_create_vm_form(
     frame: &mut Frame,
     app: &App,
     form: &crate::tui::app::CreateVmForm,
     area: Rect,
-) -> (Vec<FooterHit>, Option<ScrollHit>) {
+) -> ModalHits {
     let inner = chrome(frame, area, &Chrome::new("new VM", 74, 84));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -25,7 +28,8 @@ pub(crate) fn render_create_vm_form(
         ])
         .split(inner);
 
-    field(
+    let mut fields = Vec::new();
+    let (_, hit) = field_hit(
         frame,
         chunks[0],
         0,
@@ -33,8 +37,10 @@ pub(crate) fn render_create_vm_form(
         &form.name,
         form.focus == CreateVmFocus::Name,
         "letters, digits and dashes",
+        0,
     );
-    field(
+    fields.push(hit);
+    let (_, hit) = field_hit(
         frame,
         chunks[0],
         2,
@@ -42,8 +48,10 @@ pub(crate) fn render_create_vm_form(
         &format!("◀ {} ▶", form.harness.label()),
         form.focus == CreateVmFocus::Harness,
         "←/→ selects; configs are added on top",
+        1,
     );
-    field(
+    fields.push(hit);
+    let (_, hit) = field_hit(
         frame,
         chunks[0],
         4,
@@ -51,8 +59,10 @@ pub(crate) fn render_create_vm_form(
         &form.vcpus.to_string(),
         form.focus == CreateVmFocus::Vcpus,
         "←/→ (1-32)",
+        2,
     );
-    field(
+    fields.push(hit);
+    let (_, hit) = field_hit(
         frame,
         chunks[0],
         6,
@@ -60,12 +70,35 @@ pub(crate) fn render_create_vm_form(
         &format!("{} MiB", form.memory_mib),
         form.focus == CreateVmFocus::Memory,
         "←/→ in 256 MiB steps",
+        3,
     );
+    fields.push(hit);
 
     let config_inner = chunks[1];
     let visible = config_inner.height.saturating_sub(1).max(1) as usize;
     let config_offset = form.config_cursor.saturating_sub(visible.saturating_sub(1));
     let config_pane = scroll_pane(config_inner, form.configs.len() + 2, config_offset);
+    let offset = config_pane.hit.map_or(0, |hit| hit.offset);
+    let mut rows = Vec::new();
+    for (index, _) in form.configs.iter().enumerate() {
+        // The header occupies the first body line, so config `index` follows.
+        let body_row = 1 + index;
+        let Some(offset_row) = body_row.checked_sub(offset) else {
+            continue;
+        };
+        if offset_row >= config_pane.content.height as usize {
+            break;
+        }
+        rows.push(RowHit {
+            rect: Rect {
+                x: config_pane.content.x,
+                y: config_pane.content.y + offset_row as u16,
+                width: config_pane.content.width,
+                height: 1,
+            },
+            index,
+        });
+    }
     let mut lines = vec![Line::from(Span::styled(
         " configs (space toggles)",
         Style::default()
@@ -120,7 +153,13 @@ pub(crate) fn render_create_vm_form(
             Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
     );
-    (footer, config_pane.hit)
+    ModalHits {
+        footer,
+        fields,
+        rows,
+        scroll: config_pane.hit,
+        ..ModalHits::default()
+    }
 }
 
 #[cfg(test)]
@@ -145,5 +184,29 @@ mod tests {
         assert!(text.contains("Rust"), "{text}");
         assert!(text.contains("harness preset only"), "{text}");
         assert!(hits.footer.iter().any(|h| h.action == ActionId::SubmitVm));
+        assert_eq!(
+            hits.fields.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3],
+            "name, harness, vCPUs and memory are clickable"
+        );
+        assert!(
+            hits.fields
+                .iter()
+                .all(|hit| hit.rect.height == 1 && hit.rect.width > 0),
+            "{:?}",
+            hits.fields
+        );
+        assert_eq!(
+            hits.rows.len(),
+            CreateVmForm::new(crate::config::Harness::Opencode, 4, 4096)
+                .configs
+                .len(),
+            "every visible config row is clickable"
+        );
+        assert_eq!(
+            hits.rows.first().map(|hit| hit.index),
+            Some(0),
+            "config rows preserve their index"
+        );
     }
 }
