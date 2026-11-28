@@ -8,18 +8,19 @@ use ratatui::widgets::Paragraph;
 
 use crate::security::Severity;
 use crate::tui::app::{
-    ActionId, AddFocus, AddProjectForm, AddTab, App, CloneReportModal, FooterHit,
+    ActionId, AddFocus, AddProjectForm, AddTab, App, CloneReportModal, FooterHit, RowHit,
 };
 
+use super::super::ModalHits;
 use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
-use super::super::widgets::{Chrome, Hint, chrome, field, hint_line};
+use super::super::widgets::{Chrome, Hint, chrome, field_hit, hint_line};
 
 pub(crate) fn render_add_project(
     frame: &mut Frame,
     app: &App,
     form: &AddProjectForm,
     area: Rect,
-) -> Vec<FooterHit> {
+) -> ModalHits {
     let tabs = [("1", "New"), ("2", "Link"), ("3", "Clone")];
     let active = match form.tab {
         AddTab::New => 0,
@@ -38,11 +39,20 @@ pub(crate) fn render_add_project(
         .split(inner);
 
     let focused = |focus: AddFocus| form.focus == focus;
+    // Row indexes follow `form.fields()` so a click maps straight back to the
+    // focus value; Submit is never a clickable row.
+    let field_index = |focus: AddFocus| {
+        form.fields()
+            .iter()
+            .position(|field| *field == focus)
+            .unwrap_or(0)
+    };
+    let mut fields = Vec::new();
     let mut next_row = 2u16;
     match form.tab {
         AddTab::New => {
             let hint = format!("directory under {}", app.config.projects_root.display());
-            field(
+            let (_, hit) = field_hit(
                 frame,
                 chunks[0],
                 next_row,
@@ -50,11 +60,13 @@ pub(crate) fn render_add_project(
                 &form.name,
                 focused(AddFocus::Name),
                 &hint,
+                field_index(AddFocus::Name),
             );
+            fields.push(hit);
             next_row += 3;
         }
         AddTab::Link => {
-            field(
+            let (_, hit) = field_hit(
                 frame,
                 chunks[0],
                 next_row,
@@ -62,9 +74,11 @@ pub(crate) fn render_add_project(
                 &form.path,
                 focused(AddFocus::Path),
                 "Ctrl-Space complete · Ctrl-Z zoxide · creates a symlink",
+                field_index(AddFocus::Path),
             );
+            fields.push(hit);
             next_row += 3;
-            field(
+            let (_, hit) = field_hit(
                 frame,
                 chunks[0],
                 next_row,
@@ -72,11 +86,13 @@ pub(crate) fn render_add_project(
                 &form.name,
                 focused(AddFocus::Name),
                 "",
+                field_index(AddFocus::Name),
             );
+            fields.push(hit);
             next_row += 2;
         }
         AddTab::Clone => {
-            field(
+            let (_, hit) = field_hit(
                 frame,
                 chunks[0],
                 next_row,
@@ -84,9 +100,11 @@ pub(crate) fn render_add_project(
                 &form.url,
                 focused(AddFocus::Url),
                 "https:// or ssh; name is filled from the URL",
+                field_index(AddFocus::Url),
             );
+            fields.push(hit);
             next_row += 3;
-            field(
+            let (_, hit) = field_hit(
                 frame,
                 chunks[0],
                 next_row,
@@ -94,12 +112,14 @@ pub(crate) fn render_add_project(
                 &form.name,
                 focused(AddFocus::Name),
                 "",
+                field_index(AddFocus::Name),
             );
+            fields.push(hit);
             next_row += 2;
         }
     }
     let vm = form.vm.as_deref().unwrap_or("-");
-    field(
+    let (_, hit) = field_hit(
         frame,
         chunks[0],
         next_row,
@@ -107,9 +127,18 @@ pub(crate) fn render_add_project(
         &format!("◀ {vm} ▶"),
         focused(AddFocus::Vm),
         "(unassigned when -)",
+        field_index(AddFocus::Vm),
     );
+    fields.push(hit);
     next_row += 2;
+    fields.retain(|hit| hit.rect.height > 0);
 
+    let notes = Rect {
+        y: chunks[0].y + next_row.min(chunks[0].height),
+        height: chunks[0].height.saturating_sub(next_row),
+        ..chunks[0]
+    };
+    let mut rows = Vec::new();
     let mut lines = Vec::new();
     if form.tab == AddTab::Link && !form.suggestions.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -127,6 +156,18 @@ pub(crate) fn render_add_project(
                 format!("  {}", path.display()),
                 style,
             )));
+            // The header occupies the first note row, suggestions follow.
+            if 1 + index < notes.height as usize {
+                rows.push(RowHit {
+                    rect: Rect {
+                        x: notes.x,
+                        y: notes.y + 1 + index as u16,
+                        width: notes.width,
+                        height: 1,
+                    },
+                    index,
+                });
+            }
         }
         lines.push(Line::default());
     }
@@ -168,11 +209,6 @@ pub(crate) fn render_add_project(
             Style::default().fg(RED),
         )));
     }
-    let notes = Rect {
-        y: chunks[0].y + next_row.min(chunks[0].height),
-        height: chunks[0].height.saturating_sub(next_row),
-        ..chunks[0]
-    };
     frame.render_widget(Paragraph::new(lines), notes);
     let submit = if form.busy.is_some() {
         "Working"
@@ -185,13 +221,13 @@ pub(crate) fn render_add_project(
     };
     // The tab strip is drawn by the shared chrome; record its cells so a
     // click on "2 Link" switches tabs just like the footer chip.
-    let mut hits = Vec::new();
+    let mut footer = Vec::new();
     let mut x = chunks[0].x + 1;
     let y = chunks[0].y.saturating_sub(2);
     for (index, (key, label)) in tabs.iter().enumerate() {
         let width =
             unicode_width::UnicodeWidthStr::width(format!(" {key} {label} ").as_str()) as u16;
-        hits.push(crate::tui::app::FooterHit {
+        footer.push(FooterHit {
             rect: Rect {
                 x,
                 y,
@@ -206,7 +242,7 @@ pub(crate) fn render_add_project(
         });
         x += width + 1;
     }
-    hits.extend(hint_line(
+    footer.extend(hint_line(
         frame,
         app,
         chunks[1],
@@ -219,7 +255,12 @@ pub(crate) fn render_add_project(
             Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
     ));
-    hits
+    ModalHits {
+        footer,
+        fields,
+        rows,
+        ..ModalHits::default()
+    }
 }
 
 pub(crate) fn render_clone_report(
@@ -323,9 +364,136 @@ pub(crate) fn render_clone_report(
 mod tests {
     use super::*;
     use crate::project::{RepoReport, ScanFinding};
-    use crate::tui::app::{AddProjectForm, AddTab, CloneReportModal, Modal};
+    use crate::tui::app::{AddFocus, AddProjectForm, AddTab, CloneReportModal, Modal};
     use crate::tui::ui::test_support::*;
+    use ratatui::style::Color;
     use std::path::PathBuf;
+
+    fn left_click(app: &mut App, column: u16, row: u16) {
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+    }
+
+    #[test]
+    fn add_project_fields_register_clickable_rows() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::Link)));
+        let (_, hits) = render(&app);
+        let indexes: Vec<usize> = hits.fields.iter().map(|hit| hit.index).collect();
+        assert_eq!(indexes, vec![0, 1, 2], "Path, Name and VM are clickable");
+        assert!(
+            hits.fields
+                .iter()
+                .all(|hit| hit.rect.height == 1 && hit.rect.width > 0),
+            "{:?}",
+            hits.fields
+        );
+        assert!(
+            hits.fields
+                .windows(2)
+                .all(|pair| pair[0].rect.y < pair[1].rect.y),
+            "rows are stacked in visual order: {:?}",
+            hits.fields
+        );
+
+        app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::New)));
+        let (_, hits) = render(&app);
+        assert_eq!(
+            hits.fields.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0, 1],
+            "the new tab has Name and VM, never Submit"
+        );
+    }
+
+    #[test]
+    fn clicking_an_add_project_field_row_focuses_it() {
+        let (_dir, mut app) = app();
+        let mut form = AddProjectForm::new(AddTab::Link);
+        form.error = Some("stale".into());
+        app.modal = Some(Modal::AddProject(form));
+        let (_, hits) = render(&app);
+        app.modal_fields = hits.fields.clone();
+
+        let name = hits.fields.iter().find(|hit| hit.index == 1).unwrap();
+        left_click(&mut app, name.rect.x + 2, name.rect.y);
+        let Some(Modal::AddProject(form)) = &app.modal else {
+            panic!("the modal stays open");
+        };
+        assert_eq!(form.focus, AddFocus::Name);
+        assert!(form.error.is_none(), "a click clears the old error");
+
+        let path = hits.fields.iter().find(|hit| hit.index == 0).unwrap();
+        left_click(&mut app, path.rect.x + 2, path.rect.y);
+        let Some(Modal::AddProject(form)) = &app.modal else {
+            panic!("the modal stays open");
+        };
+        assert_eq!(form.focus, AddFocus::Path);
+    }
+
+    #[test]
+    fn focused_add_project_row_is_highlighted_across_the_row() {
+        let (_dir, mut app) = app();
+        let mut form = AddProjectForm::new(AddTab::New);
+        form.name = "demo".into();
+        app.modal = Some(Modal::AddProject(form));
+        let (_, hits, buffer) = render_buffer(&app, 120, 42);
+        let name = hits
+            .fields
+            .iter()
+            .find(|hit| hit.index == 0)
+            .expect("the name row is clickable");
+        let label = &buffer[(name.rect.x, name.rect.y)];
+        let value = &buffer[(name.rect.x + 12, name.rect.y)];
+        assert_eq!(
+            label.bg, value.bg,
+            "the label and value share the focus background"
+        );
+        assert_ne!(label.bg, Color::Reset, "the focused row is shaded");
+        for x in name.rect.x..name.rect.x + name.rect.width - 1 {
+            assert_eq!(
+                buffer[(x, name.rect.y)].bg,
+                label.bg,
+                "the highlight spans the whole content row at {x}"
+            );
+        }
+
+        let vm = hits
+            .fields
+            .iter()
+            .find(|hit| hit.index == 1)
+            .expect("the VM row is clickable");
+        assert_eq!(
+            buffer[(vm.rect.x, vm.rect.y)].bg,
+            Color::Reset,
+            "only the focused row is shaded"
+        );
+    }
+
+    #[test]
+    fn suggestions_register_clickable_rows() {
+        let (_dir, mut app) = app();
+        let mut form = AddProjectForm::new(AddTab::Link);
+        form.suggestions = vec![
+            PathBuf::from("/projects/alpha"),
+            PathBuf::from("/projects/beta"),
+        ];
+        form.suggestion_cursor = Some(0);
+        app.modal = Some(Modal::AddProject(form));
+        let (text, hits) = render(&app);
+        assert!(text.contains("/projects/alpha"), "{text}");
+        assert_eq!(
+            hits.rows.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0, 1]
+        );
+        assert!(
+            hits.rows[1].rect.y > hits.rows[0].rect.y,
+            "suggestions stack downwards"
+        );
+    }
 
     #[test]
     fn add_project_modal_renders_all_three_tabs_and_the_link_hint() {
