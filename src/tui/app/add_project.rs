@@ -31,6 +31,8 @@ impl App {
             if form.suggestions_open() {
                 form.clear_suggestions();
                 self.modal = Some(Modal::AddProject(form));
+            } else {
+                self.modal = None;
             }
             return Vec::new();
         }
