@@ -548,17 +548,17 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
     PaletteAction {
         label: "Project settings…",
         action: ActionId::ProjectConfig,
-        shortcut: Some("Space"),
+        shortcut: Some("P"),
     },
     PaletteAction {
         label: "Settings…",
         action: ActionId::GlobalConfig,
-        shortcut: Some("Space"),
+        shortcut: Some(","),
     },
     PaletteAction {
         label: "Run doctor",
         action: ActionId::Doctor,
-        shortcut: Some("Space"),
+        shortcut: Some("!"),
     },
     PaletteAction {
         label: "Download VM images",
@@ -648,7 +648,13 @@ pub fn filter_palette(query: &str) -> Vec<PaletteAction> {
     PALETTE_ACTIONS
         .iter()
         .copied()
-        .filter(|action| query.is_empty() || action.label.to_lowercase().contains(&query))
+        .filter(|action| {
+            query.is_empty()
+                || action.label.to_lowercase().contains(&query)
+                || action
+                    .shortcut
+                    .is_some_and(|shortcut| shortcut.to_lowercase().contains(&query))
+        })
         .collect()
 }
 
@@ -1248,7 +1254,8 @@ impl HelpState {
     }
 }
 
-/// Action palette: a typed substring filter over [`PALETTE_ACTIONS`].
+/// Action palette: a typed substring filter over [`PALETTE_ACTIONS`] labels and
+/// shortcuts.
 #[derive(Debug, Clone, Default)]
 pub struct PaletteState {
     pub query: String,
@@ -1543,5 +1550,33 @@ mod tests {
         for section in VmSection::ALL {
             assert_eq!(VmSection::from_focus(section.focus()), section);
         }
+    }
+
+    #[test]
+    fn palette_filters_labels_and_shortcuts() {
+        assert!(
+            filter_palette("P")
+                .iter()
+                .any(|entry| entry.action == ActionId::ProjectConfig)
+        );
+        assert!(
+            filter_palette(",")
+                .iter()
+                .any(|entry| entry.action == ActionId::GlobalConfig)
+        );
+        assert!(
+            filter_palette("!")
+                .iter()
+                .any(|entry| entry.action == ActionId::Doctor)
+        );
+        assert!(
+            filter_palette("doctor")
+                .iter()
+                .any(|entry| entry.action == ActionId::Doctor)
+        );
+        assert!(!filter_palette("space").iter().any(|entry| matches!(
+            entry.action,
+            ActionId::ProjectConfig | ActionId::GlobalConfig | ActionId::Doctor
+        )));
     }
 }

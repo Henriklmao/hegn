@@ -184,7 +184,6 @@ impl App {
                 {
                     self.screen = Screen::Project;
                     self.focus = hit.section.focus();
-                    self.project_view = ProjectView::Focus;
                     self.terminal_focus = false;
                     let key = format!("section:{}", hit.section.number());
                     if self.is_double_click(key) {
@@ -314,16 +313,7 @@ impl App {
         let Some(member) = self.vm_members.get(index).cloned() else {
             return Vec::new();
         };
-        let project = Project::load(member.path.clone());
-        if !self
-            .projects
-            .iter()
-            .any(|candidate| candidate.path == member.path)
-        {
-            self.projects.push(project);
-        }
-        let _ = self.store.touch(&member.path);
-        self.enter_project(member.path.clone());
+        self.open_project_path(member.path);
         self.attach_project_vm()
     }
 
@@ -491,14 +481,14 @@ mod tests {
         app.handle_mouse(click(1, 1));
 
         assert_eq!(app.focus, Focus::Snapshots);
-        assert_eq!(app.project_view, ProjectView::Focus);
+        assert_eq!(app.project_view, ProjectView::Split);
         assert!(!app.terminal_focus);
 
         app.project_view = ProjectView::Split;
         app.focus = Focus::Vm;
         app.handle_mouse(click(1, 1));
         assert_eq!(app.focus, Focus::Snapshots);
-        assert_eq!(app.project_view, ProjectView::Focus);
+        assert_eq!(app.project_view, ProjectView::Split);
     }
 
     #[test]

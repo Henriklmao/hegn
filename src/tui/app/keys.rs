@@ -83,6 +83,9 @@ impl App {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
+            KeyCode::Char('P') => self.open_project_config(),
+            KeyCode::Char(',') => self.open_global_config(),
+            KeyCode::Char('!') => self.handle_action(ActionId::Doctor),
             KeyCode::Char(' ') => {
                 self.open_palette();
                 Vec::new()
@@ -101,6 +104,14 @@ impl App {
             }
             KeyCode::PageUp => {
                 self.select_next(-5);
+                Vec::new()
+            }
+            KeyCode::Tab => {
+                self.focus_next();
+                Vec::new()
+            }
+            KeyCode::BackTab => {
+                self.focus_prev();
                 Vec::new()
             }
             KeyCode::Enter | KeyCode::Char('o') if self.focus == Focus::Vms => {
@@ -240,7 +251,11 @@ impl App {
             && self.terminal_mode != TerminalMode::Insert
             && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
         {
-            self.focus_next();
+            if key.code == KeyCode::BackTab {
+                self.focus_prev();
+            } else {
+                self.focus_next();
+            }
             return Vec::new();
         }
         if key.code == KeyCode::Char(' ') && !self.terminal_focus {
@@ -263,7 +278,11 @@ impl App {
 
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus_next();
+                if key.code == KeyCode::BackTab {
+                    self.focus_prev();
+                } else {
+                    self.focus_next();
+                }
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -312,6 +331,9 @@ impl App {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
+            KeyCode::Char('P') => self.open_project_config(),
+            KeyCode::Char(',') => self.open_global_config(),
+            KeyCode::Char('!') => self.handle_action(ActionId::Doctor),
             KeyCode::Char('q') => {
                 self.leave_project();
                 Vec::new()
@@ -358,7 +380,11 @@ impl App {
             return Vec::new();
         }
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.focus_next();
+            if key.code == KeyCode::BackTab {
+                self.focus_prev();
+            } else {
+                self.focus_next();
+            }
             return Vec::new();
         }
         if key.code == KeyCode::Esc {
@@ -416,6 +442,8 @@ impl App {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
+            KeyCode::Char(',') => self.open_global_config(),
+            KeyCode::Char('!') => self.handle_action(ActionId::Doctor),
             KeyCode::Char('q') => {
                 self.leave_vm();
                 Vec::new()
@@ -425,12 +453,7 @@ impl App {
     }
 
     fn open_project_via_path(&mut self, path: PathBuf) -> Vec<Effect> {
-        let project = Project::load(path.clone());
-        if !self.projects.iter().any(|candidate| candidate.path == path) {
-            self.projects.push(project);
-        }
-        let _ = self.store.touch(&path);
-        self.enter_project(path);
+        self.open_project_path(path);
         self.attach_project_vm()
     }
 
@@ -1640,7 +1663,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.screen, Screen::Project);
         assert_eq!(app.focus, Focus::Snapshots);
-        assert_eq!(app.project_view, ProjectView::Focus);
+        assert_eq!(app.project_view, ProjectView::Split);
     }
 
     #[test]
@@ -1694,13 +1717,13 @@ mod tests {
     }
 
     #[test]
-    fn a_section_number_shrinks_the_terminal_to_section_view() {
+    fn a_section_number_keeps_the_split_view() {
         let (_dir, mut app) = test_app();
         app.screen = Screen::Project;
         app.project_view = ProjectView::Split;
         app.focus = Focus::Vm;
         app.handle_key(key(KeyCode::Char('2')));
-        assert_eq!(app.project_view, ProjectView::Focus);
+        assert_eq!(app.project_view, ProjectView::Split);
         assert_eq!(app.focus, Focus::Snapshots);
         assert!(!app.terminal_focus);
     }
