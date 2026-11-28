@@ -297,6 +297,10 @@ impl App {
             }
             return;
         }
+        if let Some(Modal::AssignProject(form)) = self.modal.as_mut() {
+            form.cycle(delta.signum());
+            return;
+        }
         if let Some(Modal::Palette(state)) = self.modal.as_mut() {
             let len = state.actions().len();
             if delta < 0 {
@@ -1130,6 +1134,32 @@ mod tests {
         };
         assert!(form.read_only);
         assert_eq!(form.cursor, 0, "the read-only row is not a candidate");
+    }
+
+    #[test]
+    fn wheel_cycles_assign_candidates() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::AssignProject(AssignProjectForm::for_project(
+            "demo",
+            vec!["rust".into(), "go".into()],
+        )));
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 2,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        };
+
+        app.handle_mouse(wheel(MouseEventKind::ScrollDown));
+        let Some(Modal::AssignProject(form)) = &app.modal else {
+            panic!("the assign prompt stays open");
+        };
+        assert_eq!(form.cursor, 1);
+        app.handle_mouse(wheel(MouseEventKind::ScrollUp));
+        let Some(Modal::AssignProject(form)) = &app.modal else {
+            panic!("the assign prompt stays open");
+        };
+        assert_eq!(form.cursor, 0);
     }
 
     #[test]
