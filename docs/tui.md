@@ -44,7 +44,7 @@ snapshot and the guest mount path.
 | `↑`/`↓`, `j`/`k` | Move the selection in the focused pane |
 | `Enter` (VMs) | Open the selected VM screen |
 | `Enter` / `o` (projects, details, preview) | Open the project screen and attach its VM over SSH |
-| `s` (VMs) | Attach the selected VM over SSH, starting it if needed |
+| `s` (VMs) | Attach the selected project's VM over SSH, starting it if needed |
 | `/` | Filter projects |
 | `v` | Open the selected project's VM screen |
 | `c` | Create a project |
@@ -248,6 +248,8 @@ headers. The pane stays open.
 
 The TUI does not embed SSH, tabs or a VT emulator. `Enter`/`s` open an
 external SSH session in the current terminal; each one gets its own guest PTY.
+The session starts in the selected member's guest directory and exports
+`HEGN_PROJECT`/`HEGN_WORKSPACE`, so it no longer falls back to the VM primary.
 The serial pane is still there for boot, provisioning, recovery and checked
 input. If a running VM has no `guest_ip`/`ssh_user` in its session record, the
 TUI reports it and points at `hegn attach --vm <vm> --serial`.
