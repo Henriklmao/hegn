@@ -51,7 +51,7 @@ snapshot and the guest mount path.
 | `h` | Import an existing directory (symlink, no copy) |
 | `a` | Assign the selected project to a VM |
 | `f` | Fork the selected project (clone or worktree) |
-| `D` | Detach the selected project from its VM |
+| `D` | Delete the selected VM (VM pane) or detach the selected project from its VM |
 | `n` | Create a VM |
 | `d` | Delete a project. Shows the git status first, then asks whether to delete the files too. |
 | `S` / `A` | Stop / apply (restart) the selected project's VM |
