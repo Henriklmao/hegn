@@ -105,7 +105,16 @@ pub enum LaunchAction {
 }
 
 /// Translate a resolved spec into the action the TUI/CLI should perform.
-pub fn action(spec: &LaunchSpec, vm: &str, project: &Path, hegn: &Path) -> Result<LaunchAction> {
+///
+/// `attach_project` selects the project whose guest directory an `attach`
+/// integration should open. It is ignored for non-attach launches.
+pub fn action(
+    spec: &LaunchSpec,
+    vm: &str,
+    project: &Path,
+    hegn: &Path,
+    attach_project: Option<&Path>,
+) -> Result<LaunchAction> {
     let integration = spec.integration.resolve();
     let command = (!spec.is_shell()).then(|| spec.command.clone());
     match integration {
@@ -121,7 +130,8 @@ pub fn action(spec: &LaunchSpec, vm: &str, project: &Path, hegn: &Path) -> Resul
             if env::var_os("TMUX").is_none() {
                 bail!("tmux launch integration requires running hegn inside tmux");
             }
-            let pane_command = attach_shell_command(hegn, vm, command.as_deref(), spec.bar);
+            let pane_command =
+                attach_shell_command(hegn, vm, attach_project, command.as_deref(), spec.bar);
             Ok(LaunchAction::Spawn {
                 program: "tmux".into(),
                 args: vec![
@@ -139,7 +149,13 @@ pub fn action(spec: &LaunchSpec, vm: &str, project: &Path, hegn: &Path) -> Resul
                 bail!("herdr launch integration requires running hegn inside herdr");
             }
             Ok(LaunchAction::HerdrTab {
-                command: attach_shell_command(hegn, vm, command.as_deref(), spec.bar),
+                command: attach_shell_command(
+                    hegn,
+                    vm,
+                    attach_project,
+                    command.as_deref(),
+                    spec.bar,
+                ),
                 cwd: project.to_path_buf(),
                 label: format!("hegn-{vm}"),
             })
@@ -149,7 +165,17 @@ pub fn action(spec: &LaunchSpec, vm: &str, project: &Path, hegn: &Path) -> Resul
 }
 
 /// Build the `hegn attach` command used inside tmux/herdr panes.
-pub fn attach_shell_command(hegn: &Path, vm: &str, command: Option<&str>, bar: bool) -> String {
+///
+/// A project selector is preferred because it also sets the guest working
+/// directory and environment. Without one, the VM is targeted explicitly so a
+/// VM that is not also a registered project still resolves.
+pub fn attach_shell_command(
+    hegn: &Path,
+    vm: &str,
+    project: Option<&Path>,
+    command: Option<&str>,
+    bar: bool,
+) -> String {
     let mut argv = vec![hegn.to_string_lossy().into_owned()];
     // tmux/herdr panes start from their own server environment, so pass the
     // config explicitly instead of relying on environment inheritance.
@@ -158,10 +184,15 @@ pub fn attach_shell_command(hegn: &Path, vm: &str, command: Option<&str>, bar: b
         argv.push(config.to_string_lossy().into_owned());
     }
     argv.push("attach".into());
-    // The first positional of `hegn attach` is a project name. Target the VM
-    // explicitly so a VM that is not also a registered project still resolves.
-    argv.push("--vm".into());
-    argv.push(vm.to_string());
+    if let Some(project) = project.filter(|path| !path.as_os_str().is_empty()) {
+        argv.push(project.display().to_string());
+    } else {
+        // The first positional of `hegn attach` is a project name. Target the
+        // VM explicitly so a VM that is not also a registered project still
+        // resolves.
+        argv.push("--vm".into());
+        argv.push(vm.to_string());
+    }
     if let Some(command) = command {
         argv.push("--command".into());
         argv.push(command.to_string());
@@ -281,6 +312,7 @@ mod tests {
             "demo",
             Path::new("/tmp/demo"),
             Path::new("/bin/hegn"),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -298,6 +330,7 @@ mod tests {
         let command = attach_shell_command(
             Path::new("/usr/bin/hegn"),
             "demo",
+            None,
             Some("opencode --model 'x y'"),
             false,
         );
@@ -310,8 +343,21 @@ mod tests {
 
     #[test]
     fn attach_shell_command_targets_the_vm_flag() {
-        let command = attach_shell_command(Path::new("/usr/bin/hegn"), "main", None, true);
+        let command = attach_shell_command(Path::new("/usr/bin/hegn"), "main", None, None, true);
         assert_eq!(command, "/usr/bin/hegn attach --vm main");
+    }
+
+    #[test]
+    fn attach_shell_command_prefers_a_project_selector() {
+        let command = attach_shell_command(
+            Path::new("/usr/bin/hegn"),
+            "main",
+            Some(Path::new("/projects/disp")),
+            None,
+            true,
+        );
+        assert_eq!(command, "/usr/bin/hegn attach /projects/disp");
+        assert!(!command.contains("--vm"), "{command}");
     }
 
     #[test]
@@ -337,6 +383,7 @@ mod tests {
         let command = attach_shell_command(
             Path::new("/usr/bin/hegn"),
             "demo;reboot",
+            None,
             Some("$(rm -rf /)"),
             true,
         );
@@ -359,6 +406,7 @@ mod tests {
             "demo",
             Path::new("/tmp/demo"),
             Path::new("/bin/hegn"),
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -384,6 +432,7 @@ mod tests {
             "demo",
             Path::new("/tmp/demo"),
             Path::new("/bin/hegn"),
+            None,
         )
         .unwrap();
         assert_eq!(

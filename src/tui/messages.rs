@@ -11,6 +11,8 @@ use crate::project;
 use crate::session::console::TerminalConsole;
 use crate::tui::app::ToastLevel;
 
+use std::path::PathBuf;
+
 pub(super) enum ScanMessage {
     Projects(Vec<project::Project>),
     Started {
@@ -25,6 +27,7 @@ pub(super) enum ScanMessage {
     /// session from the event loop.
     SshReady {
         vm: String,
+        project: Option<PathBuf>,
     },
     SshFailed {
         vm: String,
@@ -166,7 +169,10 @@ mod tests {
             },
             ScanMessage::CloneFailed("git clone failed".into()),
             ScanMessage::Error("scan failed".into()),
-            ScanMessage::SshReady { vm: "rust".into() },
+            ScanMessage::SshReady {
+                vm: "rust".into(),
+                project: None,
+            },
             ScanMessage::SshFailed {
                 vm: "rust".into(),
                 error: "sshd did not start".into(),

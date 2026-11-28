@@ -1306,12 +1306,12 @@ mod tests {
 
         assert!(matches!(
             app.handle_key(key(KeyCode::Char('s'))).as_slice(),
-            [Effect::AttachSsh { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm, .. }] if vm == "rust"
         ));
         app.focus = Focus::Tools;
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)).as_slice(),
-            [Effect::AttachSsh { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm, .. }] if vm == "rust"
         ));
         assert!(matches!(
             app.handle_key(key(KeyCode::Char('S'))).as_slice(),

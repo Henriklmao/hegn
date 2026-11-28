@@ -658,7 +658,7 @@ mod tests {
 
         assert!(matches!(
             app.handle_action(ActionId::StartVm).as_slice(),
-            [Effect::AttachSsh { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm, .. }] if vm == "rust"
         ));
         assert!(matches!(
             app.handle_action(ActionId::StopVm).as_slice(),

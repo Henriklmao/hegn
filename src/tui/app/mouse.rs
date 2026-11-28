@@ -657,7 +657,7 @@ mod tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::AttachSsh { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm, .. }] if vm == "rust"
         ));
     }
 

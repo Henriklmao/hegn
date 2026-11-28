@@ -553,7 +553,7 @@ mod tests {
         let effects = app.open_selected();
         assert!(matches!(
             effects.as_slice(),
-            [Effect::AttachSsh { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm, .. }] if vm == "rust"
         ));
         assert_eq!(app.screen, Screen::Project);
         assert_ne!(app.vm.state, VmUiState::Starting);
