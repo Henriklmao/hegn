@@ -840,7 +840,7 @@ fn missing_ssh_fields(vm: &str) -> String {
 }
 
 fn ssh_record_hint(vm: &str) -> String {
-    format!("run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach {vm} --serial'")
+    format!("run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach --vm {vm} --serial'")
 }
 
 /// Guest session context forwarded over SSH.
@@ -948,7 +948,7 @@ pub(crate) fn ssh_failure_context(
 pub(crate) fn ssh_ready_context(vm: &str, result: std::result::Result<(), SshError>) -> Result<()> {
     result.with_context(|| {
         format!(
-            "VM '{vm}' is running, but SSH is not ready. Try 'hegn attach {vm} --serial', or run \
+            "VM '{vm}' is running, but SSH is not ready. Try 'hegn attach --vm {vm} --serial', or run \
              'hegn vm apply {vm}' and restart the VM."
         )
     })
@@ -1307,14 +1307,14 @@ mod tests {
         let err = endpoint_error(&record, &vm, &config);
         assert!(err.contains("control slot 0"), "{err}");
         assert!(err.contains("10.214.0.2"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
 
         record.guest_ip = Some(std::net::Ipv4Addr::new(10, 214, 0, 2));
         record.ssh_user = Some("ubuntu".into());
         let err = endpoint_error(&record, &vm, &config);
         assert!(err.contains("selects 'root'"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
 
         record.ssh_user = Some("nobody".into());
@@ -1334,7 +1334,7 @@ mod tests {
         record.ssh_user = Some("root".into());
         let err = endpoint_error(&record, &vm_without_slot, &config);
         assert!(err.contains("network_index is unset"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
     }
 
@@ -1431,7 +1431,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("SSH is not ready"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
     }
 }
