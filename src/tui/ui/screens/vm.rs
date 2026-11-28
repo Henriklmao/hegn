@@ -156,7 +156,12 @@ where
     if area.height == 0 || area.width == 0 {
         return Vec::new();
     }
-    let hint_rows = u16::from(area.height >= MIN_HINT_HEIGHT);
+    let section_hints = if section.focus() == app.focus {
+        hints(section)
+    } else {
+        Vec::new()
+    };
+    let hint_rows = u16::from(!section_hints.is_empty() && area.height >= MIN_HINT_HEIGHT);
     let content = Rect {
         height: area.height.saturating_sub(hint_rows),
         ..area
@@ -170,7 +175,7 @@ where
             height: 1,
         };
         hits.hints
-            .extend(hint_bar(frame, chip_area, &hints(section), app.hovered));
+            .extend(hint_bar(frame, chip_area, &section_hints, app.hovered));
     }
     rows
 }
@@ -209,6 +214,7 @@ mod tests {
         app.vms = vec![summary(&app)];
         app.open_vm_screen("rust".into());
         assert_eq!(app.screen, Screen::Vm);
+        app.focus = Focus::Tools;
 
         let (text, hits) = render(&app);
         for needle in [
@@ -236,7 +242,33 @@ mod tests {
         app.focus = Focus::Tools;
         let (text, hits) = render(&app);
         assert!(text.contains("<Enter> shell"), "{text}");
+        assert!(text.contains("<s> start"), "{text}");
         assert!(text.contains("<A> apply"), "{text}");
         assert!(hits.hints.iter().any(|h| h.action == ActionId::ApplyVm));
+    }
+
+    #[test]
+    fn only_the_active_section_renders_hints() {
+        let (_dir, mut app) = app();
+        app.vms = vec![summary(&app)];
+        app.open_vm_screen("rust".into());
+        app.focus = Focus::Snapshots;
+        let (text, hits) = render(&app);
+        assert!(
+            text.contains("<Enter> restore"),
+            "missing snapshot hints:\n{text}"
+        );
+        assert!(
+            !text.contains("<s> start"),
+            "Tools hints leaked while Snapshots is focused:\n{text}"
+        );
+        assert!(
+            !hits.hints.iter().any(|h| h.action == ActionId::StartVm),
+            "inactive sections must not register hint hits"
+        );
+        assert!(
+            hits.hints.iter().any(|h| h.action == ActionId::Restore),
+            "the active section carries its hint hits"
+        );
     }
 }
