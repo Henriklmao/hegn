@@ -31,13 +31,18 @@ impl App {
     pub(super) fn enter_project(&mut self, path: PathBuf) {
         self.project_meta = project::read_meta(&path);
         self.vm_open = None;
-        self.open_project = Some(path);
+        self.open_project = Some(path.clone());
         self.screen = Screen::Project;
         self.project_view = ProjectView::Split;
         self.terminal_focus = false;
         self.focus = Focus::Vm;
         self.terminal_mode = TerminalMode::Normal;
         self.refresh_project_entries();
+        if let Some(vm) = self.project_vm_name(&path).map(str::to_string) {
+            self.refresh_vm_members_for(&vm);
+        } else {
+            self.clear_vm_members();
+        }
         self.refresh_vm_filter();
         self.refresh_snapshots();
     }
@@ -360,11 +365,21 @@ impl App {
         }
     }
 
-    fn open_project_path(&mut self, path: PathBuf) {
-        let project = Project::load(path.clone());
-        if !self.projects.iter().any(|candidate| candidate.path == path) {
-            self.projects.push(project);
-        }
+    /// Open a project by path, reusing the picker entry when `path` is an
+    /// alias of a project that is already listed.
+    pub(super) fn open_project_path(&mut self, path: PathBuf) {
+        let existing = self
+            .projects
+            .iter()
+            .find(|candidate| crate::vm::same_project(&candidate.path, &path))
+            .map(|candidate| candidate.path.clone());
+        let path = match existing {
+            Some(path) => path,
+            None => {
+                self.projects.push(Project::load(path.clone()));
+                path
+            }
+        };
         let _ = self.store.touch(&path);
         self.enter_project(path);
     }
@@ -567,5 +582,38 @@ mod tests {
         let effects = app.open_selected();
         assert!(effects.is_empty());
         assert!(matches!(app.modal, Some(Modal::AssignProject(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opening_a_member_path_reuses_the_picker_alias_project() {
+        let AliasFixture {
+            dir: _dir,
+            mut app,
+            alias,
+            canonical,
+        } = symlink_alias_app();
+
+        app.open_project_path(canonical.clone());
+
+        assert_eq!(
+            app.projects.len(),
+            1,
+            "an equivalent project must not be pushed again"
+        );
+        assert_eq!(app.projects[0].name, "display-tui");
+        assert_eq!(app.projects[0].path, alias);
+        assert_eq!(app.open_project.as_deref(), Some(alias.as_path()));
+        assert_eq!(
+            app.active_project().map(|project| project.name.as_str()),
+            Some("display-tui")
+        );
+        assert_eq!(app.project_vm_name(&alias).as_deref(), Some("main"));
+        assert_eq!(
+            app.vm_members.len(),
+            1,
+            "entering an assigned project loads its sibling members"
+        );
+        assert_eq!(app.vm_members[0].name, "disp");
     }
 }
