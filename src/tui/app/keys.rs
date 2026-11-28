@@ -1057,7 +1057,7 @@ impl App {
         }]
     }
 
-    fn submit_assign_project(&mut self, form: AssignProjectForm) -> Vec<Effect> {
+    pub(super) fn submit_assign_project(&mut self, form: AssignProjectForm) -> Vec<Effect> {
         let Some(candidate) = form.selected().map(str::to_string) else {
             let mut form = form;
             form.error = Some("no candidate to assign".into());

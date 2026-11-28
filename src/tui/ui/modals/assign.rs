@@ -6,7 +6,7 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 
-use crate::tui::app::{ActionId, App, AssignProjectForm, DetachProjectModal};
+use crate::tui::app::{ActionId, App, AssignProjectForm, DetachProjectModal, RowHit};
 
 use super::super::ModalHits;
 use super::super::theme::{CYAN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
@@ -71,6 +71,36 @@ pub(crate) fn render_assign_project(
         )));
     }
     frame.render_widget(Paragraph::new(lines), chunks[0]);
+    let mut rows = Vec::new();
+    for index in 0..form.candidates.len() {
+        let body_row = 2 + index;
+        if body_row >= chunks[0].height as usize {
+            break;
+        }
+        rows.push(RowHit {
+            rect: Rect {
+                x: chunks[0].x,
+                y: chunks[0].y + body_row as u16,
+                width: chunks[0].width,
+                height: 1,
+            },
+            index,
+        });
+    }
+    // The heading and a blank line precede the candidates. An empty list adds
+    // its own "no candidates" line before the blank and the read-only row.
+    let read_only_row = 2 + form.candidates.len() + usize::from(form.candidates.is_empty()) + 1;
+    if read_only_row < chunks[0].height as usize {
+        rows.push(RowHit {
+            rect: Rect {
+                x: chunks[0].x,
+                y: chunks[0].y + read_only_row as u16,
+                width: chunks[0].width,
+                height: 1,
+            },
+            index: form.candidates.len(),
+        });
+    }
     let footer = hint_line(
         frame,
         app,
@@ -92,7 +122,11 @@ pub(crate) fn render_assign_project(
             Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
     );
-    ModalHits::buttons(footer)
+    ModalHits {
+        footer,
+        rows,
+        ..ModalHits::default()
+    }
 }
 
 pub(crate) fn render_detach_project(
@@ -151,6 +185,20 @@ mod tests {
             hits.footer
                 .iter()
                 .any(|h| h.action == ActionId::SubmitAssign)
+        );
+        assert_eq!(
+            hits.rows.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "both candidates and the read-only row are clickable"
+        );
+        assert_eq!(
+            hits.rows[2].rect.y,
+            hits.rows[1].rect.y + 2,
+            "the read-only row sits after the blank separator"
+        );
+        assert_eq!(
+            hits.rows[2].index, 2,
+            "the read-only row uses the candidate count as its index"
         );
     }
 
