@@ -128,6 +128,8 @@ hegn project unassign ~/code/cli
   `hegn vm apply`.
 - Worktrees inherit their parent's VM and cannot be assigned or unassigned
   independently.
+- Deleting a VM detaches all of its assigned projects in one step. The TUI asks
+  once and never prompts per project; the CLI line is `hegn vm delete <vm>`.
 - A project assigned while the VM runs stays unmounted until the next start.
   Attach still works and prints a warning.
 

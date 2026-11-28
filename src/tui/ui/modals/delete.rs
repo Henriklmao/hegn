@@ -20,20 +20,31 @@ pub(crate) fn render_delete_vm(
     area: Rect,
 ) -> ModalHits {
     let (body, color, buttons): (String, Color, &[Hint<'_>]) = match modal.stage {
-        DeleteVmStage::Confirm => (
-            format!(
-                "Delete VM '{}'?\n\nHarness: {}\nMembers: {}\n\nThe VM is stopped first. \
-                 External projects are unassigned, never deleted.",
-                modal.vm.name,
-                modal.vm.harness.label(),
-                modal.members
-            ),
-            YELLOW,
-            &[
-                Hint::new("y", "Continue", ActionId::Confirm, "hegn --help"),
-                Hint::new("n", "Cancel", ActionId::Cancel, "hegn --help"),
-            ],
-        ),
+        DeleteVmStage::Confirm => {
+            let detach = match modal.members {
+                0 => "No projects are assigned to it.".to_string(),
+                1 => "Its assigned project is detached in this step; files are never deleted."
+                    .to_string(),
+                members => format!(
+                    "All {members} assigned projects are detached in this step; files are never deleted."
+                ),
+            };
+            (
+                format!(
+                    "Delete VM '{}'?\n\nHarness: {}\nMembers: {}\n\n{}\n\
+                     The VM is stopped first.",
+                    modal.vm.name,
+                    modal.vm.harness.label(),
+                    modal.members,
+                    detach
+                ),
+                YELLOW,
+                &[
+                    Hint::new("y", "Continue", ActionId::Confirm, "hegn --help"),
+                    Hint::new("n", "Cancel", ActionId::Cancel, "hegn --help"),
+                ],
+            )
+        }
         DeleteVmStage::Files => (
             format!(
                 "Also delete the VM directory and its managed workspaces?\n\n{}\n\n\
@@ -232,9 +243,10 @@ mod tests {
         assert!(text.contains("delete VM"), "{text}");
         assert!(text.contains("Delete VM 'build'"), "{text}");
         assert!(
-            text.contains("External projects are unassigned, never deleted"),
+            text.contains("All 2 assigned projects are detached in this step"),
             "{text}"
         );
+        assert!(text.contains("files are never deleted"), "{text}");
         assert!(text.contains("<y> Continue"), "{text}");
         assert!(text.contains("<n> Cancel"), "{text}");
         assert!(
