@@ -422,6 +422,7 @@ impl App {
             }
             ActionId::Filter => {
                 if self.screen == Screen::Dashboard {
+                    self.focus = Focus::Projects;
                     self.searching = true;
                 }
                 Vec::new()

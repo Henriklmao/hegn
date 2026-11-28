@@ -75,6 +75,7 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('/') => {
+                self.focus = Focus::Projects;
                 self.searching = true;
                 Vec::new()
             }
@@ -1192,8 +1193,10 @@ mod tests {
     fn search_mode_edits_filter_and_escape_leaves_it() {
         let (_dir, mut app) = test_app();
         app.set_projects(vec![fake_project("alpha"), fake_project("beta")]);
+        app.focus = Focus::Vms;
         app.handle_key(key(KeyCode::Char('/')));
         assert!(app.searching);
+        assert_eq!(app.focus, Focus::Projects);
         app.handle_key(key(KeyCode::Char('b')));
         assert_eq!(app.query, "b");
         assert_eq!(app.selected_project().unwrap().name, "beta");

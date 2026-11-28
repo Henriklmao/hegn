@@ -423,6 +423,7 @@ mod tests {
     #[test]
     fn dashboard_filter_field_is_clickable() {
         let (_dir, mut app) = app();
+        app.focus = Focus::Vms;
         let (_, hits) = render(&app);
         let field = hits
             .hints
@@ -438,6 +439,7 @@ mod tests {
             modifiers: crossterm::event::KeyModifiers::NONE,
         });
         assert!(app.searching, "clicking the filter line starts the search");
+        assert_eq!(app.focus, Focus::Projects, "filtering targets the projects");
     }
 
     #[test]
