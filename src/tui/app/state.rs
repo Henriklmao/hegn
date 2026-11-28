@@ -214,6 +214,18 @@ impl App {
             })
     }
 
+    /// Picker name of the project that aliases `path`, when one exists.
+    ///
+    /// Registry entries keep the canonical name while the picker may list the
+    /// same directory under a differently named symlink; use this for display
+    /// only and keep the registry entry for assignment and security decisions.
+    pub fn project_alias(&self, path: &std::path::Path) -> Option<&str> {
+        self.projects
+            .iter()
+            .find(|project| crate::vm::same_project(&project.path, path))
+            .map(|project| project.name.as_str())
+    }
+
     /// Name of the VM a project is assigned to.
     pub fn project_vm_name(&self, path: &std::path::Path) -> Option<&str> {
         self.project_entry(path)
@@ -343,14 +355,18 @@ impl App {
     /// Load the member list of [`App::vm_open`].
     pub fn refresh_vm_members(&mut self) {
         let Some(vm) = self.vm_open.clone() else {
-            self.vm_members.clear();
-            self.vm_member_selected = 0;
+            self.clear_vm_members();
             return;
         };
+        self.refresh_vm_members_for(&vm);
+    }
+
+    /// Load the member list of `vm` without opening its screen.
+    pub(super) fn refresh_vm_members_for(&mut self, vm: &str) {
         self.vm_members = ProjectRegistry::load(&self.config.state_dir)
             .map(|registry| {
                 registry
-                    .members(&vm)
+                    .members(vm)
                     .into_iter()
                     .cloned()
                     .collect::<Vec<_>>()
@@ -359,6 +375,12 @@ impl App {
         if self.vm_member_selected >= self.vm_members.len() {
             self.vm_member_selected = self.vm_members.len().saturating_sub(1);
         }
+    }
+
+    /// Drop a member list whose project is not assigned to a VM.
+    pub(super) fn clear_vm_members(&mut self) {
+        self.vm_members.clear();
+        self.vm_member_selected = 0;
     }
 
     /// Rebuild the VM-scoped snapshot list.
@@ -418,10 +440,18 @@ impl App {
     }
 
     /// Project shown on the project screen, frozen when it was entered.
+    ///
+    /// The picker (symlink alias) and the registry (canonical path) may name
+    /// the same directory differently, so every stage compares paths through
+    /// [`crate::vm::same_project`].
     pub fn active_project(&self) -> Option<&Project> {
         match &self.open_project {
             Some(path) => {
-                if let Some(project) = self.projects.iter().find(|project| &project.path == path) {
+                if let Some(project) = self
+                    .projects
+                    .iter()
+                    .find(|project| crate::vm::same_project(&project.path, path))
+                {
                     return Some(project);
                 }
                 // Clone consoles record their private workspace as the session
@@ -442,7 +472,7 @@ impl App {
                     })?;
                 self.projects
                     .iter()
-                    .find(|project| project.path == project_path)
+                    .find(|project| crate::vm::same_project(&project.path, &project_path))
             }
             None => self.selected_project(),
         }
@@ -1072,6 +1102,31 @@ mod tests {
         assert_eq!(app.vm.state, VmUiState::Stopped);
         assert_eq!(app.vm.backend, "cloud-hypervisor");
         assert_eq!(app.vm.vcpus, app.config.vcpus);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_project_resolves_symlink_alias_and_canonical_path() {
+        let AliasFixture {
+            dir: _dir,
+            mut app,
+            alias,
+            canonical,
+        } = symlink_alias_app();
+
+        app.open_project = Some(alias.clone());
+        let project = app.active_project().expect("alias entry resolves");
+        assert_eq!(project.name, "display-tui");
+        assert_eq!(project.path, alias);
+
+        app.open_project = Some(canonical.clone());
+        let project = app
+            .active_project()
+            .expect("canonical registry path resolves through the picker alias");
+        assert_eq!(project.name, "display-tui");
+        assert_eq!(project.path, alias);
+        assert_eq!(app.project_alias(&canonical), Some("display-tui"));
+        assert_eq!(app.project_vm_name(&alias).as_deref(), Some("main"));
     }
 
     #[test]

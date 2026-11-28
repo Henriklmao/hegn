@@ -243,3 +243,58 @@ pub(super) fn install_vms(app: &mut App, vms: Vec<VmSummary>) {
     app.vms = vms;
     app.refresh_vm_filter();
 }
+
+/// Fixture with a picker alias (`display-tui`) symlinked to a canonical
+/// directory (`disp`) that the registry assigns to VM `main` under `disp`.
+#[cfg(unix)]
+pub(super) struct AliasFixture {
+    pub(super) dir: tempfile::TempDir,
+    pub(super) app: App,
+    pub(super) alias: PathBuf,
+    pub(super) canonical: PathBuf,
+}
+
+#[cfg(unix)]
+pub(super) fn symlink_alias_app() -> AliasFixture {
+    use crate::project::{ProjectEntry, ProjectKind, ProjectRegistry};
+
+    let (dir, mut app) = test_app();
+    let canonical = dir.path().join("disp");
+    std::fs::create_dir_all(&canonical).unwrap();
+    let canonical = canonical.canonicalize().unwrap();
+    let alias = app.config.projects_root.join("display-tui");
+    std::os::unix::fs::symlink(&canonical, &alias).unwrap();
+
+    let mut registry = ProjectRegistry::load(&app.config.state_dir).unwrap();
+    registry
+        .upsert(ProjectEntry {
+            name: "disp".into(),
+            path: canonical.clone(),
+            vm: None,
+            read_only: false,
+            kind: ProjectKind::External,
+            parent: None,
+            managed: false,
+            hidden: false,
+            created_at: chrono::Utc::now(),
+        })
+        .unwrap();
+    registry.assign("disp", "main", false).unwrap();
+
+    app.refresh_project_entries();
+    app.projects = vec![Project {
+        name: "display-tui".into(),
+        path: alias.clone(),
+        git: GitSummary::default(),
+        last_opened: None,
+    }];
+    app.visible = vec![0];
+    app.selected = 0;
+
+    AliasFixture {
+        dir,
+        app,
+        alias,
+        canonical,
+    }
+}
