@@ -170,7 +170,7 @@ impl App {
     }
 
     pub(super) fn open_selected_projects_vm(&mut self) -> Vec<Effect> {
-        let Some(project) = self.selected_project().map(|project| project.path.clone()) else {
+        let Some(project) = self.active_project().map(|project| project.path.clone()) else {
             self.toast("no project selected", ToastLevel::Warn);
             return Vec::new();
         };
