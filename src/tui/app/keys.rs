@@ -149,6 +149,7 @@ impl App {
             }
             KeyCode::Char('a') => self.assign_selected_project(),
             KeyCode::Char('f') => self.fork_selected_project(),
+            KeyCode::Char('D') if self.focus == Focus::Vms => self.confirm_delete_vm(),
             KeyCode::Char('D') => self.confirm_detach_project(),
             KeyCode::Char(number @ '1'..='4') => {
                 self.focus_pane(number as u8 - b'0');
@@ -549,6 +550,26 @@ impl App {
         Vec::new()
     }
 
+    /// Drop a detached project from the member list before the background
+    /// worker reports back, so a second keypress cannot re-prompt for the same
+    /// project from a stale row.
+    pub(super) fn forget_detached_member(&mut self, project: &str) {
+        let Some(index) = self
+            .vm_members
+            .iter()
+            .position(|member| member.name == project)
+        else {
+            return;
+        };
+        self.vm_members.remove(index);
+        if index < self.vm_member_selected {
+            self.vm_member_selected -= 1;
+        }
+        if self.vm_member_selected >= self.vm_members.len() {
+            self.vm_member_selected = self.vm_members.len().saturating_sub(1);
+        }
+    }
+
     pub(super) fn handle_project_terminal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.code == KeyCode::Esc {
             match self.terminal_mode {
@@ -825,9 +846,12 @@ impl App {
                 }
             },
             Modal::DetachProject(modal) => match key.code {
-                KeyCode::Char('y') => vec![Effect::UnassignProject {
-                    project: modal.project,
-                }],
+                KeyCode::Char('y') => {
+                    self.forget_detached_member(&modal.project);
+                    vec![Effect::UnassignProject {
+                        project: modal.project,
+                    }]
+                }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Vec::new(),
                 KeyCode::Char('j') | KeyCode::Down => {
                     self.modal = Some(Modal::DetachProject(modal));
@@ -1556,6 +1580,36 @@ mod tests {
                 delete_files: true
             }] if vm == "demo"
         ));
+    }
+
+    #[test]
+    fn dashboard_vm_pane_delete_key_deletes_the_vm() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Vms;
+
+        app.handle_key(key(KeyCode::Char('D')));
+        let Some(Modal::DeleteVm(modal)) = &app.modal else {
+            panic!("the VM pane must delete the VM, not detach a project");
+        };
+        assert_eq!(modal.vm.name, "rust");
+        assert_eq!(modal.members, 1);
+    }
+
+    #[test]
+    fn dashboard_project_pane_delete_key_detaches_the_project() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Projects;
+
+        app.handle_key(key(KeyCode::Char('D')));
+        let Some(Modal::DetachProject(modal)) = &app.modal else {
+            panic!("expected a project detach confirmation");
+        };
+        assert_eq!(modal.project, "demo");
+        assert_eq!(modal.vm, "rust");
     }
 
     #[test]

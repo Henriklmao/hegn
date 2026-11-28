@@ -141,7 +141,13 @@ impl App {
             self.toast("project is not registered with hegn", ToastLevel::Warn);
             return Vec::new();
         };
-        let vm = self.project_vm_name(&project).unwrap_or("").to_string();
+        let Some(vm) = self.project_vm_name(&project).map(str::to_string) else {
+            self.toast(
+                format!("{name} is not assigned to a VM — nothing to detach"),
+                ToastLevel::Warn,
+            );
+            return Vec::new();
+        };
         self.modal = Some(Modal::DetachProject(DetachProjectModal {
             project: name,
             vm,
@@ -442,6 +448,52 @@ mod tests {
         assert!(app.input.is_empty());
         assert_eq!(log.sent(), b"ls\r");
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn detaching_an_unassigned_project_does_not_prompt() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        app.set_projects(vec![Project {
+            name: "demo".into(),
+            path: project.clone(),
+            git: GitSummary::default(),
+            last_opened: None,
+        }]);
+        assign_fake_project(&mut app, &project, "rust");
+        let mut registry = crate::project::ProjectRegistry::load(&app.config.state_dir).unwrap();
+        registry.unassign("demo").unwrap();
+        app.refresh_project_entries();
+        app.modal = None;
+
+        app.confirm_detach_project();
+        assert!(
+            app.modal.is_none(),
+            "an unassigned project has nothing to detach"
+        );
+    }
+
+    #[test]
+    fn confirming_detach_drops_the_stale_member_row() {
+        let (_dir, mut app) = test_app();
+        for name in ["one", "two"] {
+            let project = app.config.projects_root.join(name);
+            std::fs::create_dir_all(&project).unwrap();
+            assign_fake_project(&mut app, &project, "rust");
+        }
+        app.vm_members = crate::project::ProjectRegistry::load(&app.config.state_dir)
+            .unwrap()
+            .members("rust")
+            .into_iter()
+            .cloned()
+            .collect();
+        app.vm_member_selected = 1;
+
+        app.forget_detached_member("two");
+        assert_eq!(app.vm_members.len(), 1);
+        assert_eq!(app.vm_member_selected, 0);
+        assert_eq!(app.vm_members[0].name, "one");
     }
 
     #[test]
