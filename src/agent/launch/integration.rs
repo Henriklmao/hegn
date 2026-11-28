@@ -158,6 +158,9 @@ pub fn attach_shell_command(hegn: &Path, vm: &str, command: Option<&str>, bar: b
         argv.push(config.to_string_lossy().into_owned());
     }
     argv.push("attach".into());
+    // The first positional of `hegn attach` is a project name. Target the VM
+    // explicitly so a VM that is not also a registered project still resolves.
+    argv.push("--vm".into());
     argv.push(vm.to_string());
     if let Some(command) = command {
         argv.push("--command".into());
@@ -299,9 +302,16 @@ mod tests {
             false,
         );
         assert!(command.contains("'/usr/bin/hegn'") || command.contains("/usr/bin/hegn"));
+        assert!(command.contains(" attach --vm demo"), "{command}");
         assert!(command.contains("--no-bar"));
         assert!(command.contains("opencode --model"));
         assert!(command.contains(r#"'\''"#));
+    }
+
+    #[test]
+    fn attach_shell_command_targets_the_vm_flag() {
+        let command = attach_shell_command(Path::new("/usr/bin/hegn"), "main", None, true);
+        assert_eq!(command, "/usr/bin/hegn attach --vm main");
     }
 
     #[test]
@@ -331,6 +341,7 @@ mod tests {
             true,
         );
         assert!(command.contains("'demo;reboot'"), "{command}");
+        assert!(command.contains("--vm 'demo;reboot'"), "{command}");
         assert!(command.contains("'$(rm -rf /)'"), "{command}");
         assert!(!command.contains("--no-bar"));
     }
@@ -440,10 +451,14 @@ mod tests {
         .unwrap();
         std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let err =
-            spawn_herdr_tab_with(&program, "hegn attach demo", Path::new("/tmp"), "hegn-demo")
-                .unwrap_err()
-                .to_string();
+        let err = spawn_herdr_tab_with(
+            &program,
+            "hegn attach --vm demo",
+            Path::new("/tmp"),
+            "hegn-demo",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("pane run failed"), "{err}");
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("tab create"), "{calls}");
