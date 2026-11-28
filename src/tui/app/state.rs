@@ -2,6 +2,7 @@
 //! periodic poll.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::Path;
 use std::time::Instant;
 
 use crate::config::Config;
@@ -345,11 +346,15 @@ impl App {
             self.toast(format!("unknown VM {name}"), ToastLevel::Warn);
             return Vec::new();
         }
+        let preferred = self.active_project().map(|project| project.path.clone());
         self.vm_open = Some(name);
         self.screen = Screen::Vm;
         self.focus = Focus::Projects;
         self.terminal_focus = false;
         self.refresh_vm_members();
+        if let Some(path) = preferred {
+            self.select_vm_member(&path);
+        }
         self.refresh_vm_snapshots();
         Vec::new()
     }
@@ -365,6 +370,10 @@ impl App {
 
     /// Load the member list of `vm` without opening its screen.
     pub(super) fn refresh_vm_members_for(&mut self, vm: &str) {
+        let previous = self
+            .vm_members
+            .get(self.vm_member_selected)
+            .map(|member| member.path.clone());
         self.vm_members = ProjectRegistry::load(&self.config.state_dir)
             .map(|registry| {
                 registry
@@ -374,8 +383,22 @@ impl App {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if let Some(path) = previous {
+            self.select_vm_member(&path);
+        }
         if self.vm_member_selected >= self.vm_members.len() {
             self.vm_member_selected = self.vm_members.len().saturating_sub(1);
+        }
+    }
+
+    /// Select the member row whose project path matches `path`.
+    pub(super) fn select_vm_member(&mut self, path: &Path) {
+        if let Some(index) = self
+            .vm_members
+            .iter()
+            .position(|member| crate::vm::same_project(&member.path, path))
+        {
+            self.vm_member_selected = index;
         }
     }
 
@@ -929,6 +952,60 @@ mod tests {
         app.refresh_vm_filter();
         assert_eq!(app.vm_visible.len(), 1);
         assert_eq!(app.selected_vm().unwrap().name, "other");
+    }
+
+    #[test]
+    fn vm_screen_selects_the_active_member_not_the_first_sorted_row() {
+        let (_dir, mut app) = test_app();
+        let disp = app.config.projects_root.join("disp");
+        let hegn = app.config.projects_root.join("hegn-tui");
+        std::fs::create_dir_all(&disp).unwrap();
+        std::fs::create_dir_all(&hegn).unwrap();
+        assign_fake_project(&mut app, &disp, "main");
+        assign_fake_project(&mut app, &hegn, "main");
+        app.vms = vec![fake_vm(&app, "main", hegn.clone())];
+        app.set_projects(vec![
+            Project {
+                name: "disp".into(),
+                path: disp.clone(),
+                git: GitSummary::default(),
+                last_opened: None,
+            },
+            Project {
+                name: "hegn-tui".into(),
+                path: hegn.clone(),
+                git: GitSummary::default(),
+                last_opened: None,
+            },
+        ]);
+
+        app.selected = app
+            .visible
+            .iter()
+            .position(|&index| app.projects[index].path == hegn)
+            .unwrap();
+        app.open_vm_screen("main".into());
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &hegn),
+            "selected {} instead of {}",
+            selected.path.display(),
+            hegn.display()
+        );
+
+        app.refresh_vm_members();
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &hegn),
+            "a refresh must preserve the selected member"
+        );
+
+        app.enter_project(disp.clone());
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &disp),
+            "entering a project must select its member row"
+        );
     }
 
     #[test]

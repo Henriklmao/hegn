@@ -40,6 +40,7 @@ impl App {
         self.refresh_project_entries();
         if let Some(vm) = self.project_vm_name(&path).map(str::to_string) {
             self.refresh_vm_members_for(&vm);
+            self.select_vm_member(&path);
         } else {
             self.clear_vm_members();
         }
