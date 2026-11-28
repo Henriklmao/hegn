@@ -1010,7 +1010,7 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Git checkpoint | `c` in the git section or palette | `hegn project checkpoint` |
 | Launch agent/command | `L` (uses project settings) | `hegn launch`, `hegn open --command` |
 | Launch in tmux/herdr | Project settings from the palette → `r`; plain attach opens a tab/window in herdr/tmux | `hegn launch --integration tmux\|herdr` |
-| Project settings | `P` or palette → Project settings (`hegn.toml`) | edit `hegn.toml` |
+| Project settings | `P` or palette → Project settings (`hegn.toml` + read-only export flag) | edit `hegn.toml`; `hegn project assign --read-only` |
 | Doctor | `!` or palette → Run doctor + automatic on first launch/failure | `hegn doctor` |
 | Automatic setup | doctor modal `s` (confirmed) | `hegn doctor --fix` (also repairs root-owned state) |
 | Image download | palette or doctor modal `d` | `hegn images download` |

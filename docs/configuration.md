@@ -281,7 +281,9 @@ auto_start = true
 ```
 
 It cannot change membership, read-only status, resources or the tool profile.
-Those live in the private registry and `vm.toml`.
+Those live in the private registry and `vm.toml`. The `P` editor shows the
+registry’s read-only export flag as a fourth row and writes it back to the
+registry when you save; `hegn.toml` itself never carries that flag.
 
 v1 project files that contain `harness`, `packages` or `template` still parse,
 but those keys are ignored for control. Move harness and package choices to the
@@ -334,8 +336,10 @@ on the schema, so you do not have to edit the file by hand.
 Rows are grouped by runtime, storage, sharing, network and security, tools,
 directories and packages. The VM editor also shows read-only rows for its
 resources, rootfs and TAP slot (`network_index`, valid in every network mode)
-and an `ssh_user` choice row (`root`/`hegn`/`ubuntu`). The project editor only
-edits `launch`, `integration` and `auto_start`.
+and an `ssh_user` choice row (`root`/`hegn`/`ubuntu`). The project editor
+edits `launch`, `integration` and `auto_start` in `hegn.toml`, plus the
+registry’s read-only export flag. Read-only is editable only for projects
+assigned to a VM; worktrees inherit their parent’s flag.
 
 `ssh_user = "root"` together with `guest_credential_hardening = true` is
 rejected when you save. Change the VM's `ssh_user` or clear the global hardening

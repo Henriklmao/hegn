@@ -183,7 +183,8 @@ integration = "herdr"
 auto_start = true
 ```
 
-Project settings (`P`, also in the action palette) edit the same three values. Use `←`/`→` to cycle a
+Project settings (`P`, also in the action palette) edit the same three values
+plus the registry’s read-only export flag. Use `←`/`→` to cycle a
 value and `↑`/`↓` to select a row. `Enter` saves, and `r` saves and launches the
 command right away. Choose `tmux` or `herdr` here to open an agent in a terminal
 multiplexer. `auto` keeps the default that depends on the host. Harness and
