@@ -588,6 +588,34 @@ impl App {
         };
     }
 
+    /// Move focus one pane/section backwards, mirroring [`Self::focus_next`].
+    pub fn focus_prev(&mut self) {
+        if self.screen == Screen::Dashboard {
+            self.focus = match self.focus {
+                Focus::Projects => Focus::Preview,
+                Focus::Vms => Focus::Projects,
+                Focus::Details => Focus::Vms,
+                _ => Focus::Details,
+            };
+            return;
+        }
+        if self.screen == Screen::Vm {
+            self.focus = match self.focus {
+                Focus::Projects => Focus::Health,
+                Focus::Snapshots => Focus::Projects,
+                Focus::Tools => Focus::Snapshots,
+                _ => Focus::Tools,
+            };
+            return;
+        }
+        self.focus = match self.focus {
+            Focus::Snapshots => Focus::Vm,
+            Focus::Health => Focus::Snapshots,
+            Focus::Git => Focus::Health,
+            _ => Focus::Git,
+        };
+    }
+
     pub fn select_next(&mut self, delta: isize) {
         match self.focus {
             Focus::Projects => {
