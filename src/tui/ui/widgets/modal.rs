@@ -7,7 +7,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
-use crate::tui::app::{App, FooterHit};
+use crate::tui::app::{App, FooterHit, RowHit};
 
 use super::super::text::{fit_line, truncate};
 use super::super::theme::{ACCENT, CYAN, MUTED, ON_ACCENT, TEXT, centered};
@@ -109,6 +109,42 @@ pub fn chrome(frame: &mut Frame, area: Rect, c: &Chrome<'_>) -> Rect {
 /// line directly underneath. Returns the field/hint rectangle for tests and
 /// future click handling.
 pub fn field(
+    frame: &mut Frame,
+    inner: Rect,
+    row: u16,
+    label: &str,
+    value: &str,
+    focused: bool,
+    hint: &str,
+) -> Rect {
+    // No click handler: callers that need one use [`field_hit`] instead.
+    let (rect, _) = field_hit(frame, inner, row, label, value, focused, hint, 0);
+    rect
+}
+
+/// Draw a labelled field like [`field`] and also return its clickable row, so
+/// forms can register mouse hits without recomputing the geometry.
+// Eight arguments mirror [`field`] plus the row index the caller wants back.
+#[allow(clippy::too_many_arguments)]
+pub fn field_hit(
+    frame: &mut Frame,
+    inner: Rect,
+    row: u16,
+    label: &str,
+    value: &str,
+    focused: bool,
+    hint: &str,
+    index: usize,
+) -> (Rect, RowHit) {
+    let rect = draw_field(frame, inner, row, label, value, focused, hint);
+    let hit = RowHit {
+        rect: Rect { height: 1, ..rect },
+        index,
+    };
+    (rect, hit)
+}
+
+fn draw_field(
     frame: &mut Frame,
     inner: Rect,
     row: u16,

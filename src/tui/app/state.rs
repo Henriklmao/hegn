@@ -91,6 +91,8 @@ impl App {
             config_rows: Vec::new(),
             config_steppers: Vec::new(),
             config_tabs: Vec::new(),
+            modal_fields: Vec::new(),
+            modal_rows: Vec::new(),
             config_hover: None,
             hovered: None,
             modal_scroll: None,

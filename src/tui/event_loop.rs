@@ -65,6 +65,8 @@ pub(super) fn run_loop(
         app.config_rows = hits.config;
         app.config_steppers = hits.config_steppers;
         app.config_tabs = hits.config_tabs;
+        app.modal_fields = hits.fields;
+        app.modal_rows = hits.rows;
         app.modal_scroll = hits.modal_scroll;
 
         let timeout = TICK.saturating_sub(last_tick.elapsed());

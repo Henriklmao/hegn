@@ -49,6 +49,10 @@ pub struct UiHits {
     pub config: Vec<RowHit>,
     pub config_steppers: Vec<ConfigStepHit>,
     pub config_tabs: Vec<ConfigTabHit>,
+    /// Clickable input rows inside the open modal.
+    pub fields: Vec<RowHit>,
+    /// Clickable suggestion/choice rows inside the open modal.
+    pub rows: Vec<RowHit>,
     /// Scrollbar track of the open modal, when its body overflows.
     pub modal_scroll: Option<ScrollHit>,
 }
@@ -59,6 +63,10 @@ pub(crate) struct ModalHits {
     pub(crate) config: Vec<RowHit>,
     pub(crate) config_steppers: Vec<ConfigStepHit>,
     pub(crate) config_tabs: Vec<ConfigTabHit>,
+    /// Input rows, with `index` into the modal form's field list.
+    pub(crate) fields: Vec<RowHit>,
+    /// Suggestion rows, with `index` into the modal form's suggestion list.
+    pub(crate) rows: Vec<RowHit>,
     pub(crate) scroll: Option<ScrollHit>,
 }
 
@@ -96,6 +104,8 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
     let mut config = Vec::new();
     let mut config_steppers = Vec::new();
     let mut config_tabs = Vec::new();
+    let mut modal_fields = Vec::new();
+    let mut modal_rows = Vec::new();
     let mut modal_scroll = None;
     if let Some(modal) = &app.modal {
         let modal_hits = modals::render_modal(frame, app, modal, area);
@@ -103,6 +113,8 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
         config = modal_hits.config;
         config_steppers = modal_hits.config_steppers;
         config_tabs = modal_hits.config_tabs;
+        modal_fields = modal_hits.fields;
+        modal_rows = modal_hits.rows;
         modal_scroll = modal_hits.scroll;
     }
     toast::render_toast(frame, app, chunks[1]);
@@ -122,6 +134,8 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
         config,
         config_steppers,
         config_tabs,
+        fields: modal_fields,
+        rows: modal_rows,
         modal_scroll,
     }
 }

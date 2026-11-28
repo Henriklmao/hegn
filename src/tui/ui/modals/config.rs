@@ -237,6 +237,8 @@ pub(crate) fn render_config_form(
         config: config_hits,
         config_steppers: steppers,
         config_tabs,
+        fields: Vec::new(),
+        rows: Vec::new(),
         scroll: pane.hit,
     }
 }

@@ -1390,6 +1390,10 @@ pub struct App {
     pub config_rows: Vec<RowHit>,
     pub config_steppers: Vec<ConfigStepHit>,
     pub config_tabs: Vec<ConfigTabHit>,
+    /// Clickable input rows inside the open modal.
+    pub modal_fields: Vec<RowHit>,
+    /// Clickable suggestion/choice rows inside the open modal.
+    pub modal_rows: Vec<RowHit>,
     /// Settings row under the mouse pointer.
     pub config_hover: Option<usize>,
     /// Footer button under the mouse pointer, for the inverted hover style.
