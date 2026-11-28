@@ -70,15 +70,6 @@ pub(crate) struct ModalHits {
     pub(crate) scroll: Option<ScrollHit>,
 }
 
-impl ModalHits {
-    pub(crate) fn buttons(footer: Vec<FooterHit>) -> Self {
-        Self {
-            footer,
-            ..Self::default()
-        }
-    }
-}
-
 pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
     let area = frame.area();
     frame.render_widget(Block::default().style(Style::default()), area);

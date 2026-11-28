@@ -92,9 +92,7 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
             }
         }
         Modal::AddProject(form) => add_project::render_add_project(frame, app, form, area),
-        Modal::CloneReport(modal) => {
-            ModalHits::buttons(add_project::render_clone_report(frame, app, modal, area))
-        }
+        Modal::CloneReport(modal) => add_project::render_clone_report(frame, app, modal, area),
         Modal::CreateVm(form) => create_vm::render_create_vm_form(frame, app, form, area),
         Modal::AssignProject(form) => assign::render_assign_project(frame, app, form, area),
         Modal::DetachProject(modal) => assign::render_detach_project(frame, app, modal, area),
