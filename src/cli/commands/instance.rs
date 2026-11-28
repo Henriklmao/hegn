@@ -438,7 +438,7 @@ mod tests {
     fn serial_is_forwarded_to_spawned_tmux_and_herdr_attaches() {
         let tmux = LaunchAction::Spawn {
             program: "tmux".into(),
-            args: vec!["new-window".into(), "hegn attach demo --no-bar".into()],
+            args: vec!["new-window".into(), "hegn attach --vm demo --no-bar".into()],
         };
         let LaunchAction::Spawn { args, .. } = forward_serial_transport(tmux, true) else {
             panic!("expected a spawn action");
@@ -447,22 +447,22 @@ mod tests {
         assert!(args.last().unwrap().contains("--no-bar"));
 
         let herdr = LaunchAction::HerdrTab {
-            command: "hegn attach demo".into(),
+            command: "hegn attach --vm demo".into(),
             cwd: std::path::PathBuf::from("/tmp/demo"),
             label: "hegn-demo".into(),
         };
         let LaunchAction::HerdrTab { command, .. } = forward_serial_transport(herdr, true) else {
             panic!("expected a herdr action");
         };
-        assert_eq!(command, "hegn attach demo --serial");
+        assert_eq!(command, "hegn attach --vm demo --serial");
 
         let ssh = LaunchAction::Spawn {
             program: "tmux".into(),
-            args: vec!["new-window".into(), "hegn attach demo".into()],
+            args: vec!["new-window".into(), "hegn attach --vm demo".into()],
         };
         let LaunchAction::Spawn { args, .. } = forward_serial_transport(ssh, false) else {
             panic!("expected a spawn action");
         };
-        assert_eq!(args.last().unwrap(), "hegn attach demo");
+        assert_eq!(args.last().unwrap(), "hegn attach --vm demo");
     }
 }
