@@ -69,14 +69,13 @@ impl App {
                 }
             }
             ActionId::NextField => {
-                if matches!(
+                if let Some(Modal::AssignProject(mut form)) = self.modal.take() {
+                    form.cycle(1);
+                    self.modal = Some(Modal::AssignProject(form));
+                    Vec::new()
+                } else if matches!(
                     self.modal,
-                    Some(
-                        Modal::AddProject(_)
-                            | Modal::CreateVm(_)
-                            | Modal::ForkWorkspace(_)
-                            | Modal::AssignProject(_)
-                    )
+                    Some(Modal::AddProject(_) | Modal::CreateVm(_) | Modal::ForkWorkspace(_))
                 ) {
                     self.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
                 } else {
@@ -623,6 +622,20 @@ mod tests {
             Some(Modal::ForkWorkspace(form)) => assert_eq!(form.mode_label(), "worktree"),
             other => panic!("expected fork modal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn assign_choose_hint_cycles_the_candidate_list() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::AssignProject(AssignProjectForm::for_project(
+            "demo",
+            vec!["rust".into(), "go".into()],
+        )));
+        app.handle_action(ActionId::NextField);
+        let Some(Modal::AssignProject(form)) = &app.modal else {
+            panic!("the assign modal stays open");
+        };
+        assert_eq!(form.cursor, 1);
     }
 
     #[test]
