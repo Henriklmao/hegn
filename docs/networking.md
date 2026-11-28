@@ -250,11 +250,11 @@ The kernel log shows which rule dropped a packet:
    `known_hosts` is not overwritten automatically. `hegn vm apply` clears it and
    rotates the host keys on the next boot.
 6. `guest_ip`/`ssh_user` missing in `session.json` means the VM predates this
-   release. Use `hegn attach <vm> --serial` until `hegn vm apply <vm>` has
+   release. Use `hegn attach --vm <vm> --serial` until `hegn vm apply <vm>` has
    refreshed the record.
 7. A host firewall should not block established SSH replies; hegn accepts them
    in its own control input rule. If SSH still fails while the data network
    works, check `sudo nft list table inet hegn` for the control sets and drops.
 
-There is no automatic serial fallback. `hegn attach <vm> --serial` is always the
+There is no automatic serial fallback. `hegn attach --vm <vm> --serial` is always the
 explicit recovery path.

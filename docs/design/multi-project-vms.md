@@ -310,7 +310,7 @@ serial log is kept, exactly as today.
   succeeds with a warning; changing mounts requires
   `hegn vm apply <vm>` (restart). hegn never kills a running agent
   automatically.
-- `hegn attach <vm>` is raw and unguarded, like the serial path. `hegn open
+- `hegn attach --vm <vm>` is raw and unguarded, like the serial path. `hegn open
   <project>` waits for provisioning/SSH readiness, attaches and shows the
   project's guest path. `--command` is executed through SSH in that guest
   directory. `hegn vm shell <vm> --project <name>` starts the shell/harness
@@ -519,7 +519,7 @@ hegn project delete <project> [--keep-files|--delete-files]
 hegn projects [query]             # now shows the VM column
 
 hegn open <project> [--serial] [--command C]
-hegn attach <vm|project> [--serial] [--no-bar] [--command C]
+hegn attach [<project>] [--vm <vm>] [--serial] [--no-bar] [--command C]
 hegn launch <project> [--command C] [--integration I] [--serial] [--no-bar]
 hegn snapshot create|restore|list|delete --vm <name> ...
 hegn logs ...                     # per VM, filterable by project
@@ -590,7 +590,7 @@ The SSH attach release upgrades an existing v2 installation in place:
 4. Snapshots from before seed version 13 or the v3 fingerprint domain are not
    resumed; the next start cold boots.
 5. A VM whose `session.json` predates `guest_ip`/`ssh_user` refuses SSH attach;
-   use `hegn attach <vm> --serial` until `hegn vm apply` has refreshed it.
+   use `hegn attach --vm <vm> --serial` until `hegn vm apply` has refreshed it.
 
 v1 projects are obviously importable via:
 

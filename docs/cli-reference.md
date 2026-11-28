@@ -45,7 +45,7 @@ Run `hegn <command> --help` for the full options of each command.
 
   open PROJECT                     Boot the VM, wait for SSH, attach (default SSH)
           [--editor | --lazygit] [--no-branch] [--serial] [--no-bar] [--command C]
-  attach [VM|PROJECT] [--serial] [--no-bar] [--command C]
+  attach [PROJECT] [--vm VM] [--serial] [--no-bar] [--command C]
                                    Attach over SSH to a running VM (alias: a);
                                    --serial uses the serial console
   launch [VM|PROJECT] [--command NAME] [--integration I] [--serial] [--no-bar]
@@ -117,6 +117,9 @@ Notes:
 - `snapshot create` requires `--vm <vm>`. The value can also be a project name or
   path that resolves to its VM. `--instance` remains a hidden deprecated alias for
   `--vm` and prints a warning. Without `--vm`, `snapshot list` covers every VM.
+- `attach` takes a project as its positional selector; use `--vm <vm>` to
+  target a VM directly. `open`, `launch` and `vm shell` accept a VM or project
+  selector.
 - `attach`, `open`, `launch` and `vm shell` use SSH over the VM's control TAP by
   default. `--serial` selects the serial console instead; it is an explicit
   choice and there is no automatic fallback.

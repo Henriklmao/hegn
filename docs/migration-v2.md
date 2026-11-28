@@ -35,7 +35,7 @@ existing v2 host in this order:
    after `hegn vm apply` if you need a restorable checkpoint.
 5. **Old session records.** A VM whose `session.json` predates `guest_ip` and
    `ssh_user` refuses the default SSH attach. Use
-   `hegn attach <vm> --serial` until `hegn vm apply <vm>` has refreshed the
+   `hegn attach --vm <vm> --serial` until `hegn vm apply <vm>` has refreshed the
    record, or run `hegn vm apply` first and attach over SSH afterwards.
 
 `hegn doctor` reports an outdated network marker, missing control TAPs, missing

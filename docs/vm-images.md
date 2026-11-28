@@ -64,7 +64,7 @@ hegn configures two ways into the guest:
   public-key-only sshd drop-in, authorizes the key for `ssh_user` and
   regenerates the guest host keys on each run.
 - **The serial console** remains the boot, provisioning and recovery channel
-  (`hegn attach <vm> --serial`). The seed enables serial autologin there.
+  (`hegn attach --vm <vm> --serial`). The seed enables serial autologin there.
 
 `ssh_user` defaults to `root`, or `hegn` when
 `guest_credential_hardening = true`. Setting it to `root` together with

@@ -10,7 +10,7 @@ Cloud Hypervisor VMs. The host process never runs project work itself. Every
 shell and agent runs in a real Cloud Hypervisor guest. Interactive sessions
 attach over SSH through a per-VM control TAP by default; the serial console
 remains the boot, provisioning and recovery channel and is selected explicitly
-with `hegn attach <vm> --serial`. Multiple VMs can run at the same time; each one
+with `hegn attach --vm <vm> --serial`. Multiple VMs can run at the same time; each one
 owns its configuration, runtime directory, serial log and private root
 filesystem. A VM hosts one or more projects, each exported by its own sandboxed
 `virtiofsd`.
@@ -611,7 +611,7 @@ for `/proc/<pid>/cmdline` verification.
 
 The TUI opens the doctor modal on the first launch when automatic setup is
 available or a required check fails, and from `App::fail_start` (VM
-start/attach failure). The palette entry “Run doctor” opens it manually.
+start/attach failure). The palette entry “Run doctor” or `!` opens it manually.
 `d` triggers a background download through `Effect::DownloadImages`; `r`
 re-runs the checks. The worker streams `images::DownloadProgress` values over
 the scan channel (throttled to 256 KiB), which `App::set_download_progress`
@@ -885,39 +885,45 @@ is always one row and the scrollbar offset stays exact.
 
 The header is one line: a breadcrumb (`hegn ▸ project ▸ VM`) on the left and
 the VM state plus backend on the right. Below 60 columns the breadcrumb is
-ellipsized, below 40 columns the status disappears. The footer is one line with
-four clickable pane tabs on the left and `Space` (action palette), `?` (help)
-and `q` (quit/back) on the right. It wraps onto two rows below 70 columns and
-keeps only the three global actions below 50. There is no second hint row and no
-twelve-button bar.
+ellipsized, below 40 columns the status disappears. The footer is one line:
+the dashboard has four clickable, unnumbered pane tabs, while the project and
+VM screens keep their numbered section tabs. `Space` (action palette), `?`
+(help) and `q` (quit/back) sit on the right. It wraps onto two rows below 70
+columns and keeps only the three global actions below 50. There is no second
+hint row and no twelve-button bar.
 
-The dashboard is a 2×2 workspace: `1` projects, `2` all VMs, `3` details and
-`4` preview. The left column takes 40 % (projects `Min(8)`, VMs `Min(6)`); the
-right column uses `Length(9)` for details and `Min(6)` for the preview. Each
-pane renders its own hint chips when it has at least six rows. Enter on the VM
-pane opens the VM screen; Enter on projects/details opens the project and
-attaches. Digits focus panes everywhere.
+The dashboard is a 2×2 workspace: projects, all VMs, details and preview. Pane
+titles carry `[1]`–`[4]` badges; the footer tabs do not repeat the numbers. The
+left column takes 40 % (projects `Min(8)`, VMs `Min(6)`); the right column uses
+`Length(9)` for details and `Min(6)` for the preview. Only the focused pane
+renders hint chips, when it has at least six rows; inactive panes reserve the
+row for their body. Enter on the VM pane opens the VM screen; Enter on
+projects/details opens the project and attaches. Digits focus panes everywhere.
 
-The project screen has exactly two views. `Split` stacks the four sections on
-the left at 45 % and puts the terminal on the right. `Focus` makes the focused
-section large, collapses the siblings to one-line headers and reduces the
-terminal to a one-line strip. `i` focuses the terminal in normal mode and `Esc`
-returns to the sections or, from Split, to the dashboard. `q` on a project or VM
-screen always returns to the dashboard. The VM screen keeps its 2×2 grid
-(`1` projects, `2` snapshots, `3` tools, `4` health); the tools pane lists
-harness, configs, state, resources and provisioning preset.
+The project screen keeps the split view: the four sections are stacked on the
+left at 45 % and the terminal sits on the right. Selecting a section by number,
+click or `Tab`/`Shift-Tab` only moves focus; it does not expand the section or
+change the layout. Below 80 columns the terminal takes the full width and the
+sections are hidden. `i` focuses the terminal in normal mode and `Esc` returns
+to the sections or to the dashboard; terminal focus hides every section hint.
+`q` on a project or VM screen always returns to the dashboard. The VM screen
+keeps its 2×2 grid (`1` projects, `2` snapshots, `3` tools, `4` health); the
+tools pane lists harness, configs, state, resources and provisioning preset.
 
 `Space` opens the action palette, except in text fields and while the terminal
 is focused. The palette filters a static action list by case-insensitive
-substring; Up/Down, Enter, clicks, the wheel and Esc all work. It contains every
-former function-key and footer action, including settings, doctor, VM config,
-project config, delete, fork, detach, snapshot and image-download actions.
-Function keys no longer exist. `?` is the only help keybinding.
+substring over both labels and shortcut text; Up/Down, Enter, clicks, the wheel
+and Esc all work. It contains every former function-key and footer action,
+including settings, doctor, VM config, project config, delete, fork, detach,
+snapshot and image-download actions. `P` opens project settings from the project
+screen; `,` opens global settings and `!` the doctor on every screen. Function
+keys no longer exist. `?` is the only help keybinding.
 
 External attach is available as the palette entry “Attach
 external console”; Enter in the focused pane performs the primary action. The
 embedded terminal remains the serial relay; there are no TUI tabs and no VT
-emulator. Settings and `vm.toml`/`hegn.toml` editors open from the palette.
+emulator. Settings and `vm.toml`/`hegn.toml` editors open from the palette or
+with `,`, `e` and `P`.
 `Enter` saves and `r` saves and launches immediately, which is how the `tmux`
 and `herdr` integrations are selected without hand-editing TOML.
 
@@ -1004,8 +1010,8 @@ matters when hegn runs inside tmux and `Ctrl-B` is consumed as the tmux prefix.
 | Git checkpoint | `c` in the git section or palette | `hegn project checkpoint` |
 | Launch agent/command | `L` (uses project settings) | `hegn launch`, `hegn open --command` |
 | Launch in tmux/herdr | Project settings from the palette → `r`; plain attach opens a tab/window in herdr/tmux | `hegn launch --integration tmux\|herdr` |
-| Project settings | palette → Project settings (`hegn.toml`) | edit `hegn.toml` |
-| Doctor | palette → Run doctor + automatic on first launch/failure | `hegn doctor` |
+| Project settings | `P` or palette → Project settings (`hegn.toml`) | edit `hegn.toml` |
+| Doctor | `!` or palette → Run doctor + automatic on first launch/failure | `hegn doctor` |
 | Automatic setup | doctor modal `s` (confirmed) | `hegn doctor --fix` (also repairs root-owned state) |
 | Image download | palette or doctor modal `d` | `hegn images download` |
 | Image verification | doctor report | `hegn images verify` |
@@ -1154,7 +1160,7 @@ python3 scripts/update_vm_images.py --arch x86_64 --check
   `virtiofsd` and the autosave worker; logs and workspaces remain.
 - `Ctrl-B` in a serial attach (`hegn attach --serial`/`hegn open --serial`) only
   detaches. `--no-bar` is serial-only.
-- If SSH fails, read the printed hint: `hegn attach <vm> --serial` reaches the
+- If SSH fails, read the printed hint: `hegn attach --vm <vm> --serial` reaches the
   boot/recovery console; `hegn vm apply <vm>` applies a new seed and rotates the
   guest host keys.
 

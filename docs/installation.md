@@ -149,7 +149,7 @@ setup, seed and snapshots:
 4. Snapshots from the old fingerprint domain are not resumed; the next start
    cold boots.
 5. A session record without `guest_ip`/`ssh_user` cannot use SSH attach yet; use
-   `hegn attach <vm> --serial` until `hegn vm apply` has refreshed it.
+   `hegn attach --vm <vm> --serial` until `hegn vm apply` has refreshed it.
 
 The full order and troubleshooting are in
 [Migrating to v2](migration-v2.md#upgrading-an-existing-v2-installation) and
