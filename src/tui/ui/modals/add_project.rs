@@ -13,7 +13,9 @@ use crate::tui::app::{
 
 use super::super::ModalHits;
 use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
-use super::super::widgets::{Chrome, Hint, chrome, field_hit, hint_line};
+use super::super::widgets::{
+    Chrome, Hint, chrome, field_hit, hint_line, render_scrolled, scroll_pane,
+};
 
 pub(crate) fn render_add_project(
     frame: &mut Frame,
@@ -265,7 +267,7 @@ pub(crate) fn render_clone_report(
     app: &App,
     modal: &CloneReportModal,
     area: Rect,
-) -> Vec<FooterHit> {
+) -> ModalHits {
     let inner = chrome(
         frame,
         area,
@@ -333,10 +335,9 @@ pub(crate) fn render_clone_report(
         ),
         Style::default().fg(MUTED),
     )));
-    let body = Paragraph::new(lines).scroll((modal.scroll.min(u16::MAX as usize) as u16, 0));
-    frame.render_widget(body, chunks[0]);
-
-    hint_line(
+    let pane = scroll_pane(chunks[0], lines.len(), modal.scroll);
+    render_scrolled(frame, app, &pane, lines);
+    let footer = hint_line(
         frame,
         app,
         chunks[1],
@@ -354,7 +355,12 @@ pub(crate) fn render_clone_report(
                 "hegn project clone --yes",
             ),
         ],
-    )
+    );
+    ModalHits {
+        footer,
+        scroll: pane.hit,
+        ..ModalHits::default()
+    }
 }
 
 #[cfg(test)]
@@ -569,6 +575,43 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn clone_report_wheel_scrolls_long_finding_lists() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::CloneReport(CloneReportModal {
+            name: "demo".into(),
+            path: PathBuf::from("/projects/demo"),
+            vm: None,
+            report: RepoReport {
+                findings: (0..40)
+                    .map(|index| ScanFinding {
+                        severity: Severity::Low,
+                        rule: "rule",
+                        title: format!("finding {index}"),
+                        detail: String::new(),
+                    })
+                    .collect(),
+                large_files: Vec::new(),
+            },
+            scroll: 0,
+        }));
+        let (_, hits) = render_sized(&app, 120, 24);
+        let hit = hits
+            .modal_scroll
+            .expect("a long report exposes a scrollbar");
+        app.modal_scroll = Some(hit);
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollDown,
+            column: hit.rect.x,
+            row: hit.rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        let Some(Modal::CloneReport(modal)) = &app.modal else {
+            panic!("the report stays open");
+        };
+        assert!(modal.scroll > 0, "the wheel scrolls the findings");
     }
 
     #[test]
