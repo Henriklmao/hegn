@@ -63,7 +63,8 @@ pub(crate) fn render_config_form(
     let pane = scroll_pane(body, rows.len() * row_height, offset * row_height);
     let list = pane.content;
 
-    // Page tabs. Every page is a click target; `[`/`]` cycles them.
+    // Page tabs. Every page is a click target; `[`/`]` cycles them and the
+    // leading number selects one directly.
     let mut config_tabs = Vec::new();
     let mut tab_spans = Vec::new();
     let mut tab_x = chunks[0].x;
@@ -72,7 +73,7 @@ pub(crate) fn render_config_form(
             tab_spans.push(Span::raw(" "));
             tab_x = tab_x.saturating_add(1);
         }
-        let label = format!(" {} ", page.label());
+        let label = format!(" {} {} ", index + 1, page.label());
         let width = (label.width() as u16).min(chunks[0].width.saturating_sub(tab_x - chunks[0].x));
         if width == 0 {
             break;
@@ -205,9 +206,9 @@ pub(crate) fn render_config_form(
         )
     } else {
         let pages_hint = if form.pages().len() > 1 {
-            " · [ ] page"
+            format!(" · [ ] or 1-{} page", form.pages().len())
         } else {
-            ""
+            String::new()
         };
         Span::styled(
             format!(" ↑↓ select · ←→ or click change · Enter edit/toggle{pages_hint} · Esc close"),
@@ -525,9 +526,13 @@ mod tests {
             path,
         )));
         let (text, hits) = render_sized(&app, 100, 40);
+        assert!(text.contains(" 1 General "), "{text}");
+        assert!(text.contains(" 2 Profiles "), "{text}");
+        assert!(text.contains(" 3 Local LLM "), "{text}");
         assert!(text.contains("General"), "{text}");
         assert!(text.contains("Profiles"), "{text}");
         assert!(text.contains("Local LLM"), "{text}");
+        assert!(text.contains("1-3 page"), "{text}");
         assert_eq!(hits.config_tabs.len(), 3);
         assert!(
             hits.config_tabs
@@ -634,6 +639,8 @@ mod tests {
         )));
         let (text, hits) = render(&app);
         assert!(text.contains("VM 'demo' settings"), "{text}");
+        assert!(text.contains(" 1 General "), "{text}");
+        assert!(!text.contains(" 2 Profiles"), "{text}");
         assert!(text.contains("read-only"), "{text}");
         assert!(text.contains("demo"), "{text}");
         assert!(
