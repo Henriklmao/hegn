@@ -6,11 +6,14 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 
-use crate::tui::app::{ActionId, App, HelpState, ScrollHit};
+use crate::tui::app::{ActionId, App, HelpState};
 
+use super::super::ModalHits;
 use super::super::text::{fit_line, truncate};
 use super::super::theme::{ACCENT, CYAN, MUTED, TEXT};
-use super::super::widgets::{Chrome, Hint, chrome, field, hint_line, render_scrolled, scroll_pane};
+use super::super::widgets::{
+    Chrome, Hint, chrome, field_hit, hint_line, render_scrolled, scroll_pane,
+};
 
 /// One row of the help table. `cli` is the non-interactive equivalent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,7 +197,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
         ],
     },
     HelpSection {
-        title: "VM-Screen",
+        title: "VM screen",
         rows: &[
             HelpRow {
                 keys: "1 / 2 / 3 / 4",
@@ -364,12 +367,7 @@ fn row_matches(help: &HelpState, title: &str, row: &HelpRow) -> bool {
     help.matches_fields(&[title, row.keys, row.mouse, row.action, row.cli])
 }
 
-pub(crate) fn render_help(
-    frame: &mut Frame,
-    app: &App,
-    help: &HelpState,
-    area: Rect,
-) -> (Vec<crate::tui::app::FooterHit>, Option<ScrollHit>) {
+pub(crate) fn render_help(frame: &mut Frame, app: &App, help: &HelpState, area: Rect) -> ModalHits {
     let inner = chrome(frame, area, &Chrome::new("hegn help", 72, 90));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -380,7 +378,7 @@ pub(crate) fn render_help(
         ])
         .split(inner);
 
-    field(
+    let (_, search_hit) = field_hit(
         frame,
         chunks[0],
         0,
@@ -392,6 +390,7 @@ pub(crate) fn render_help(
         } else {
             "press / to search keys, mouse, action and CLI"
         },
+        0,
     );
 
     let width = chunks[1].width as usize;
@@ -452,7 +451,12 @@ pub(crate) fn render_help(
         ]
     };
     let footer = hint_line(frame, app, chunks[2], &hints);
-    (footer, pane.hit)
+    ModalHits {
+        footer,
+        fields: vec![search_hit],
+        scroll: pane.hit,
+        ..ModalHits::default()
+    }
 }
 
 fn header_line(width: usize, hide_mouse: bool, hide_cli: bool) -> Line<'static> {
@@ -518,6 +522,11 @@ mod tests {
             "no duplicate Projects section"
         );
         assert!(!text.contains("Project\n"), "no duplicate Project section");
+        assert!(text.contains("VM screen"), "{text}");
+        assert!(
+            !text.contains("VM-Screen"),
+            "the section title is English:\n{text}"
+        );
         assert!(text.contains("hegn project create"), "{text}");
         assert!(text.contains("hegn vm start"), "{text}");
         assert!(
@@ -525,6 +534,12 @@ mod tests {
                 .iter()
                 .any(|hit| hit.action == ActionId::HelpSearch)
         );
+        assert_eq!(
+            hits.fields.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0],
+            "the search field is clickable"
+        );
+        assert!(hits.fields[0].rect.width > 0);
     }
 
     #[test]

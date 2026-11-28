@@ -26,14 +26,7 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
     match modal {
         Modal::Palette(state) => palette::render_palette(frame, app, state, area),
         Modal::Config(form) => config::render_config_form(frame, app, form, area),
-        Modal::Help(help) => {
-            let (footer, scroll) = help::render_help(frame, app, help, area);
-            ModalHits {
-                footer,
-                scroll,
-                ..ModalHits::default()
-            }
-        }
+        Modal::Help(help) => help::render_help(frame, app, help, area),
         Modal::Doctor(modal) => {
             let (footer, scroll) = doctor::render_doctor(frame, app, modal, area);
             ModalHits {

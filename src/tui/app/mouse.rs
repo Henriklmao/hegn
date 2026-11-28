@@ -1106,6 +1106,31 @@ mod tests {
     }
 
     #[test]
+    fn clicking_the_help_search_field_starts_searching() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::Help(HelpState::default()));
+        app.modal_fields = vec![RowHit {
+            rect: Rect::new(10, 4, 40, 1),
+            index: 0,
+        }];
+
+        app.handle_mouse(click(12, 4));
+        assert!(
+            matches!(&app.modal, Some(Modal::Help(help)) if help.searching),
+            "clicking the search field starts typing"
+        );
+
+        if let Some(Modal::Help(help)) = &mut app.modal {
+            help.searching = false;
+        }
+        app.handle_mouse(click(12, 20));
+        assert!(
+            matches!(&app.modal, Some(Modal::Help(help)) if !help.searching),
+            "a click outside the search field stays in the modal"
+        );
+    }
+
+    #[test]
     fn mouse_scroll_moves_selection() {
         let (_dir, mut app) = test_app();
         app.set_projects(vec![fake_project("a"), fake_project("b")]);
