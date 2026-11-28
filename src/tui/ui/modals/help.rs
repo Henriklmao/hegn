@@ -254,7 +254,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
         rows: &[
             HelpRow {
                 keys: "Tab / S-Tab",
-                mouse: "click tab",
+                mouse: "click field or tab",
                 action: "Next field, tab or section",
                 cli: "—",
             },
