@@ -23,7 +23,7 @@ pub(super) fn launch_agent(
     project: std::path::PathBuf,
 ) -> Result<()> {
     let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
-    let action = match launch::action(&spec, &vm, &project, &hegn) {
+    let action = match launch::action(&spec, &vm, &project, &hegn, None) {
         Ok(action) => action,
         Err(err) => {
             app.toast(format!("launch failed: {err}"), ToastLevel::Error);
@@ -43,8 +43,15 @@ pub(super) fn launch_agent(
         LaunchAction::External { vm, command, bar } => {
             // `bar` belongs to the serial console and has no SSH equivalent.
             let _ = bar;
-            let result =
-                super::effects::attach_ssh_session(terminal, &app.config, &vm, command.as_deref());
+            let guest_path = app.project_guest_path(&project);
+            let result = super::effects::attach_ssh_session(
+                terminal,
+                &app.config,
+                &vm,
+                Some(&project),
+                guest_path.as_deref(),
+                command.as_deref(),
+            );
             // The SSH guard cleared the title; the event loop will not rewrite
             // it because its cached title is unchanged.
             let _ = super::terminal::set_title(terminal, &app.window_title());
@@ -97,15 +104,24 @@ pub(super) fn launch_agent(
 ///
 /// Used by the TUI's plain attach path when the configured integration is
 /// herdr or tmux. The TUI is not suspended.
-pub(super) fn attach_multiplexed(app: &mut App, vm: &str) -> Result<String> {
+pub(super) fn attach_multiplexed(
+    app: &mut App,
+    vm: &str,
+    project: Option<&std::path::Path>,
+) -> Result<String> {
     let registry = crate::vm::registry::VmRegistry::new(app.config.clone());
     let target = registry.store().load(vm)?;
     let summary = registry.summary(target);
-    let cwd = if summary.project.as_os_str().is_empty() {
-        app.config.projects_root.clone()
-    } else {
-        summary.project
-    };
+    let project = project.filter(|path| !path.as_os_str().is_empty());
+    let cwd = project
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| {
+            if summary.project.as_os_str().is_empty() {
+                app.config.projects_root.clone()
+            } else {
+                summary.project
+            }
+        });
     let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
     let spec = LaunchSpec {
         name: "attach".into(),
@@ -113,7 +129,7 @@ pub(super) fn attach_multiplexed(app: &mut App, vm: &str) -> Result<String> {
         integration: app.config.launch.integration,
         bar: true,
     };
-    let action = launch::action(&spec, vm, &cwd, &hegn)?;
+    let action = launch::action(&spec, vm, &cwd, &hegn, project)?;
     match action {
         LaunchAction::Spawn { program, args } => {
             let status = Command::new(&program)

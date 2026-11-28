@@ -266,7 +266,7 @@ pub(crate) fn launch_command(
         spec.command = guest_cwd_command(guest_path, original);
     }
     let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
-    let action = launch::action(&spec, &vm.name, &host_path, &hegn)?;
+    let action = launch::action(&spec, &vm.name, &host_path, &hegn, None)?;
     let action = forward_serial_transport(action, transport.is_serial());
     match action {
         LaunchAction::Embedded { command } => match transport {

@@ -20,7 +20,7 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::diagnostics::doctor::DoctorReport;
 use crate::tui::App;
-use crate::tui::app::{Effect, ToastLevel};
+use crate::tui::app::{Effect, PendingAttach, ToastLevel};
 use crate::tui::effects::handle_effects;
 use crate::tui::jobs::spawn_apply_vm;
 use crate::tui::messages::ScanMessage;
@@ -97,11 +97,14 @@ pub(super) fn run_loop(
             );
             spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
         }
-        if let Some(vm) = app.pending_attach.take() {
+        if let Some(attach) = app.pending_attach.take() {
             handle_effects(
                 terminal,
                 app,
-                vec![Effect::AttachConsole { vm }],
+                vec![Effect::AttachConsole {
+                    vm: attach.vm,
+                    project: attach.project,
+                }],
                 scan_tx,
                 runtime,
             )?;
@@ -148,9 +151,9 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                 }
             }
             Ok(ScanMessage::StartFailed(err)) => app.fail_start(err),
-            Ok(ScanMessage::SshReady { vm }) => {
+            Ok(ScanMessage::SshReady { vm, project }) => {
                 app.refresh_vms();
-                app.pending_attach = Some(vm);
+                app.pending_attach = Some(PendingAttach { vm, project });
             }
             Ok(ScanMessage::SshFailed { vm, error }) => {
                 app.refresh_vms();
@@ -534,10 +537,22 @@ mod tests {
         let (_dir, mut app) = test_app();
         let (tx, rx) = mpsc::channel();
 
-        tx.send(ScanMessage::SshReady { vm: "rust".into() })
-            .unwrap();
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(PathBuf::from("/projects/q3link")),
+        })
+        .unwrap();
         drain_scan(&mut app, &rx);
-        assert_eq!(app.pending_attach.as_deref(), Some("rust"));
+        assert_eq!(
+            app.pending_attach.as_ref().map(|attach| attach.vm.as_str()),
+            Some("rust")
+        );
+        assert_eq!(
+            app.pending_attach
+                .as_ref()
+                .and_then(|attach| attach.project.as_deref()),
+            Some(Path::new("/projects/q3link"))
+        );
 
         tx.send(ScanMessage::SshFailed {
             vm: "rust".into(),

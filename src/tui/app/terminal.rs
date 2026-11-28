@@ -62,7 +62,8 @@ impl App {
             self.toast("no VM selected", ToastLevel::Warn);
             return Vec::new();
         };
-        vec![Effect::AttachConsole { vm }]
+        let project = self.attach_project_path();
+        vec![Effect::AttachConsole { vm, project }]
     }
 
     /// Attach the VM of the open project or the VM screen.
@@ -106,7 +107,23 @@ impl App {
     pub(super) fn request_ssh_attach(&mut self, vm: String) -> Vec<Effect> {
         self.pending_launch = None;
         self.vm.note = Some(format!("preparing SSH attach to {vm}"));
-        vec![Effect::AttachSsh { vm }]
+        let project = self.attach_project_path();
+        vec![Effect::AttachSsh { vm, project }]
+    }
+
+    /// Project that an attach should start in.
+    ///
+    /// On the VM screen the selected member wins; elsewhere the open project
+    /// wins over the dashboard selection.
+    pub(super) fn attach_project_path(&self) -> Option<PathBuf> {
+        if self.screen == Screen::Vm
+            && let Some(member) = self.vm_members.get(self.vm_member_selected)
+        {
+            return Some(member.path.clone());
+        }
+        self.active_project()
+            .map(|project| project.path.clone())
+            .or_else(|| self.open_project.clone())
     }
 
     /// Start/attach one VM by name and prepare the embedded terminal.
@@ -377,7 +394,7 @@ mod tests {
         let effects = app.handle_action(ActionId::ToggleRaw);
         assert!(matches!(
             effects.as_slice(),
-            [Effect::AttachConsole { vm }] if vm == "demo"
+            [Effect::AttachConsole { vm, .. }] if vm == "demo"
         ));
     }
 

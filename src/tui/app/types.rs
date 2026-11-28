@@ -198,9 +198,11 @@ pub enum Effect {
         vm: String,
     },
     /// Boot the VM when needed, wait for SSH, then attach an external SSH
-    /// session. The embedded serial console is not touched.
+    /// session. The optional project selects the guest working directory and
+    /// session context. The embedded serial console is not touched.
     AttachSsh {
         vm: String,
+        project: Option<PathBuf>,
     },
     /// Restart a running VM so a changed config or membership takes effect.
     ApplyVm {
@@ -244,9 +246,10 @@ pub enum Effect {
         vm: String,
         project: PathBuf,
     },
-    /// Leave the TUI and attach the real serial console client.
+    /// Leave the TUI and attach the VM over SSH.
     AttachConsole {
         vm: String,
+        project: Option<PathBuf>,
     },
     /// Remove a project from the dashboard and optionally its files.
     DeleteProject {
@@ -295,6 +298,13 @@ pub struct PendingLaunch {
     pub since: Instant,
     pub provision_seen: bool,
     pub ready: bool,
+}
+
+/// An SSH attach request waiting for the VM and sshd to become ready.
+#[derive(Debug, Clone)]
+pub struct PendingAttach {
+    pub vm: String,
+    pub project: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1388,7 +1398,7 @@ pub struct App {
     /// Command waiting for the VM (and its preset) to become ready.
     pub pending_launch: Option<PendingLaunch>,
     /// VM whose SSH handshake finished; the event loop attaches it next.
-    pub pending_attach: Option<String>,
+    pub pending_attach: Option<PendingAttach>,
     /// Provisioning progress arrived before the console was attached.
     pub(super) provision_running: bool,
     /// The "preset ready" marker arrived before the console was attached.

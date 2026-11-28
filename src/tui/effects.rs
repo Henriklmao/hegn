@@ -94,6 +94,7 @@ pub(super) fn ssh_session_from_record(
     config: &crate::config::Config,
     vm: &str,
     record: &crate::vm::manager::SessionRecord,
+    project: Option<&Path>,
 ) -> Result<SshSession> {
     let vm_config = VmStore::new(config).load(vm).with_context(|| {
         format!(
@@ -111,10 +112,24 @@ pub(super) fn ssh_session_from_record(
         )
     })?;
 
-    let project = if record.project.as_os_str().is_empty() {
-        record.workspace.as_path()
-    } else {
-        record.project.as_path()
+    let project = project
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            if record.project.as_os_str().is_empty() {
+                record.workspace.as_path()
+            } else {
+                record.project.as_path()
+            }
+        });
+    let env = crate::session::ssh::GuestEnv {
+        vm: vm.to_string(),
+        project: project
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_default(),
+        harness: record.harness.label().to_string(),
+        workspace: project.display().to_string(),
     };
     let target = SshTarget::new(
         vm,
@@ -122,7 +137,8 @@ pub(super) fn ssh_session_from_record(
         user,
         identity.key().to_path_buf(),
         identity.known_hosts().to_path_buf(),
-    )?;
+    )?
+    .with_env(env);
     Ok(SshSession {
         target,
         title: ssh_session_title(vm, Some(project)),
@@ -213,7 +229,11 @@ fn ssh_record_hint(vm: &str) -> String {
 }
 
 /// Look up a running VM and resolve its interactive SSH target.
-pub(super) fn prepare_ssh_session(config: &crate::config::Config, vm: &str) -> Result<SshSession> {
+pub(super) fn prepare_ssh_session(
+    config: &crate::config::Config,
+    vm: &str,
+    project: Option<&Path>,
+) -> Result<SshSession> {
     let registry = crate::vm::registry::VmRegistry::new(config.clone());
     let manager = registry.manager_by_name(vm)?;
     if !manager.is_running() {
@@ -228,7 +248,26 @@ pub(super) fn prepare_ssh_session(config: &crate::config::Config, vm: &str) -> R
              use 'hegn attach --vm {vm} --serial'."
         )
     })?;
-    ssh_session_from_record(config, vm, &record)
+    ssh_session_from_record(config, vm, &record, project)
+}
+
+/// Return the remote command that starts an interactive shell in `guest_path`.
+///
+/// This mirrors the CLI's project-aware attach without pulling the CLI module
+/// into the TUI. A path that came from the VM membership is still quoted.
+fn project_shell_command(guest_path: &str) -> String {
+    format!(
+        "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+        crate::shared::text::shell_quote(guest_path)
+    )
+}
+
+/// Anchor a one-off SSH command in the guest project directory.
+fn project_command(guest_path: &str, command: &str) -> String {
+    format!(
+        "cd {} && {command}",
+        crate::shared::text::shell_quote(guest_path)
+    )
 }
 
 /// Hand the terminal to an external OpenSSH client and come back to the TUI.
@@ -239,12 +278,23 @@ pub(super) fn attach_ssh_session(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     config: &crate::config::Config,
     vm: &str,
+    project: Option<&Path>,
+    guest_path: Option<&str>,
     command: Option<&str>,
 ) -> Result<()> {
-    let session = prepare_ssh_session(config, vm)?;
+    let session = prepare_ssh_session(config, vm, project)?;
+    let remote = match (
+        guest_path,
+        command.map(str::trim).filter(|command| !command.is_empty()),
+    ) {
+        (Some(path), Some(command)) => Some(project_command(path, command)),
+        (Some(path), None) => Some(project_shell_command(path)),
+        (None, Some(command)) => Some(command.to_string()),
+        (None, None) => None,
+    };
     with_suspended_terminal(terminal, || {
         let _title = TitleGuard::set(&session.title)?;
-        session.target.interactive(command)?;
+        session.target.interactive(remote.as_deref())?;
         Ok(())
     })
 }
@@ -394,10 +444,10 @@ pub(super) fn handle_effects(
                 app.toast(format!("attaching to VM {vm}…"), ToastLevel::Info);
                 spawn_attach_vm(app.config.clone(), vm, scan_tx.clone());
             }
-            Effect::AttachSsh { vm } => {
+            Effect::AttachSsh { vm, project } => {
                 app.pending_launch = None;
                 app.toast(format!("preparing SSH attach to {vm}…"), ToastLevel::Info);
-                spawn_attach_ssh(app.config.clone(), vm, scan_tx.clone());
+                spawn_attach_ssh(app.config.clone(), vm, project, scan_tx.clone());
             }
             Effect::ApplyVm { vm } => {
                 app.toast(format!("restarting VM {vm}…"), ToastLevel::Info);
@@ -466,8 +516,11 @@ pub(super) fn handle_effects(
             Effect::LaunchAgent { spec, vm, project } => {
                 launch_agent(terminal, app, spec, vm, project)?;
             }
-            Effect::AttachConsole { vm } => {
+            Effect::AttachConsole { vm, project } => {
                 app.pending_launch = None;
+                let guest_path = project
+                    .as_deref()
+                    .and_then(|project| app.project_guest_path(project));
                 let integration = app.config.launch.integration.resolve();
                 let multiplexed = match integration {
                     crate::agent::launch::Integration::Herdr => {
@@ -486,7 +539,7 @@ pub(super) fn handle_effects(
                 };
                 if multiplexed {
                     // The TUI keeps running; the tab/window owns the session.
-                    match super::launch::attach_multiplexed(app, &vm) {
+                    match super::launch::attach_multiplexed(app, &vm, project.as_deref()) {
                         Ok(message) => app.toast(message, ToastLevel::Info),
                         Err(err) => {
                             let message = format!("attach to {vm} failed: {err:#}");
@@ -500,7 +553,14 @@ pub(super) fn handle_effects(
                 // serial console is a separate transport and stays untouched;
                 // there is no `ensure_console()` or reattach on this path.
                 let config = app.config.clone();
-                let result = attach_ssh_session(terminal, &config, &vm, None);
+                let result = attach_ssh_session(
+                    terminal,
+                    &config,
+                    &vm,
+                    project.as_deref(),
+                    guest_path.as_deref(),
+                    None,
+                );
                 // The event loop only writes the window title when it changes,
                 // so restore it after the session cleared it.
                 let _ = super::terminal::set_title(terminal, &app.window_title());
@@ -746,7 +806,7 @@ mod tests {
             Some("hegn"),
         );
 
-        let session = ssh_session_from_record(&config, "rust", &record).unwrap();
+        let session = ssh_session_from_record(&config, "rust", &record, None).unwrap();
 
         assert_eq!(session.target.host, std::net::Ipv4Addr::new(10, 214, 0, 2));
         assert_eq!(session.target.user, "hegn");
@@ -762,6 +822,30 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_project_overrides_the_record_project() {
+        if !keygen_available() {
+            eprintln!("skipping: ssh-keygen is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        write_vm_config(&config, Some(0), Some(SshUser::Hegn));
+        SshIdentity::new(&config.vms_dir, "rust").ensure().unwrap();
+        let record = session_record(
+            Path::new("/projects/disp"),
+            Some(std::net::Ipv4Addr::new(10, 214, 0, 2)),
+            Some("hegn"),
+        );
+        let selected = Path::new("/projects/q3link");
+
+        let session = ssh_session_from_record(&config, "rust", &record, Some(selected)).unwrap();
+
+        assert_eq!(session.title, "hegn: rust · q3link");
+        assert_eq!(session.target.env.project, "q3link");
+        assert_eq!(session.target.env.workspace, "/projects/q3link");
+    }
+
+    #[test]
     fn a_record_without_a_control_ip_is_a_hard_error_with_the_serial_hint() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
@@ -770,7 +854,7 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
@@ -790,7 +874,7 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("no SSH user"), "{error}");
@@ -811,7 +895,7 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
@@ -836,7 +920,7 @@ mod tests {
         );
         record.workspace = std::path::PathBuf::from("/projects/legacy");
 
-        let session = ssh_session_from_record(&config, "rust", &record).unwrap();
+        let session = ssh_session_from_record(&config, "rust", &record, None).unwrap();
 
         assert_eq!(session.title, "hegn: rust · legacy");
     }
@@ -854,7 +938,7 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("control slot 0"), "{error}");
@@ -876,7 +960,7 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("selects 'hegn'"), "{error}");
@@ -897,7 +981,7 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("not a hegn guest account"), "{error}");
@@ -917,7 +1001,7 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("network_index is unset"), "{error}");

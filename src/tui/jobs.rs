@@ -148,9 +148,15 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
     }
 }
 
-pub(super) fn spawn_attach_ssh(config: Config, vm: String, tx: mpsc::Sender<ScanMessage>) {
+pub(super) fn spawn_attach_ssh(
+    config: Config,
+    vm: String,
+    project: Option<PathBuf>,
+    tx: mpsc::Sender<ScanMessage>,
+) {
     let thread_tx = tx.clone();
     let thread_vm = vm.clone();
+    let thread_project = project.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-attach-ssh".into())
         .spawn(move || {
@@ -173,7 +179,10 @@ pub(super) fn spawn_attach_ssh(config: Config, vm: String, tx: mpsc::Sender<Scan
             }
             match manager.ensure_ssh_ready() {
                 Ok(()) => {
-                    let _ = thread_tx.send(ScanMessage::SshReady { vm: thread_vm });
+                    let _ = thread_tx.send(ScanMessage::SshReady {
+                        vm: thread_vm,
+                        project: thread_project,
+                    });
                 }
                 Err(err) => {
                     let _ = thread_tx.send(ScanMessage::SshFailed {
