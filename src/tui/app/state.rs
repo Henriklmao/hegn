@@ -1126,7 +1126,7 @@ mod tests {
         assert_eq!(project.name, "display-tui");
         assert_eq!(project.path, alias);
         assert_eq!(app.project_alias(&canonical), Some("display-tui"));
-        assert_eq!(app.project_vm_name(&alias).as_deref(), Some("main"));
+        assert_eq!(app.project_vm_name(&alias), Some("main"));
     }
 
     #[test]

@@ -608,7 +608,7 @@ mod tests {
             app.active_project().map(|project| project.name.as_str()),
             Some("display-tui")
         );
-        assert_eq!(app.project_vm_name(&alias).as_deref(), Some("main"));
+        assert_eq!(app.project_vm_name(&alias), Some("main"));
         assert_eq!(
             app.vm_members.len(),
             1,
