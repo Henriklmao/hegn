@@ -315,9 +315,9 @@ serial log is kept, exactly as today.
   project's guest path. `--command` is executed through SSH in that guest
   directory. `hegn vm shell <vm> --project <name>` starts the shell/harness
   over SSH.
-- The embedded TUI terminal remains the serial console; the palette’s external-attach entry and the external
-  attach path open an SSH session. There are no TUI tabs and no VT emulator
-  (see §13).
+- The embedded TUI terminal remains the serial console; the palette’s external-attach
+  entry, the TUI attach keys (`Enter`/`s`) and the external attach path open an
+  SSH session. There are no TUI tabs and no VT emulator (see §13).
 
 ### 5.5 Stop
 
