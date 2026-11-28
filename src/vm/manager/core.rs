@@ -406,6 +406,20 @@ impl VmManager {
         }
         self.attach_console()
     }
+
+    /// Boot a stopped VM and wait until the guest accepts SSH connections.
+    ///
+    /// The external attach path uses this instead of [`Self::ensure_console`]:
+    /// it must not fall back to the embedded serial console, and SSH is only
+    /// usable after cloud-init finished and the host key is current.
+    pub fn ensure_ssh_ready(&self) -> Result<()> {
+        let report = if self.is_running() {
+            self.status()?
+        } else {
+            self.start()?
+        };
+        self.wait_for_guest_ssh(&report)
+    }
 }
 
 /// True when the serial log shows cloud-init's final stage.
