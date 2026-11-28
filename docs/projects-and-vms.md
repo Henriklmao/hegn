@@ -204,7 +204,7 @@ cannot be the project base. The login shell starts there when it exists.
 Starting any member starts the whole VM. `hegn attach` opens SSH over the VM's
 control TAP by default; every session gets its own guest PTY, so several agents
 can run in parallel. The serial console remains the boot and recovery channel
-(`hegn attach <vm> --serial`) and is shared. Multiple SSH sessions still share
+(`hegn attach --vm <vm> --serial`) and is shared. Multiple SSH sessions still share
 one guest user and can read each other's projects; use separate VMs for a hard
 boundary.
 

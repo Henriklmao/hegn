@@ -111,10 +111,11 @@ Everything you can do in the TUI is also available as a command:
 hegn projects                            # list projects with VM and primary markers (alias: ls)
 hegn vm list                             # list VMs and their member counts
 hegn vm start dev                        # boot the VM and every assigned project
-hegn attach dev                          # SSH session into the guest
-hegn attach dev --serial                 # serial console (boot/recovery)
+hegn attach --vm dev                     # SSH session into the guest
+hegn attach --vm dev --serial            # serial console (boot/recovery)
 hegn vm shell dev --project my-app       # SSH shell in one project's guest directory
-hegn attach dev --command 'git status'   # one-off SSH exec in the project's guest dir
+hegn attach --vm dev --command 'git status'
+                                         # one-off SSH exec in the VM's primary project dir
 hegn project fork my-app --name my-app-fix-tests
                                          # isolated clone, same VM, one more member
 hegn project info my-app                 # membership, kind and guest path

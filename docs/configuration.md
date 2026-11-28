@@ -8,7 +8,7 @@ hegn has four configuration layers:
 | `~/.config/hegn/profiles/<harness>.toml` | API keys, files and skills per harness | `hegn config init` |
 | `~/.config/hegn/profiles/configs/<slug>.toml` | Optional user override or extra toolchain config | `hegn vm profiles`, then create it by hand or `$EDITOR` |
 | `<vms_dir>/<vm>/vm.toml` | One VM's harness, resources and runtime policy | `hegn vm create` |
-| `hegn.toml` in a project | Presentation preferences for one project | Optional; edited by hand or the palette’s Project settings |
+| `hegn.toml` in a project | Presentation preferences for one project | Optional; edited by hand or with `P` (Project settings) |
 
 Membership is not configuration. Assignments, read-only flags and fork lineage
 live in the private registry `<state_dir>/projects.toml`, which hegn writes under
@@ -326,9 +326,10 @@ cannot be changed through `hegn.toml`. Use the CLI (`hegn project assign`,
 
 ## Settings editor
 
-The palette (`Space`) opens global settings, the selected VM’s `vm.toml` and project presentation; `e` opens the VM config directly.
-an interactive editor. The editor works on the schema, so you do not have to edit
-the file by hand.
+The palette (`Space`) opens the settings editor for global settings, the selected
+VM’s `vm.toml` and project presentation. The direct shortcuts are `,` for global
+settings, `e` for the VM config and `P` for project settings. The editor works
+on the schema, so you do not have to edit the file by hand.
 
 Rows are grouped by runtime, storage, sharing, network and security, tools,
 directories and packages. The VM editor also shows read-only rows for its
@@ -350,7 +351,7 @@ Hypervisor sandbox.
 | `Enter` | Toggle, change, start typing a value, or open a profile template |
 | `Enter` / `Esc` while typing | Apply / discard the value |
 | `Home` / `End`, `PgUp` / `PgDn` | Jump to the first or last row, page through rows |
-| `[` / `]` | Switch pages (General / Profiles / Local LLM; VM: General) |
+| `[` / `]` or `1` / `2` / `3` | Switch pages (General / Profiles / Local LLM; VM: General) |
 | `Ctrl-S` | Validate and save |
 | `r` | Reload the file from disk (discard unsaved changes) |
 | `e` | Open the raw TOML in `$EDITOR` (requires a clean draft) |

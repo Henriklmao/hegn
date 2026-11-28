@@ -54,8 +54,9 @@ the short version.
   git worktrees are opt-in and share git state with their parent.
 - **Harness profiles and skills:** API keys, files and skills are copied into
   each VM. See [Harnesses and profiles](harnesses.md#harness-profiles).
-- **Settings editor:** the action palette (`Space`) opens global settings, the VM `vm.toml` and project settings;
-  interactive editors. See [Configuration](configuration.md#settings-editor).
+- **Settings editor:** the action palette (`Space`) or the `P` / `,` shortcuts
+  open project and global settings; `e` opens the VM `vm.toml`. The editors are
+  interactive and schema-driven. See [Configuration](configuration.md#settings-editor).
 - **Snapshots:** save and restore the full VM state, plus automatic checkpoints.
   A boot fingerprint invalidates membership or resource changes. See
   [Snapshots](snapshots.md).

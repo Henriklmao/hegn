@@ -23,7 +23,7 @@ commits end up there instead of on your main branch. With `auto_branch = false`,
 branch off for one run.
 
 The setting lives in `config.toml` (see [Configuration](configuration.md)).
-`hegn attach` never creates a branch, because it does not open a project.
+`hegn attach` never creates a branch; it only opens a session.
 
 ---
 
@@ -31,20 +31,20 @@ The setting lives in `config.toml` (see [Configuration](configuration.md)).
 
 ```bash
 hegn attach          # SSH to the only running VM
-hegn a dev           # SSH to VM dev
+hegn a --vm dev      # SSH to VM dev
 hegn attach parser   # SSH to the VM that hosts project parser
-hegn attach dev --command 'cargo test'
-                     # one-off SSH exec in the project's guest directory
-hegn attach dev --serial
+hegn attach --vm dev --command 'cargo test'
+                     # one-off SSH exec in the VM's primary project directory
+hegn attach --vm dev --serial
                      # serial console (boot, provisioning, recovery)
 ```
 
-`hegn attach` never boots or restarts a VM. It fails when no VM is running. A
-selector may be a VM name or a project name; `hegn open <project>` boots the
-project's VM if needed, waits for provisioning and SSH readiness, and also
-prints the project's guest path.
+`hegn attach` never boots or restarts a VM. It fails when no VM is running. The
+positional selector is a project; pass `--vm <vm>` to target a VM directly.
+`hegn open <project>` boots the project's VM if needed, waits for provisioning
+and SSH readiness, and also prints the project's guest path.
 
-If several VMs run at the same time, pass the VM name (or a project that names
+If several VMs run at the same time, pass `--vm <vm>` (or a project that names
 exactly one VM). Without an argument, `attach` only connects when exactly one VM
 is running.
 
@@ -65,7 +65,7 @@ with the new membership; that kills running agents and SSH sessions.
 
 ## The serial console and attach bar
 
-`hegn attach <vm> --serial` opens the single serial console. The bottom line of
+`hegn attach --vm <vm> --serial` opens the single serial console. The bottom line of
 the terminal is reserved for a status bar. It shows the project (or the VM's
 primary project), the harness, the VM process ID, the log file and the input
 mode:

@@ -13,16 +13,18 @@ every key and explains what each screen does.
 - [Security prompt](#security-modal)
 - [Theming](#theming)
 
-Every pane shows its own actions as clickable hint chips; the footer carries
-only the four pane tabs and the global `Space`, `?` and `q` actions. Hovering a
-chip highlights it, and keyboard input clears the hover state.
+Only the focused pane or section shows its actions as clickable hint chips;
+inactive panes and sections render no hint row. The footer carries only the four
+pane tabs and the global `Space`, `?` and `q` actions. Hovering a chip
+highlights it, and keyboard input clears the hover state.
 
 ---
 
 ## Dashboard
 
-The dashboard is a 2×2 workspace: `1` projects, `2` all VMs, `3` details and
-`4` preview. It never boots a VM.
+The dashboard is a 2×2 workspace: projects, all VMs, details and preview. Pane
+titles carry `[1]`–`[4]` badges (projects, VMs, details, preview); the footer
+tabs are unnumbered. It never boots a VM.
 
 Each project row shows a VM badge (`⬢ <vm>` or `unassigned`). The details pane
 shows harness, toolchain configs and git state; the preview shows the newest
@@ -47,10 +49,15 @@ snapshot and the guest mount path.
 | `e` / `g` | Editor / lazygit |
 | `r` | Refresh projects and VMs |
 | `Space` | Action palette (settings, doctor, images, configs, …) |
+| `,` | Global settings |
+| `!` | Run doctor |
 | `?` | Help |
 | `q` | Quit |
-| `Tab` / `Shift-Tab` | Cycle panes |
+| `Tab` / `Shift-Tab` | Cycle panes (forward / backward) |
 | `Esc` | Clear the filter |
+
+The action palette lists actions with their shortcuts. Its filter matches both
+the label and the shortcut text.
 
 ---
 
@@ -66,14 +73,14 @@ The page has four numbered sections:
 
 The terminal is a single line until you open it.
 
-There are exactly two views: `Split` (sections stacked on the left at 45 %, the
-terminal on the right) and `Focus` (the focused section is large, the siblings
-collapse to one-line headers and the terminal becomes a one-line strip).
+The split view stacks the four sections on the left at 45 % and puts the
+terminal on the right. Selecting or focusing a section keeps that layout; the
+terminal only takes the full width when it is too narrow for both columns.
 
 | Key | Action |
 | --- | --- |
 | `1` / `2` / `3` / `4` | VM / snapshots / health / git |
-| `Tab` / `Shift-Tab` | Cycle through the sections |
+| `Tab` / `Shift-Tab` | Cycle through the sections (forward / backward) |
 | `↑`/`↓`, `j`/`k` | Move inside the focused section |
 | `Enter` (VM) | Attach the VM over SSH, starting it if needed |
 | `Enter` (snapshots) | Restore the selected snapshot |
@@ -81,7 +88,7 @@ collapse to one-line headers and the terminal becomes a one-line strip).
 | `i` | Focus the terminal in normal mode |
 | `a` | Open the terminal in insert mode (starts the VM if needed) |
 | `L` | Launch the configured agent or command in its terminal integration |
-| `Esc` | Terminal/section → split view; again back to the dashboard |
+| `Esc` | Leave insert mode or terminal focus; again back to the dashboard |
 | `←` | Back to the dashboard (the VM keeps running) |
 | `Ctrl-B` / `Ctrl-]` | Back to the dashboard from any mode |
 | `n` | New snapshot (snapshots section) |
@@ -93,13 +100,18 @@ collapse to one-line headers and the terminal becomes a one-line strip).
 | `c` (git section) | Create a git checkpoint |
 | `e` / `g` | Editor / lazygit for the project |
 | `Space` | Action palette (project settings, global settings, doctor, …) |
+| `P` | Project settings (`hegn.toml`) |
+| `,` | Global settings |
+| `!` | Run doctor |
 | `q` / `Esc` | Back to the dashboard |
 | `?` | Help |
 
-`i` focuses the terminal in normal mode; `Esc` returns to the sections. Pressing
-a section number switches to Focus and expands that section; its siblings stay
-visible as one-line headers. The terminal becomes a one-line strip in Focus and
-returns to the 55 % pane in Split.
+`i` focuses the terminal in normal mode; `Esc` returns to the sections.
+Pressing a section number, clicking a section or cycling with `Tab`/`Shift-Tab`
+only moves focus: the split layout stays, with the sections on the left and the
+terminal on the right. When the terminal has focus, no section hints are shown.
+On terminals too narrow for both columns, the terminal takes the full width and
+the sections are hidden.
 
 The VM section shows the primary marker, read-only status and sibling projects.
 `Enter` attaches; the terminal title and header carry `project · vm`.
@@ -129,7 +141,7 @@ four numbered sections:
 | Key | Action |
 | --- | --- |
 | `1` / `2` / `3` / `4` | Projects / snapshots / tools / health |
-| `Tab` | Cycle through the sections |
+| `Tab` / `Shift-Tab` | Cycle through the sections (forward / backward) |
 | `↑`/`↓`, `j`/`k` | Move inside the focused section |
 | `Enter` (projects) | Open the member project and attach the VM over SSH |
 | `Enter` (snapshots) | Restore the selected snapshot |
@@ -146,6 +158,8 @@ four numbered sections:
 | `n` | Create another VM |
 | `e` | Edit this VM's `vm.toml` |
 | `Space` | Action palette (global settings, doctor, images, …) |
+| `,` | Global settings |
+| `!` | Run doctor |
 | `r` | Refresh VMs, projects and snapshots |
 | `Esc` / `←` / `q` | Back to the dashboard |
 | `?` | Help |
@@ -227,7 +241,7 @@ The TUI does not embed SSH, tabs or a VT emulator. `Enter`/`s` open an
 external SSH session in the current terminal; each one gets its own guest PTY.
 The serial pane is still there for boot, provisioning, recovery and checked
 input. If a running VM has no `guest_ip`/`ssh_user` in its session record, the
-TUI reports it and points at `hegn attach <vm> --serial`.
+TUI reports it and points at `hegn attach --vm <vm> --serial`.
 
 | Key | Action |
 | --- | --- |
@@ -237,7 +251,7 @@ TUI reports it and points at `hegn attach <vm> --serial`.
 | `←` | Return to the dashboard (the VM keeps running) |
 | `M` / `f` | Fork the open project into a clone or worktree |
 | `Enter` | In insert mode: check the command with `tirith-core`, then send it |
-| `Space` → Attach external console | Leave the TUI and open an external SSH session via `hegn attach` |
+| `Space` → Attach external console (from the sections) | Leave the TUI and open an external SSH session via `hegn attach` |
 | `Ctrl-B` / `Ctrl-]` | Return to the dashboard from any mode |
 | `PgUp` / `PgDn` | Scroll the output |
 | `Ctrl-L` | Clear the scrollback |

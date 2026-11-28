@@ -93,7 +93,7 @@ to trust them with your whole machine. hegn gives every project a boundary:
   full-screen TUIs run in parallel. Inside herdr or tmux the TUI opens a new
   tab or window for an attach and keeps running; `hegn attach` itself always
   uses the current terminal. The serial console stays available with
-  `hegn attach <vm> --serial` for boot and recovery; the control link has no
+  `hegn attach --vm <vm> --serial` for boot and recovery; the control link has no
   egress.
 - **Private logs** of every session, with terminal control sequences removed when
   you read them.
@@ -104,7 +104,7 @@ See [Features in detail](docs/README.md) for the full list.
 
 | Key | Action |
 | --- | --- |
-| `1`–`4` | Focus the numbered pane or project/VM section |
+| `1`–`4` | Focus the pane or project/VM section with that number |
 | `Space` | Action palette (settings, doctor, VM config, delete, fork, …) |
 | `?` | Context-grouped help with keys, mouse gestures and CLI equivalents |
 | `Enter` | Primary action in the focused pane (open, attach, restore, submit) |
@@ -113,8 +113,10 @@ See [Features in detail](docs/README.md) for the full list.
 | `/` | Filter projects |
 | `i` | Focus the project terminal in normal mode |
 
-Every pane shows its own clickable hint chips; the footer carries only the pane
-tabs and the global actions. Function keys are no longer used.
+Only the focused pane or section shows its own clickable hint chips; inactive
+ones show none. The footer carries only the pane tabs and the global actions.
+Dashboard pane titles carry `[1]`–`[4]` badges; the dashboard footer tabs are
+unnumbered. Function keys are no longer used.
 
 ---
 
@@ -171,8 +173,8 @@ From the command line, the same steps look like this:
 
 ```bash
 hegn vm start dev
-hegn attach dev            # SSH session
-hegn attach dev --serial   # serial console (boot/recovery)
+hegn attach --vm dev            # SSH session
+hegn attach --vm dev --serial   # serial console (boot/recovery)
 ```
 
 `exit` or `Ctrl-D` ends an SSH session; `Ctrl-B` detaches from the serial
