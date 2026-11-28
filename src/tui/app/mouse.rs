@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
 
 use crate::config::form::FormOutcome;
 use crate::project::ForkMode;
@@ -12,6 +13,20 @@ use super::*;
 
 /// Maximum delay between two clicks on the same row to count as a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(450);
+
+/// Which side of a clickable row a click landed on: -1 for the left third, 1
+/// for the right third and 0 for the middle. Stepper fields use this to change
+/// their value without extra arrow hit targets.
+fn field_step(rect: Rect, x: u16) -> i8 {
+    let third = (rect.width / 3).max(1);
+    if x < rect.x.saturating_add(third) {
+        -1
+    } else if x >= rect.x.saturating_add(rect.width.saturating_sub(third)) {
+        1
+    } else {
+        0
+    }
+}
 
 impl App {
     /// Mouse handling for footer clicks, row selection and scrolling.
@@ -390,14 +405,15 @@ impl App {
         }
     }
 
-    /// Click inside the create-VM form: a field row moves the focus, a config
-    /// row selects and toggles that config. Double clicks never submit.
+    /// Click inside the create-VM form: a field row moves the focus, and the
+    /// left or right third of a stepper field changes its value. A config row
+    /// selects and toggles that config. Double clicks never submit.
     pub(super) fn click_create_vm(&mut self, pos: (u16, u16)) -> Vec<Effect> {
         let field = self
             .modal_fields
             .iter()
             .find(|hit| rect_contains(hit.rect, pos))
-            .map(|hit| hit.index);
+            .map(|hit| (hit.index, hit.rect));
         let config = self
             .modal_rows
             .iter()
@@ -406,13 +422,42 @@ impl App {
         let Some(Modal::CreateVm(form)) = self.modal.as_mut() else {
             return Vec::new();
         };
-        if let Some(index) = field {
+        if let Some((index, rect)) = field {
             form.focus = match index {
                 0 => CreateVmFocus::Name,
                 1 => CreateVmFocus::Harness,
                 2 => CreateVmFocus::Vcpus,
                 _ => CreateVmFocus::Memory,
             };
+            let step = field_step(rect, pos.0);
+            match (form.focus, step) {
+                (CreateVmFocus::Harness, step) if step != 0 => {
+                    let harnesses = crate::config::Harness::ALL;
+                    let current = harnesses
+                        .iter()
+                        .position(|harness| *harness == form.harness)
+                        .unwrap_or(0);
+                    let next = if step < 0 {
+                        (current + harnesses.len() - 1) % harnesses.len()
+                    } else {
+                        (current + 1) % harnesses.len()
+                    };
+                    form.harness = harnesses[next];
+                }
+                (CreateVmFocus::Vcpus, step) if step < 0 => {
+                    form.vcpus = form.vcpus.saturating_sub(1).max(1);
+                }
+                (CreateVmFocus::Vcpus, step) if step > 0 => {
+                    form.vcpus = form.vcpus.saturating_add(1).min(32);
+                }
+                (CreateVmFocus::Memory, step) if step < 0 => {
+                    form.memory_mib = form.memory_mib.saturating_sub(256).max(128);
+                }
+                (CreateVmFocus::Memory, step) if step > 0 => {
+                    form.memory_mib = form.memory_mib.saturating_add(256).min(262_144);
+                }
+                _ => {}
+            }
         } else if let Some(index) = config
             && form.configs.get(index).is_some()
         {
@@ -972,6 +1017,64 @@ mod tests {
             panic!("a double click only toggles, it never submits");
         };
         assert!(!form.configs[1].selected);
+    }
+
+    #[test]
+    fn clicking_a_create_vm_stepper_side_changes_the_value() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::CreateVm(CreateVmForm::new(Harness::Shell, 2, 2048)));
+        app.modal_fields = vec![
+            RowHit {
+                rect: Rect::new(2, 4, 30, 1),
+                index: 0,
+            },
+            RowHit {
+                rect: Rect::new(2, 6, 30, 1),
+                index: 1,
+            },
+            RowHit {
+                rect: Rect::new(2, 8, 30, 1),
+                index: 2,
+            },
+            RowHit {
+                rect: Rect::new(2, 10, 30, 1),
+                index: 3,
+            },
+        ];
+
+        app.handle_mouse(click(4, 8));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.focus, CreateVmFocus::Vcpus);
+        assert_eq!(form.vcpus, 1, "the left third decrements");
+        app.handle_mouse(click(28, 8));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.vcpus, 2, "the right third increments");
+
+        app.handle_mouse(click(28, 10));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.memory_mib, 2304);
+        app.handle_mouse(click(4, 10));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.memory_mib, 2048);
+
+        app.handle_mouse(click(28, 6));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_ne!(form.harness, Harness::Shell);
+        app.handle_mouse(click(4, 6));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.harness, Harness::Shell);
     }
 
     #[test]
