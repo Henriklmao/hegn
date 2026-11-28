@@ -47,7 +47,7 @@ pub(crate) fn render_create_vm_form(
         "Harness",
         &format!("◀ {} ▶", form.harness.label()),
         form.focus == CreateVmFocus::Harness,
-        "←/→ selects; configs are added on top",
+        "←/→ or click a side; configs are added on top",
         1,
     );
     fields.push(hit);
@@ -58,7 +58,7 @@ pub(crate) fn render_create_vm_form(
         "vCPUs",
         &form.vcpus.to_string(),
         form.focus == CreateVmFocus::Vcpus,
-        "←/→ (1-32)",
+        "←/→ or click a side (1-32)",
         2,
     );
     fields.push(hit);
@@ -69,7 +69,7 @@ pub(crate) fn render_create_vm_form(
         "Memory",
         &format!("{} MiB", form.memory_mib),
         form.focus == CreateVmFocus::Memory,
-        "←/→ in 256 MiB steps",
+        "←/→ or click a side; 256 MiB steps",
         3,
     );
     fields.push(hit);
