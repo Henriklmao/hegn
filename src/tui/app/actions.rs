@@ -27,7 +27,12 @@ impl App {
     /// Dispatch a footer click or a direct action (mouse support).
     pub fn handle_action(&mut self, action: ActionId) -> Vec<Effect> {
         match action {
-            ActionId::Open => self.open_selected(),
+            ActionId::Open => {
+                if self.screen == Screen::Dashboard {
+                    self.searching = false;
+                }
+                self.open_selected()
+            }
             ActionId::Create => {
                 self.open_add_project(AddTab::New);
                 Vec::new()
@@ -418,6 +423,12 @@ impl App {
             ActionId::Filter => {
                 if self.screen == Screen::Dashboard {
                     self.searching = true;
+                }
+                Vec::new()
+            }
+            ActionId::FilterStop => {
+                if self.screen == Screen::Dashboard {
+                    self.searching = false;
                 }
                 Vec::new()
             }

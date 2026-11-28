@@ -18,6 +18,12 @@ use super::projects::render_projects;
 const MIN_HINT_HEIGHT: u16 = 6;
 
 pub(crate) fn project_hints(app: &App) -> Vec<Hint<'static>> {
+    if app.searching {
+        return vec![
+            Hint::new("Enter", "open", ActionId::Open, "hegn open <project>"),
+            Hint::new("Esc", "stop", ActionId::FilterStop, "hegn projects"),
+        ];
+    }
     if app.visible.is_empty() {
         return vec![Hint::new(
             "c",
@@ -50,7 +56,10 @@ pub(crate) fn vm_hints(app: &App) -> Vec<Hint<'static>> {
     ]
 }
 
-pub(crate) fn details_hints() -> Vec<Hint<'static>> {
+pub(crate) fn details_hints(app: &App) -> Vec<Hint<'static>> {
+    if app.active_project().is_none() {
+        return Vec::new();
+    }
     vec![
         Hint::new(
             "Enter",
@@ -63,7 +72,10 @@ pub(crate) fn details_hints() -> Vec<Hint<'static>> {
     ]
 }
 
-pub(crate) fn preview_hints() -> Vec<Hint<'static>> {
+pub(crate) fn preview_hints(app: &App) -> Vec<Hint<'static>> {
+    if app.active_project().is_none() {
+        return Vec::new();
+    }
     vec![
         Hint::new("Enter", "open", ActionId::Open, "hegn open <project>"),
         Hint::new("v", "VM screen", ActionId::FocusVm, "hegn vm show <vm>"),
@@ -120,6 +132,17 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
     );
     hits.projects = projects;
     hits.hints.extend(project_chips);
+    if tall && left[0].width > 2 && left[0].height > 2 {
+        hits.hints.push(crate::tui::app::FooterHit {
+            rect: Rect {
+                x: left[0].x + 1,
+                y: left[0].y + 1,
+                width: left[0].width.saturating_sub(2),
+                height: 1,
+            },
+            action: ActionId::Filter,
+        });
+    }
 
     let (vms, vm_chips) = render_pane(
         frame,
@@ -137,7 +160,7 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         app,
         right[0],
         app.focus == Focus::Details,
-        if tall { details_hints() } else { Vec::new() },
+        if tall { details_hints(app) } else { Vec::new() },
         |frame, rect| {
             render_project_panel(frame, app, rect);
             Vec::new()
@@ -150,7 +173,7 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
         app,
         right[1],
         app.focus == Focus::Preview,
-        if tall { preview_hints() } else { Vec::new() },
+        if tall { preview_hints(app) } else { Vec::new() },
         |frame, rect| {
             render_dashboard_preview(frame, app, rect);
             Vec::new()
@@ -395,6 +418,45 @@ mod tests {
         assert_eq!(hint.action, crate::tui::app::ActionId::Filter);
         app.handle_action(hint.action);
         assert!(app.searching, "the filter chip must focus the search");
+    }
+
+    #[test]
+    fn dashboard_filter_field_is_clickable() {
+        let (_dir, mut app) = app();
+        let (_, hits) = render(&app);
+        let field = hits
+            .hints
+            .iter()
+            .find(|hit| hit.action == crate::tui::app::ActionId::Filter)
+            .copied()
+            .expect("the filter field is clickable");
+        app.footer_hits = hits.hints;
+        app.handle_mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column: field.rect.x,
+            row: field.rect.y,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(app.searching, "clicking the filter line starts the search");
+    }
+
+    #[test]
+    fn dashboard_searching_swaps_project_hints_for_search_hints() {
+        let (_dir, mut app) = app();
+        app.searching = true;
+        let hints = super::project_hints(&app);
+        assert_eq!(
+            hints
+                .iter()
+                .map(|hint| (hint.key, hint.action))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Enter", crate::tui::app::ActionId::Open),
+                ("Esc", crate::tui::app::ActionId::FilterStop),
+            ]
+        );
+        app.handle_action(crate::tui::app::ActionId::FilterStop);
+        assert!(!app.searching, "the stop chip leaves the search");
     }
 
     #[test]
