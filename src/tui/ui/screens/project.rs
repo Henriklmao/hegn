@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use crate::tui::app::{ActionId, App, ProjectSection, ProjectView, SectionHit};
 use crate::tui::ui::RenderHits;
 
-use super::super::theme::{ACCENT, GREEN, MUTED, TEXT, YELLOW, panel_block};
+use super::super::theme::{ACCENT, GREEN, MUTED, TEXT, YELLOW, tab_block};
 use super::super::widgets::{Hint, hint_bar};
 use super::git::render_git;
 use super::health::render_health;
@@ -62,8 +62,9 @@ pub(crate) fn hints(section: ProjectSection) -> Vec<Hint<'static>> {
 }
 
 pub(crate) fn render_project_panel(frame: &mut Frame, app: &App, area: Rect) {
-    let block = panel_block(
+    let block = tab_block(
         " details ".to_string(),
+        3,
         app.focus == crate::tui::app::Focus::Details,
     );
     let inner = block.inner(area);
@@ -250,7 +251,12 @@ fn render_section(frame: &mut Frame, app: &App, area: Rect, section: ProjectSect
     if area.height == 0 || area.width == 0 {
         return RenderHits::default();
     }
-    let hint_rows = u16::from(area.height >= MIN_HINT_HEIGHT);
+    let section_hints = if section == app.project_section() && !app.terminal_focus {
+        hints(section)
+    } else {
+        Vec::new()
+    };
+    let hint_rows = u16::from(!section_hints.is_empty() && area.height >= MIN_HINT_HEIGHT);
     let content = Rect {
         height: area.height.saturating_sub(hint_rows),
         ..area
@@ -273,7 +279,7 @@ fn render_section(frame: &mut Frame, app: &App, area: Rect, section: ProjectSect
             ..area
         };
         hits.hints
-            .extend(hint_bar(frame, hint_area, &hints(section), app.hovered));
+            .extend(hint_bar(frame, hint_area, &section_hints, app.hovered));
     }
     hits.sections.push(SectionHit {
         rect: area,
@@ -310,7 +316,7 @@ fn merge(into: &mut RenderHits, from: RenderHits) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::app::{Focus, Screen};
+    use crate::tui::app::{ActionId, Focus, Screen};
     use crate::tui::ui::test_support::*;
     use std::path::PathBuf;
 
@@ -353,5 +359,40 @@ mod tests {
         let (_dir, app) = project_app();
         let (_, hits) = render_sized(&app, 40, 12);
         assert!(hits.hints.is_empty(), "40x12 has no room for chips");
+    }
+
+    #[test]
+    fn only_the_active_section_renders_hints() {
+        let (_dir, mut app) = project_app();
+        app.focus = Focus::Snapshots;
+        let (text, hits) = render(&app);
+        assert!(text.contains("<n> new"), "missing snapshot hints:\n{text}");
+        assert!(
+            !text.contains("<L> launch"),
+            "VM hints leaked while Snapshots is focused:\n{text}"
+        );
+        assert!(
+            !hits.hints.iter().any(|hit| hit.action == ActionId::Launch),
+            "inactive sections must not register hint hits"
+        );
+        assert!(
+            hits.hints
+                .iter()
+                .any(|hit| hit.action == ActionId::NewSnapshot),
+            "the active section carries its hint hits"
+        );
+    }
+
+    #[test]
+    fn terminal_focus_hides_every_section_hint() {
+        let (_dir, mut app) = project_app();
+        app.terminal_focus = true;
+        let (text, hits) = render(&app);
+        assert!(
+            hits.hints.is_empty(),
+            "terminal focus must hide section hints:\n{text}"
+        );
+        assert!(!text.contains("<L> launch"), "{text}");
+        assert!(!text.contains("<n> new"), "{text}");
     }
 }
