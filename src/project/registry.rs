@@ -296,6 +296,34 @@ impl ProjectRegistry {
         })
     }
 
+    /// Toggle the read-only export flag of an already assigned project.
+    ///
+    /// Worktrees inherit the flag from their parent and unassigned projects
+    /// have no export to make read-only, so both are rejected. The change takes
+    /// effect on the next VM start.
+    pub fn set_read_only(&mut self, name: &str, read_only: bool) -> Result<()> {
+        self.mutate(|entries| {
+            let index = entries
+                .iter()
+                .position(|entry| entry.name == name)
+                .with_context(|| format!("unknown project '{name}'"))?;
+            if entries[index].kind == ProjectKind::Worktree {
+                bail!("worktree '{name}' inherits its parent's read-only status");
+            }
+            if entries[index].vm.is_none() {
+                bail!("assign '{name}' to a VM before changing its read-only status");
+            }
+            let has_worktrees = entries.iter().any(|entry| {
+                entry.kind == ProjectKind::Worktree && entry.parent.as_deref() == Some(name)
+            });
+            if read_only && has_worktrees {
+                bail!("cannot make '{name}' read-only while it has worktrees");
+            }
+            entries[index].read_only = read_only;
+            Ok(())
+        })
+    }
+
     /// Clear a project's VM assignment.
     pub fn unassign(&mut self, name: &str) -> Result<()> {
         self.mutate(|entries| {
@@ -1161,6 +1189,58 @@ created_at = "2026-01-01T00:00:00Z"
         let reloaded = ProjectRegistry::load(&config.state_dir).unwrap();
         assert!(reloaded.get("demo").unwrap().vm.is_none());
         assert!(registry.assign("missing", "a", false).is_err());
+    }
+
+    #[test]
+    fn set_read_only_toggles_an_assigned_project_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let path = directory(dir.path(), "projects/demo");
+        let mut registry = ProjectRegistry::load(&config.state_dir).unwrap();
+        registry.upsert(entry("demo", &path)).unwrap();
+
+        let err = registry
+            .set_read_only("demo", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("assign"), "{err}");
+
+        registry.assign("demo", "rust", false).unwrap();
+        registry.set_read_only("demo", true).unwrap();
+        assert!(registry.get("demo").unwrap().read_only);
+        let reloaded = ProjectRegistry::load(&config.state_dir).unwrap();
+        assert!(reloaded.get("demo").unwrap().read_only);
+
+        registry.set_read_only("demo", false).unwrap();
+        assert!(!registry.get("demo").unwrap().read_only);
+        assert!(registry.set_read_only("missing", true).is_err());
+    }
+
+    #[test]
+    fn set_read_only_rejects_worktrees_and_parents_with_worktrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let parent = directory(dir.path(), "projects/parser");
+        let worktree = directory(dir.path(), "projects/parser/src");
+        let mut registry = ProjectRegistry::load(&config.state_dir).unwrap();
+        registry.upsert(entry("parser", &parent)).unwrap();
+        registry.assign("parser", "rust", false).unwrap();
+        let mut nested = entry("parser-worktree", &worktree);
+        nested.vm = Some("rust".into());
+        nested.kind = ProjectKind::Worktree;
+        nested.parent = Some("parser".into());
+        registry.upsert(nested).unwrap();
+
+        let err = registry
+            .set_read_only("parser-worktree", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("inherits"), "{err}");
+        let err = registry
+            .set_read_only("parser", true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("worktrees"), "{err}");
     }
 
     #[test]
