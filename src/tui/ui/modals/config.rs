@@ -415,6 +415,18 @@ pub(crate) fn render_project_config(
             }
         ),
     };
+    let read_only_value = if form.vm.is_none() {
+        "unavailable (assign to a VM first)".to_string()
+    } else if !form.read_only_editable {
+        format!(
+            "inherited from parent ({})",
+            if form.read_only { "on" } else { "off" }
+        )
+    } else if form.read_only {
+        "on".to_string()
+    } else {
+        "off".to_string()
+    };
     let availability: Vec<String> = [
         crate::agent::launch::Integration::Tmux,
         crate::agent::launch::Integration::Herdr,
@@ -436,8 +448,10 @@ pub(crate) fn render_project_config(
         "Project  {}\nFile     {}\n\n\
          {} Launch command   {}\n\
          {} Integration      {}\n\
-         {} Auto-launch      {}\n\n\
+         {} Auto-launch      {}\n\
+         {} Read-only export {}\n\n\
          Presentation only: the harness and tools live in the VM's vm.toml.\n\
+         Read-only is a registry export flag and applies on the next VM start.\n\
          ↑/↓ row · ←/→ value · Enter save · r save + launch\n\
          {}\n\
          Inside tmux, Ctrl-B is the tmux prefix — Ctrl-] detaches hegn.",
@@ -451,6 +465,8 @@ pub(crate) fn render_project_config(
         integration_value,
         marker(2),
         auto_start_value,
+        marker(3),
+        read_only_value,
         availability.join(" · "),
     );
     if let Some(error) = &form.error {
@@ -550,6 +566,7 @@ mod tests {
                     integration: Some(crate::agent::launch::Integration::Herdr),
                     ..crate::project::ProjectMeta::default()
                 },
+                None,
             ),
         ));
         let (text, hits) = render(&app);
@@ -557,6 +574,7 @@ mod tests {
         assert!(text.contains("Launch command"), "{text}");
         assert!(text.contains("herdr"), "{text}");
         assert!(text.contains("Presentation only"), "{text}");
+        assert!(text.contains("Read-only export"), "{text}");
         assert!(text.contains("Save + launch"), "{text}");
         assert!(
             hits.footer
@@ -565,15 +583,16 @@ mod tests {
         );
         assert_eq!(
             hits.rows.iter().map(|hit| hit.index).collect::<Vec<_>>(),
-            vec![0, 1, 2],
-            "launch, integration and auto-launch are clickable"
+            vec![0, 1, 2, 3],
+            "launch, integration, auto-launch and read-only are clickable"
         );
         let lines: Vec<&str> = text.lines().collect();
-        for (hit, needle) in hits
-            .rows
-            .iter()
-            .zip(["Launch command", "Integration", "Auto-launch"])
-        {
+        for (hit, needle) in hits.rows.iter().zip([
+            "Launch command",
+            "Integration",
+            "Auto-launch",
+            "Read-only export",
+        ]) {
             let expected = lines
                 .iter()
                 .position(|line| line.contains(needle))
@@ -595,16 +614,18 @@ mod tests {
             crate::tui::app::ProjectConfigForm::new(
                 project,
                 &crate::project::ProjectMeta::default(),
+                None,
             ),
         ));
         let (text, hits, _) = render_buffer(&app, 100, 40);
-        assert_eq!(hits.rows.len(), 3);
+        assert_eq!(hits.rows.len(), 4);
         let lines: Vec<&str> = text.lines().collect();
-        for (hit, needle) in hits
-            .rows
-            .iter()
-            .zip(["Launch command", "Integration", "Auto-launch"])
-        {
+        for (hit, needle) in hits.rows.iter().zip([
+            "Launch command",
+            "Integration",
+            "Auto-launch",
+            "Read-only export",
+        ]) {
             let expected = lines
                 .iter()
                 .position(|line| line.contains(needle))

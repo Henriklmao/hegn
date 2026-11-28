@@ -16,7 +16,7 @@ pub use crate::config::form::{ConfigForm, ConfigKind};
 use crate::config::{Config, Harness};
 use crate::diagnostics::doctor::DoctorReport;
 use crate::project::ForkMode;
-use crate::project::{GitSummary, Project, ProjectEntry, ProjectMeta, RepoReport};
+use crate::project::{GitSummary, Project, ProjectEntry, ProjectKind, ProjectMeta, RepoReport};
 use crate::security::{Inspection, SecurityEngine};
 use crate::session::console::TerminalConsole;
 use crate::session::snapshot::SnapshotMeta;
@@ -1208,29 +1208,44 @@ pub struct DeleteProjectModal {
     pub scroll: usize,
 }
 
-/// Editable per-project presentation settings stored in `hegn.toml`.
+/// Editable per-project settings: presentation keys from `hegn.toml` and the
+/// registry's read-only export flag.
 ///
-/// V2 keeps only presentation keys here; the VM tool profile, packages and
-/// harness live in the VM config, and membership lives in the registry.
+/// V2 keeps only presentation keys in `hegn.toml`; the VM tool profile,
+/// packages and harness live in the VM config, and membership lives in the
+/// registry. Read-only is shown here for convenience but still persisted to the
+/// registry, never to `hegn.toml`.
 #[derive(Debug, Clone)]
 pub struct ProjectConfigForm {
     pub project: PathBuf,
     pub launch: Option<String>,
     pub integration: Option<Integration>,
     pub auto_start: Option<bool>,
+    /// VM the project is assigned to; `None` when unassigned.
+    pub vm: Option<String>,
+    /// Current registry read-only export flag.
+    pub read_only: bool,
+    /// False for unassigned projects and worktrees (which inherit their parent).
+    pub read_only_editable: bool,
     pub row: usize,
     pub error: Option<String>,
 }
 
 impl ProjectConfigForm {
-    pub const ROWS: usize = 3;
+    pub const ROWS: usize = 4;
 
-    pub fn new(project: PathBuf, meta: &ProjectMeta) -> Self {
+    pub fn new(project: PathBuf, meta: &ProjectMeta, entry: Option<&ProjectEntry>) -> Self {
+        let vm = entry.and_then(|entry| entry.vm.clone());
+        let read_only_editable =
+            vm.is_some() && entry.is_none_or(|entry| entry.kind != ProjectKind::Worktree);
         Self {
             project,
             launch: meta.launch.clone(),
             integration: meta.integration,
             auto_start: meta.auto_start,
+            vm,
+            read_only: entry.is_some_and(|entry| entry.read_only),
+            read_only_editable,
             row: 0,
             error: None,
         }
@@ -1518,8 +1533,11 @@ mod tests {
 
     #[test]
     fn project_config_form_cycles_its_focus() {
-        let mut config =
-            ProjectConfigForm::new(PathBuf::from("/projects/demo"), &ProjectMeta::default());
+        let mut config = ProjectConfigForm::new(
+            PathBuf::from("/projects/demo"),
+            &ProjectMeta::default(),
+            None,
+        );
         assert_eq!(config.row, 0);
         config.select(-1);
         assert_eq!(config.row, ProjectConfigForm::ROWS - 1);

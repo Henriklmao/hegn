@@ -6,7 +6,7 @@ use std::path::Path;
 use crate::agent::launch::{self, Integration};
 use crate::config::Config;
 use crate::config::form::{Applied, ConfigPage};
-use crate::project::{self, ProjectMeta};
+use crate::project::{self, ProjectMeta, ProjectRegistry};
 use crate::security::SecurityEngine;
 use crate::session::state::StateStore;
 
@@ -153,7 +153,7 @@ impl App {
         self.refresh_vms();
     }
 
-    /// Open the per-project presentation editor for the project screen.
+    /// Open the per-project settings editor for the project screen.
     pub(super) fn open_project_config(&mut self) -> Vec<Effect> {
         let Some(project) = self.open_project.clone() else {
             self.toast(
@@ -172,8 +172,13 @@ impl App {
                 return Vec::new();
             }
         };
+        let entry = self.project_entry(&project).cloned();
         self.project_meta = meta.clone();
-        self.modal = Some(Modal::ProjectConfig(ProjectConfigForm::new(project, &meta)));
+        self.modal = Some(Modal::ProjectConfig(ProjectConfigForm::new(
+            project,
+            &meta,
+            entry.as_ref(),
+        )));
         Vec::new()
     }
 
@@ -205,6 +210,7 @@ impl App {
                 let values = [None, Some(true), Some(false)];
                 form.auto_start = cycle_value(&values, &form.auto_start, delta);
             }
+            3 if form.read_only_editable => form.read_only = !form.read_only,
             _ => {}
         }
     }
@@ -227,10 +233,44 @@ impl App {
         }
     }
 
+    /// Write the read-only export flag to the registry when the form changed it.
+    ///
+    /// `hegn.toml` never carries membership, so this is the only save path that
+    /// touches the private registry. The change takes effect on the next start.
+    pub(super) fn persist_project_read_only(
+        &mut self,
+        form: &ProjectConfigForm,
+    ) -> anyhow::Result<()> {
+        if !form.read_only_editable {
+            return Ok(());
+        }
+        let Some(entry) = self.project_entry(&form.project) else {
+            return Ok(());
+        };
+        if entry.read_only == form.read_only {
+            return Ok(());
+        }
+        let name = entry.name.clone();
+        let vm = entry.vm.clone();
+        let mut registry = ProjectRegistry::load(&self.config.state_dir)?;
+        registry.set_read_only(&name, form.read_only)?;
+        self.refresh_project_entries();
+        if let Some(vm) = vm {
+            self.refresh_vm_members_for(&vm);
+        }
+        Ok(())
+    }
+
     pub(super) fn save_project_config(&mut self, form: ProjectConfigForm) -> Vec<Effect> {
         match Self::persist_project_config(&form) {
             Ok(meta) => {
                 self.apply_project_meta(&form.project, meta);
+                if let Err(err) = self.persist_project_read_only(&form) {
+                    let mut form = form;
+                    form.error = Some(format!("could not update read-only export: {err}"));
+                    self.modal = Some(Modal::ProjectConfig(form));
+                    return Vec::new();
+                }
                 self.modal = None;
                 self.toast(
                     format!(
@@ -263,6 +303,12 @@ impl App {
             }
         };
         self.apply_project_meta(&form.project, meta);
+        if let Err(err) = self.persist_project_read_only(&form) {
+            let mut form = form;
+            form.error = Some(format!("could not update read-only export: {err}"));
+            self.modal = Some(Modal::ProjectConfig(form));
+            return Vec::new();
+        }
         self.modal = None;
 
         let Some(vm) = self.active_vm_summary().cloned() else {
@@ -353,7 +399,70 @@ mod tests {
             panic!("expected project settings");
         };
         assert!(!form.project.join(project::PROJECT_META_FILE).exists());
-        assert_eq!(ProjectConfigForm::ROWS, 3);
+        assert_eq!(ProjectConfigForm::ROWS, 4);
+    }
+
+    #[test]
+    fn project_settings_toggle_the_registry_read_only_flag() {
+        let (_dir, mut app) = test_app();
+        let project = selected_project_app(&mut app);
+
+        app.handle_action(ActionId::ProjectConfig);
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert_eq!(form.vm.as_deref(), Some("rust"));
+        assert!(form.read_only_editable);
+        assert!(!form.read_only);
+
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        app.handle_key(key(KeyCode::Right));
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert_eq!(form.row, 3);
+        assert!(form.read_only);
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none(), "saving closes the form");
+        let registry = crate::project::ProjectRegistry::load(&app.config.state_dir).unwrap();
+        assert!(registry.get("demo").unwrap().read_only);
+        let raw = std::fs::read_to_string(project.join(project::PROJECT_META_FILE)).unwrap();
+        assert!(
+            !raw.contains("read_only"),
+            "hegn.toml stays presentation-only"
+        );
+    }
+
+    #[test]
+    fn project_settings_leave_read_only_alone_for_unassigned_projects() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        app.screen = Screen::Project;
+        app.open_project = Some(project);
+
+        app.handle_action(ActionId::ProjectConfig);
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert!(form.vm.is_none());
+        assert!(!form.read_only_editable);
+
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        app.handle_key(key(KeyCode::Right));
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert_eq!(form.row, 3);
+        assert!(
+            !form.read_only,
+            "an unassigned project cannot turn read-only"
+        );
     }
 
     #[test]

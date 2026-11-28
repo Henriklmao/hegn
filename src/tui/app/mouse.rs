@@ -1196,6 +1196,7 @@ mod tests {
         app.modal = Some(Modal::ProjectConfig(ProjectConfigForm::new(
             project,
             &crate::project::ProjectMeta::default(),
+            None,
         )));
         app.modal_rows = vec![
             RowHit {
