@@ -232,6 +232,9 @@ mod stage4_tests {
     #[test]
     fn clicking_a_hint_chip_dispatches_its_action() {
         let (_dir, mut app) = app();
+        // Only the active pane renders chips, so focus the VM list to reach the
+        // New VM chip.
+        app.focus = Focus::Vms;
         let (_, hits) = render_sized(&app, 120, 40);
         let chip = hits
             .hints

@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 use crate::tui::app::{ActionId, App, Focus, RowHit};
 use crate::tui::ui::RenderHits;
 
-use super::super::theme::{ACCENT, GREEN, MUTED, ON_ACCENT, TEXT, YELLOW, panel_block, tab_block};
+use super::super::theme::{ACCENT, GREEN, MUTED, ON_ACCENT, TEXT, YELLOW, tab_block};
 use super::super::widgets::{Hint, hint_bar};
 use super::project::render_project_panel;
 use super::projects::render_projects;
@@ -160,13 +160,14 @@ pub(crate) fn render_dashboard(frame: &mut Frame, app: &App, area: Rect) -> Rend
     hits
 }
 
-/// Render a bordered pane, reserving the last row for hint chips when it is
-/// tall enough. Returns the inner content hits and the chips.
+/// Render a bordered pane, reserving the last row for hint chips when the pane
+/// is active and tall enough. Inactive panes render no chips and keep the row
+/// for their body. Returns the inner content hits and the chips.
 fn render_pane<F>(
     frame: &mut Frame,
     app: &App,
     area: Rect,
-    _active: bool,
+    active: bool,
     hints: Vec<Hint<'static>>,
     body: F,
 ) -> (Vec<RowHit>, Vec<crate::tui::app::FooterHit>)
@@ -176,7 +177,8 @@ where
     if area.height == 0 {
         return (Vec::new(), Vec::new());
     }
-    let hint_rows = u16::from(area.height >= MIN_HINT_HEIGHT);
+    let hints = if active { hints } else { Vec::new() };
+    let hint_rows = u16::from(!hints.is_empty() && area.height >= MIN_HINT_HEIGHT);
     let content = Rect {
         height: area.height.saturating_sub(hint_rows),
         ..area
@@ -265,7 +267,7 @@ fn render_vm_list(frame: &mut Frame, app: &App, area: Rect) -> Vec<RowHit> {
 }
 
 pub(crate) fn render_dashboard_preview(frame: &mut Frame, app: &App, area: Rect) {
-    let block = panel_block(" preview ".to_string(), app.focus == Focus::Preview);
+    let block = tab_block(" preview ".to_string(), 4, app.focus == Focus::Preview);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(project) = app.selected_project() else {
@@ -339,7 +341,7 @@ pub(crate) fn render_dashboard_preview(frame: &mut Frame, app: &App, area: Rect)
 
 #[cfg(test)]
 mod tests {
-    use crate::tui::app::Focus;
+    use crate::tui::app::{ActionId, App, Focus};
     use crate::tui::ui::test_support::*;
 
     #[test]
@@ -353,14 +355,12 @@ mod tests {
         assert!(!hits.hints.is_empty(), "panes carry hint chips");
     }
 
-    #[test]
-    fn dashboard_vm_rows_are_clickable() {
-        let (_dir, mut app) = app();
-        app.vms = vec![crate::vm::registry::VmSummary {
+    fn vm_summary(app: &App) -> crate::vm::registry::VmSummary {
+        crate::vm::registry::VmSummary {
             name: "rust".into(),
             harness: crate::config::Harness::Opencode,
             primary: Some("demo".into()),
-            members: 2,
+            members: 1,
             project: app.config.projects_root.join("demo"),
             workspace: app.config.projects_root.join("demo"),
             created_at: chrono::Utc::now(),
@@ -371,7 +371,13 @@ mod tests {
             vcpus: 4,
             memory_mib: 4096,
             error: None,
-        }];
+        }
+    }
+
+    #[test]
+    fn dashboard_vm_rows_are_clickable() {
+        let (_dir, mut app) = app();
+        app.vms = vec![vm_summary(&app)];
         app.focus = Focus::Vms;
         let (text, hits) = render(&app);
         assert!(text.contains("vms (1)"), "{text}");
@@ -397,5 +403,69 @@ mod tests {
         let (text, _) = render(&app);
         assert!(!text.contains("Enter opens · v VM screen"), "{text}");
         assert!(!text.contains("press a to pick a VM"), "{text}");
+    }
+
+    #[test]
+    fn dashboard_only_the_active_pane_renders_hints() {
+        let (_dir, mut app) = app();
+        app.vms = vec![vm_summary(&app)];
+        app.focus = Focus::Projects;
+        let (text, hits) = render(&app);
+        assert!(text.contains("<c> new"), "missing project hints:\n{text}");
+        assert!(
+            !text.contains("<a> assign"),
+            "VM hints leaked while Projects is focused:\n{text}"
+        );
+        assert!(
+            !text.contains("<s> start"),
+            "VM hints leaked while Projects is focused:\n{text}"
+        );
+        assert!(
+            !text.contains("<e> editor"),
+            "details hints leaked while Projects is focused:\n{text}"
+        );
+        assert!(
+            !hits
+                .hints
+                .iter()
+                .any(|hit| hit.action == ActionId::AssignProject),
+            "inactive panes must not register hint hits"
+        );
+
+        app.focus = Focus::Vms;
+        let (text, hits) = render(&app);
+        assert!(text.contains("<a> assign"), "missing VM hints:\n{text}");
+        assert!(
+            !text.contains("<c> new"),
+            "project hints leaked while VMs is focused:\n{text}"
+        );
+        assert!(
+            !text.contains("</> filter"),
+            "project hints leaked while VMs is focused:\n{text}"
+        );
+        assert!(
+            hits.hints
+                .iter()
+                .any(|hit| hit.action == ActionId::AssignProject),
+            "the active VM pane carries its hint hits"
+        );
+    }
+
+    #[test]
+    fn dashboard_panes_keep_their_numbers() {
+        let (_dir, mut app) = app();
+        for (focus, number) in [
+            (Focus::Projects, "[1]"),
+            (Focus::Vms, "[2]"),
+            (Focus::Details, "[3]"),
+            (Focus::Preview, "[4]"),
+        ] {
+            app.focus = focus;
+            let (text, _) = render(&app);
+            assert!(
+                text.contains(number),
+                "missing {number} while {focus:?} is focused:\n{text}"
+            );
+        }
     }
 }
