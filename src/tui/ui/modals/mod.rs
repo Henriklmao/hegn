@@ -105,19 +105,10 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
         Modal::CreateVm(form) => create_vm::render_create_vm_form(frame, app, form, area),
         Modal::AssignProject(form) => assign::render_assign_project(frame, app, form, area),
         Modal::DetachProject(modal) => assign::render_detach_project(frame, app, modal, area),
-        Modal::ForkWorkspace(form) => {
-            ModalHits::buttons(fork::render_fork_workspace(frame, app, form, area))
-        }
+        Modal::ForkWorkspace(form) => fork::render_fork_workspace(frame, app, form, area),
         Modal::DeleteVm(modal) => delete::render_delete_vm(frame, app, modal, area),
         Modal::DeleteProject(modal) => delete::render_delete_project(frame, app, modal, area),
-        Modal::ProjectConfig(form) => {
-            let (footer, scroll) = config::render_project_config(frame, app, form, area);
-            ModalHits {
-                footer,
-                scroll,
-                ..ModalHits::default()
-            }
-        }
+        Modal::ProjectConfig(form) => config::render_project_config(frame, app, form, area),
     }
 }
 

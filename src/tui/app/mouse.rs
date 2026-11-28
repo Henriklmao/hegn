@@ -1030,6 +1030,82 @@ mod tests {
     }
 
     #[test]
+    fn clicking_a_fork_mode_segment_switches_the_mode() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::ForkWorkspace(ForkWorkspaceForm::new("demo", "rust")));
+        app.modal_rows = vec![
+            RowHit {
+                rect: Rect::new(10, 8, 5, 1),
+                index: 0,
+            },
+            RowHit {
+                rect: Rect::new(17, 8, 8, 1),
+                index: 1,
+            },
+        ];
+
+        app.handle_mouse(click(20, 8));
+        let Some(Modal::ForkWorkspace(form)) = &app.modal else {
+            panic!("the fork modal stays open");
+        };
+        assert_eq!(form.mode, ForkMode::Worktree);
+
+        app.handle_mouse(click(12, 8));
+        let Some(Modal::ForkWorkspace(form)) = &app.modal else {
+            panic!("the fork modal stays open");
+        };
+        assert_eq!(form.mode, ForkMode::Clone);
+    }
+
+    #[test]
+    fn clicking_a_project_config_row_selects_and_double_click_cycles() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        app.modal = Some(Modal::ProjectConfig(ProjectConfigForm::new(
+            project,
+            &crate::project::ProjectMeta::default(),
+        )));
+        app.modal_rows = vec![
+            RowHit {
+                rect: Rect::new(10, 10, 40, 1),
+                index: 0,
+            },
+            RowHit {
+                rect: Rect::new(10, 11, 40, 1),
+                index: 1,
+            },
+            RowHit {
+                rect: Rect::new(10, 12, 40, 1),
+                index: 2,
+            },
+        ];
+
+        app.handle_mouse(click(20, 11));
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("one click only selects");
+        };
+        assert_eq!(form.row, 1);
+        assert_eq!(form.integration, None);
+
+        app.handle_mouse(click(20, 11));
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("the project settings modal stays open");
+        };
+        assert_eq!(form.row, 1);
+        assert_eq!(
+            form.integration,
+            Some(Integration::Auto),
+            "a double click cycles the value forward"
+        );
+
+        app.handle_mouse(click(20, 10));
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("the project settings modal stays open");
+        };
+        assert_eq!(form.row, 0);
+    }
+
+    #[test]
     fn mouse_scroll_moves_selection() {
         let (_dir, mut app) = test_app();
         app.set_projects(vec![fake_project("a"), fake_project("b")]);

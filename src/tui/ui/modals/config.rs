@@ -8,10 +8,10 @@ use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::form::{ConfigField, ConfigForm, ConfigRow, FieldKind};
-use crate::tui::app::{ActionId, App, ConfigStepHit, ConfigTabHit, FooterHit, RowHit, ScrollHit};
+use crate::tui::app::{ActionId, App, ConfigStepHit, ConfigTabHit, RowHit};
 
 use super::super::ModalHits;
-use super::super::text::{fit_line, tail, truncate};
+use super::super::text::{fit_line, tail, truncate, wrap_text};
 use super::super::theme::{ACCENT, BORDER, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
 use super::super::widgets::{Chrome, Hint, chrome, hint_line, render_scrollbar, scroll_pane};
 use super::message::render_message;
@@ -376,12 +376,15 @@ pub(crate) fn config_field_lines(
     (lines, steppers)
 }
 
+const PROJECT_CONFIG_WIDTH: u16 = 76;
+const PROJECT_CONFIG_HEIGHT: u16 = 66;
+
 pub(crate) fn render_project_config(
     frame: &mut Frame,
     app: &App,
     form: &crate::tui::app::ProjectConfigForm,
     area: Rect,
-) -> (Vec<FooterHit>, Option<ScrollHit>) {
+) -> ModalHits {
     let marker = |row: usize| if form.row == row { "›" } else { " " };
     let launch_value = match &form.launch {
         Some(name) if name == crate::agent::launch::HARNESS => "harness".to_string(),
@@ -453,12 +456,50 @@ pub(crate) fn render_project_config(
     if let Some(error) = &form.error {
         body.push_str(&format!("\n\n{error}"));
     }
+    let chrome_rect =
+        super::super::theme::centered(area, PROJECT_CONFIG_WIDTH, PROJECT_CONFIG_HEIGHT);
+    let inner = Rect {
+        x: chrome_rect.x.saturating_add(1),
+        y: chrome_rect.y.saturating_add(1),
+        width: chrome_rect.width.saturating_sub(2),
+        height: chrome_rect.height.saturating_sub(2),
+    };
+    // `render_message` wraps every body line independently, so a long project
+    // or file path shifts the Launch/Integration/Auto-launch rows down. Count
+    // the wrapped lines up to each row instead of assuming a fixed offset. The
+    // message is rendered without scrolling, so no offset is applied here.
+    let wrap_width = inner.width.saturating_sub(1) as usize;
+    let mut body_starts = Vec::new();
+    let mut wrapped_lines = 0usize;
+    for line in body.lines() {
+        body_starts.push(wrapped_lines);
+        wrapped_lines += wrap_text(line, wrap_width).len().max(1);
+    }
+    let body_height = inner.height.saturating_sub(1) as usize;
+    let mut rows = Vec::new();
+    for index in 0..crate::tui::app::ProjectConfigForm::ROWS {
+        let Some(start) = body_starts.get(3 + index).copied() else {
+            break;
+        };
+        if start >= body_height {
+            break;
+        }
+        rows.push(RowHit {
+            rect: Rect {
+                x: inner.x.saturating_add(1),
+                y: inner.y.saturating_add(start as u16),
+                width: inner.width.saturating_sub(2),
+                height: 1,
+            },
+            index,
+        });
+    }
     let (footer, scroll) = render_message(
         frame,
         app,
         area,
-        76,
-        66,
+        PROJECT_CONFIG_WIDTH,
+        PROJECT_CONFIG_HEIGHT,
         1,
         "project settings",
         &body,
@@ -480,7 +521,12 @@ pub(crate) fn render_project_config(
             Hint::new("Esc", "Cancel", ActionId::Cancel, "hegn project info"),
         ],
     );
-    (footer, scroll)
+    ModalHits {
+        footer,
+        rows,
+        scroll,
+        ..ModalHits::default()
+    }
 }
 
 #[cfg(test)]
@@ -517,6 +563,57 @@ mod tests {
                 .iter()
                 .any(|hit| hit.action == ActionId::ProjectConfigLaunch)
         );
+        assert_eq!(
+            hits.rows.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0, 1, 2],
+            "launch, integration and auto-launch are clickable"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        for (hit, needle) in hits
+            .rows
+            .iter()
+            .zip(["Launch command", "Integration", "Auto-launch"])
+        {
+            let expected = lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}:\n{text}"));
+            assert_eq!(
+                hit.rect.y as usize, expected,
+                "{needle} must map to its rendered body row"
+            );
+        }
+    }
+
+    #[test]
+    fn project_settings_rows_follow_wrapped_paths() {
+        let (_dir, mut app) = app();
+        let project = app.config.projects_root.join("x".repeat(140));
+        app.screen = Screen::Project;
+        app.open_project = Some(project.clone());
+        app.modal = Some(Modal::ProjectConfig(
+            crate::tui::app::ProjectConfigForm::new(
+                project,
+                &crate::project::ProjectMeta::default(),
+            ),
+        ));
+        let (text, hits, _) = render_buffer(&app, 100, 40);
+        assert_eq!(hits.rows.len(), 3);
+        let lines: Vec<&str> = text.lines().collect();
+        for (hit, needle) in hits
+            .rows
+            .iter()
+            .zip(["Launch command", "Integration", "Auto-launch"])
+        {
+            let expected = lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}:\n{text}"));
+            assert_eq!(
+                hit.rect.y as usize, expected,
+                "{needle} must stay clickable when the header wraps"
+            );
+        }
     }
 
     #[test]
