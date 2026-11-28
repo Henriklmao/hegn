@@ -263,8 +263,9 @@ Project import only creates a symlink. It refuses targets that would expose `/`,
   they share one `ssh_user`, one guest rootfs and one network identity. There is
   no per-session user, PTY proxy, SSH status bar or TUI VT emulator, and no vsock
   session broker. SSH agent and TCP forwarding are disabled.
-- The embedded TUI terminal stays on the serial console; only the palette’s external-attach entry,
-  `hegn attach`/`hegn open` and `vm shell` open SSH sessions.
+- The embedded TUI terminal stays on the serial console; the palette’s external-attach
+  entry, the TUI attach keys (`Enter`/`s`), `hegn attach`/`hegn open` and `vm shell`
+  open SSH sessions.
 - Membership changes need a restart (`hegn vm apply`), which kills running agents
   and SSH sessions.
 

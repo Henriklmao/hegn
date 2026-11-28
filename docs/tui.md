@@ -44,6 +44,7 @@ snapshot and the guest mount path.
 | `↑`/`↓`, `j`/`k` | Move the selection in the focused pane |
 | `Enter` (VMs) | Open the selected VM screen |
 | `Enter` / `o` (projects, details, preview) | Open the project screen and attach its VM over SSH |
+| `s` (VMs) | Attach the selected VM over SSH, starting it if needed |
 | `/` | Filter projects |
 | `v` | Open the selected project's VM screen |
 | `c` | Create a project |
@@ -153,7 +154,7 @@ four numbered sections:
 | `↑`/`↓`, `j`/`k` | Move inside the focused section |
 | `Enter` (projects) | Open the member project and attach the VM over SSH |
 | `Enter` (snapshots) | Restore the selected snapshot |
-| `Enter` (tools) | Attach the VM |
+| `Enter` (tools) | Attach the VM over SSH, starting it if needed |
 | `s` | Attach the VM over SSH, starting it if needed |
 | `S` / `A` | Stop / apply (restart) the VM |
 | `p` | Make the selected project the primary (`/workspace`) |
