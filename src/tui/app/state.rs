@@ -360,9 +360,13 @@ impl App {
         Vec::new()
     }
 
-    /// Load the member list of [`App::vm_open`].
+    /// Load the member list of the open VM or the active project's VM.
+    ///
+    /// The project screen does not set [`App::vm_open`], so using it alone
+    /// cleared the member list on every poll and made a multi-member VM look
+    /// like it had no siblings.
     pub fn refresh_vm_members(&mut self) {
-        let Some(vm) = self.vm_open.clone() else {
+        let Some(vm) = self.vm_open.clone().or_else(|| self.active_vm_name()) else {
             self.clear_vm_members();
             return;
         };
@@ -1002,10 +1006,27 @@ mod tests {
         );
 
         app.enter_project(disp.clone());
+        assert_eq!(
+            app.vm_members.len(),
+            2,
+            "entering a project must keep every VM member"
+        );
         let selected = &app.vm_members[app.vm_member_selected];
         assert!(
             crate::vm::same_project(&selected.path, &disp),
             "entering a project must select its member row"
+        );
+
+        app.refresh_vm_members();
+        assert_eq!(
+            app.vm_members.len(),
+            2,
+            "the periodic refresh must not clear members while a project is open"
+        );
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &disp),
+            "the periodic refresh must keep the open project selected"
         );
     }
 
