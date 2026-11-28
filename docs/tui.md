@@ -109,7 +109,7 @@ terminal only takes the full width when it is too narrow for both columns.
 | `c` (git section) | Create a git checkpoint |
 | `e` / `g` | Editor / lazygit for the project |
 | `Space` | Action palette (project settings, global settings, doctor, …) |
-| `P` | Project settings (`hegn.toml`) |
+| `P` | Project settings (`hegn.toml` + read-only export flag) |
 | `,` | Global settings |
 | `!` | Run doctor |
 | `q` / `Esc` | Back to the dashboard |

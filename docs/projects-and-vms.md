@@ -320,7 +320,8 @@ every other project mounted in the same VM. A parent with worktrees cannot be
 made read-only.
 
 Toggle read-only by re-running `hegn project assign <project> --vm <vm>` with or
-without `--read-only`. The change takes effect on the next start.
+without `--read-only`, or from the TUI with `P` → **Read-only export**. Either
+way the change takes effect on the next start.
 
 ---
 
