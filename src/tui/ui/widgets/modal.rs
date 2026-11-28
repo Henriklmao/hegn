@@ -3,15 +3,20 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 
 use crate::tui::app::{App, FooterHit, RowHit};
+use unicode_width::UnicodeWidthStr;
 
 use super::super::text::{fit_line, truncate};
 use super::super::theme::{ACCENT, CYAN, MUTED, ON_ACCENT, TEXT, centered};
 use super::hints::{Hint, hint_bar};
+
+/// Background for the focused form row. Subtle enough to keep the cyan value
+/// readable while marking the whole row, not only the text.
+pub(crate) const FOCUS_BG: Color = Color::Rgb(30, 41, 59);
 
 /// Preferred modal geometry and chrome.
 pub struct Chrome<'a> {
@@ -157,18 +162,41 @@ fn draw_field(
         return Rect::default();
     }
     let y = inner.y + row;
+    let width = inner.width.saturating_sub(1) as usize;
     let field_style = if focused {
-        Style::default().fg(CYAN).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(CYAN)
+            .bg(FOCUS_BG)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(TEXT)
     };
-    let line = Line::from(vec![
-        Span::styled(format!(" {label:<10}"), Style::default().fg(MUTED)),
+    let label_style = if focused {
+        Style::default().fg(MUTED).bg(FOCUS_BG)
+    } else {
+        Style::default().fg(MUTED)
+    };
+    let mut spans = vec![
+        Span::styled(format!(" {label:<10}"), label_style),
         Span::styled(value.to_string(), field_style),
-        Span::styled(if focused { "▌" } else { "" }, Style::default().fg(CYAN)),
-    ]);
+        Span::styled(
+            if focused { "▌" } else { "" },
+            Style::default().fg(CYAN).bg(FOCUS_BG),
+        ),
+    ];
+    if focused {
+        // Fill the rest of the content row so the highlight spans the field.
+        let used = format!(" {label:<10}").width() + value.width() + 1;
+        if used < width {
+            spans.push(Span::styled(
+                " ".repeat(width - used),
+                Style::default().bg(FOCUS_BG),
+            ));
+        }
+    }
+    let line = Line::from(spans);
     frame.render_widget(
-        Paragraph::new(fit_line(line, inner.width.saturating_sub(1) as usize)),
+        Paragraph::new(fit_line(line, width)),
         Rect {
             x: inner.x,
             y,

@@ -12,7 +12,7 @@ mod hints;
 mod modal;
 
 pub(crate) use hints::{Hint, hint_bar};
-pub(crate) use modal::{Chrome, chrome, field, hint_line};
+pub(crate) use modal::{Chrome, chrome, field, field_hit, hint_line};
 
 use super::text::fit_line;
 use super::theme::{ACCENT, BORDER, TEXT};

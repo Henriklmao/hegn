@@ -88,6 +88,9 @@ impl App {
                 if matches!(self.modal, Some(Modal::Config(_))) {
                     return self.click_config_row(pos);
                 }
+                if matches!(self.modal, Some(Modal::AddProject(_))) {
+                    return self.click_add_project(pos);
+                }
                 if self
                     .terminal_strip_hit
                     .is_some_and(|rect| rect_contains(rect, pos))
@@ -231,7 +234,7 @@ impl App {
     }
 
     /// True when the same logical row was clicked twice inside the window.
-    fn is_double_click(&mut self, key: String) -> bool {
+    pub(super) fn is_double_click(&mut self, key: String) -> bool {
         let now = Instant::now();
         let double = self.last_click.as_ref().is_some_and(|(at, previous)| {
             previous == &key && now.duration_since(*at) < DOUBLE_CLICK
@@ -659,6 +662,125 @@ mod tests {
         }];
         app.handle_mouse(click(45, 2));
         assert_eq!(app.focus, Focus::Preview);
+    }
+
+    #[test]
+    fn clicking_an_add_project_field_focuses_it() {
+        let (_dir, mut app) = test_app();
+        let mut form = AddProjectForm::new(AddTab::Link);
+        form.suggestions = vec![PathBuf::from("/projects/alpha")];
+        form.suggestion_cursor = Some(0);
+        form.error = Some("stale".into());
+        app.modal = Some(Modal::AddProject(form));
+        app.modal_fields = vec![
+            RowHit {
+                rect: Rect::new(2, 4, 20, 1),
+                index: 0,
+            },
+            RowHit {
+                rect: Rect::new(2, 6, 20, 1),
+                index: 1,
+            },
+            RowHit {
+                rect: Rect::new(2, 8, 20, 1),
+                index: 2,
+            },
+        ];
+
+        app.handle_mouse(click(4, 6));
+
+        let Some(Modal::AddProject(form)) = &app.modal else {
+            panic!("the add-project modal stays open");
+        };
+        assert_eq!(form.focus, AddFocus::Name);
+        assert!(form.suggestions.is_empty(), "a text field closes the list");
+        assert!(form.error.is_none(), "a click clears the old error");
+    }
+
+    #[test]
+    fn clicking_the_add_project_vm_row_steps_or_focuses() {
+        let (_dir, mut app) = test_app();
+        app.vms = vec![fake_vm(&app, "rust", app.config.projects_root.join("demo"))];
+        app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::Link)));
+        app.modal_fields = vec![RowHit {
+            rect: Rect::new(10, 8, 30, 1),
+            index: 2,
+        }];
+
+        app.handle_mouse(click(25, 8));
+        assert!(
+            matches!(&app.modal, Some(Modal::AddProject(form))
+                if form.focus == AddFocus::Vm && form.vm.is_none()),
+            "the middle third only focuses"
+        );
+
+        app.handle_mouse(click(38, 8));
+        assert!(
+            matches!(&app.modal, Some(Modal::AddProject(form))
+                if form.vm.as_deref() == Some("rust")),
+            "the right third steps forward"
+        );
+
+        app.handle_mouse(click(12, 8));
+        assert!(
+            matches!(&app.modal, Some(Modal::AddProject(form))
+                if form.vm.is_none()),
+            "the left third steps back"
+        );
+    }
+
+    #[test]
+    fn clicking_an_add_project_suggestion_selects_and_double_click_applies() {
+        let (_dir, mut app) = test_app();
+        let mut form = AddProjectForm::new(AddTab::Link);
+        form.suggestions = vec![
+            PathBuf::from("/projects/alpha"),
+            PathBuf::from("/projects/beta"),
+        ];
+        app.modal = Some(Modal::AddProject(form));
+        app.modal_rows = vec![
+            RowHit {
+                rect: Rect::new(2, 12, 30, 1),
+                index: 0,
+            },
+            RowHit {
+                rect: Rect::new(2, 13, 30, 1),
+                index: 1,
+            },
+        ];
+
+        app.handle_mouse(click(4, 13));
+        let Some(Modal::AddProject(form)) = &app.modal else {
+            panic!("the add-project modal stays open");
+        };
+        assert_eq!(form.suggestion_cursor, Some(1));
+        assert!(form.path.is_empty(), "one click only selects");
+
+        app.handle_mouse(click(4, 13));
+        let Some(Modal::AddProject(form)) = &app.modal else {
+            panic!("the add-project modal stays open");
+        };
+        assert_eq!(form.path, "/projects/beta");
+        assert!(form.suggestions.is_empty(), "applying closes the list");
+    }
+
+    #[test]
+    fn clicks_are_ignored_while_add_project_is_busy() {
+        let (_dir, mut app) = test_app();
+        let mut form = AddProjectForm::new(AddTab::Link);
+        form.busy = Some("clone".into());
+        app.modal = Some(Modal::AddProject(form));
+        app.modal_fields = vec![RowHit {
+            rect: Rect::new(2, 6, 20, 1),
+            index: 1,
+        }];
+
+        app.handle_mouse(click(4, 6));
+
+        let Some(Modal::AddProject(form)) = &app.modal else {
+            panic!("the add-project modal stays open");
+        };
+        assert_eq!(form.focus, AddFocus::Path, "the link tab starts on Path");
     }
 
     #[test]

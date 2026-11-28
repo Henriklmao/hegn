@@ -11,6 +11,7 @@ use crate::project::{self, Project, ProjectEntry, ProjectKind, ProjectRegistry};
 use crate::security::Decision;
 use crate::shared::path_complete::{complete_dirs, zoxide_dirs};
 
+use super::util::rect_contains;
 use super::*;
 
 impl App {
@@ -57,11 +58,7 @@ impl App {
             KeyCode::Up if form.suggestions_open() => form.move_suggestion(-1),
             KeyCode::Down if form.suggestions_open() => form.move_suggestion(1),
             KeyCode::Enter if form.suggestions_open() => {
-                if let Some(path) = form.selected_suggestion() {
-                    form.path = path.display().to_string();
-                    form.clear_suggestions();
-                    form.error = None;
-                }
+                apply_selected_suggestion(&mut form);
             }
             KeyCode::Enter => return self.submit_add_project(form),
             KeyCode::Char(' ') if form.focus == AddFocus::Vm => self.cycle_add_vm(&mut form, 1),
@@ -176,7 +173,7 @@ impl App {
         }
     }
 
-    fn cycle_add_vm(&self, form: &mut AddProjectForm, delta: isize) {
+    pub(super) fn cycle_add_vm(&self, form: &mut AddProjectForm, delta: isize) {
         let mut choices: Vec<Option<String>> = vec![None];
         choices.extend(self.vms.iter().map(|vm| Some(vm.name.clone())));
         let current = choices
@@ -185,6 +182,59 @@ impl App {
             .unwrap_or(0);
         let len = choices.len() as isize;
         form.vm = choices[(current as isize + delta).rem_euclid(len) as usize].clone();
+    }
+
+    /// Mouse click inside the add-project modal: a field row takes focus, the
+    /// VM row steps on its outer thirds, and suggestion rows select (a double
+    /// click applies the path just like `Enter`).
+    pub(super) fn click_add_project(&mut self, pos: (u16, u16)) -> Vec<Effect> {
+        let field = self
+            .modal_fields
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .copied();
+        let row = self
+            .modal_rows
+            .iter()
+            .find(|hit| rect_contains(hit.rect, pos))
+            .copied();
+        let Some(Modal::AddProject(mut form)) = self.modal.take() else {
+            return Vec::new();
+        };
+        if form.busy.is_some() {
+            self.modal = Some(Modal::AddProject(form));
+            return Vec::new();
+        }
+        if let Some(hit) = field {
+            let focus = form
+                .fields()
+                .get(hit.index)
+                .copied()
+                .unwrap_or(AddFocus::Name);
+            if focus == AddFocus::Vm {
+                // Left third steps back, middle focuses, right third steps on.
+                let third = (hit.rect.width / 3).max(1);
+                let offset = pos.0.saturating_sub(hit.rect.x);
+                if offset < third {
+                    self.cycle_add_vm(&mut form, -1);
+                } else if offset >= hit.rect.width.saturating_sub(third) {
+                    self.cycle_add_vm(&mut form, 1);
+                }
+                form.focus = AddFocus::Vm;
+            } else {
+                form.focus = focus;
+                form.clear_suggestions();
+                form.error = None;
+            }
+        } else if let Some(hit) = row {
+            form.suggestion_cursor = Some(hit.index);
+            form.error = None;
+            if self.is_double_click(format!("add-suggestion:{}", hit.index)) {
+                apply_selected_suggestion(&mut form);
+            }
+        }
+        self.modal = Some(Modal::AddProject(form));
+        Vec::new()
     }
 
     pub(super) fn submit_add_project(&mut self, mut form: AddProjectForm) -> Vec<Effect> {
@@ -471,6 +521,16 @@ impl App {
         registry.upsert(entry)?;
         self.refresh_project_entries();
         Ok(())
+    }
+}
+
+/// Move the selected path suggestion into the form and close the list, exactly
+/// like `Enter` on an open suggestion list.
+fn apply_selected_suggestion(form: &mut AddProjectForm) {
+    if let Some(path) = form.selected_suggestion() {
+        form.path = path.display().to_string();
+        form.clear_suggestions();
+        form.error = None;
     }
 }
 
