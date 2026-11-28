@@ -275,6 +275,14 @@ impl VmManager {
     /// host-key cache is cleared before every probe and once more at the end,
     /// so the next attach accepts the host key that is current at that time.
     fn wait_for_guest_ssh(&self, report: &VmReport) -> Result<()> {
+        self.wait_for_ssh(report, true)
+    }
+
+    /// Probe SSH, optionally waiting for the cloud-init marker first.
+    ///
+    /// A running VM has already finished cloud-init; waiting for the marker in
+    /// its serial log would only add the full timeout when the log rotated.
+    fn wait_for_ssh(&self, report: &VmReport, wait_for_cloud_init: bool) -> Result<()> {
         if !self.config.cloud_init {
             return Ok(());
         }
@@ -299,7 +307,7 @@ impl VmManager {
         // Cloud-init rotates the guest host keys near the end of its run. Wait
         // for that marker before probing SSH; a missing or unreadable log is
         // not fatal, the SSH timeout below still applies.
-        if let Some(log) = &report.serial_log {
+        if wait_for_cloud_init && let Some(log) = &report.serial_log {
             let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
                 if cloud_init_finished(log) {
@@ -413,11 +421,11 @@ impl VmManager {
     /// it must not fall back to the embedded serial console, and SSH is only
     /// usable after cloud-init finished and the host key is current.
     pub fn ensure_ssh_ready(&self) -> Result<()> {
-        let report = if self.is_running() {
-            self.status()?
-        } else {
-            self.start()?
-        };
+        if self.is_running() {
+            let report = self.status()?;
+            return self.wait_for_ssh(&report, false);
+        }
+        let report = self.start()?;
         self.wait_for_guest_ssh(&report)
     }
 }
