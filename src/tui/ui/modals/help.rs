@@ -309,16 +309,28 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 cli: "—",
             },
             HelpRow {
-                keys: "Space → Doctor",
-                mouse: "click entry",
+                keys: "P",
+                mouse: "click “settings”",
+                action: "Edit the project settings",
+                cli: "hegn config edit project <project>",
+            },
+            HelpRow {
+                keys: "!",
+                mouse: "click “doctor”",
                 action: "Run host checks and setup",
                 cli: "hegn doctor",
             },
             HelpRow {
-                keys: "Space → Settings",
+                keys: ", → Settings",
                 mouse: "click entry",
                 action: "Edit the global config",
                 cli: "hegn config edit",
+            },
+            HelpRow {
+                keys: "1 / 2 / 3",
+                mouse: "click tab",
+                action: "Switch the settings page",
+                cli: "—",
             },
             HelpRow {
                 keys: "Space → Download images",
