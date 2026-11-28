@@ -51,7 +51,7 @@ pub(crate) fn vm_hints(app: &App) -> Vec<Hint<'static>> {
             ActionId::AssignProject,
             "hegn project assign",
         ),
-        Hint::new("s", "start", ActionId::StartVm, "hegn vm start"),
+        Hint::new("s", "attach", ActionId::StartVm, "hegn attach --vm <vm>"),
         Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
     ]
 }
@@ -481,7 +481,7 @@ mod tests {
             "VM hints leaked while Projects is focused:\n{text}"
         );
         assert!(
-            !text.contains("<s> start"),
+            !text.contains("<s> attach"),
             "VM hints leaked while Projects is focused:\n{text}"
         );
         assert!(

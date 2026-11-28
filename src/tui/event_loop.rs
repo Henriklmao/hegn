@@ -97,6 +97,15 @@ pub(super) fn run_loop(
             );
             spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
         }
+        if let Some(vm) = app.pending_attach.take() {
+            handle_effects(
+                terminal,
+                app,
+                vec![Effect::AttachConsole { vm }],
+                scan_tx,
+                runtime,
+            )?;
+        }
         if let Some((spec, vm, project)) = app.take_due_launch() {
             handle_effects(
                 terminal,
@@ -139,6 +148,16 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                 }
             }
             Ok(ScanMessage::StartFailed(err)) => app.fail_start(err),
+            Ok(ScanMessage::SshReady { vm }) => {
+                app.refresh_vms();
+                app.pending_attach = Some(vm);
+            }
+            Ok(ScanMessage::SshFailed { vm, error }) => {
+                app.refresh_vms();
+                let message = format!("SSH attach to {vm} failed: {error}");
+                app.toast(message.clone(), ToastLevel::Error);
+                app.show_error("SSH attach failed", message);
+            }
             Ok(ScanMessage::VmsChanged { note, level }) => {
                 app.refresh_vms();
                 app.toast(note, level);
@@ -507,6 +526,38 @@ mod tests {
                 );
             }
             other => panic!("expected the doctor modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_scan_queues_the_ssh_attach_only_after_readiness() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+
+        tx.send(ScanMessage::SshReady { vm: "rust".into() })
+            .unwrap();
+        drain_scan(&mut app, &rx);
+        assert_eq!(app.pending_attach.as_deref(), Some("rust"));
+
+        tx.send(ScanMessage::SshFailed {
+            vm: "rust".into(),
+            error: "sshd did not start".into(),
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        assert_eq!(
+            toast(&app),
+            (
+                "SSH attach to rust failed: sshd did not start",
+                ToastLevel::Error
+            )
+        );
+        match &app.modal {
+            Some(Modal::Error { title, message, .. }) => {
+                assert_eq!(title, "SSH attach failed");
+                assert!(message.contains("sshd did not start"));
+            }
+            other => panic!("expected the SSH error modal, got {other:?}"),
         }
     }
 

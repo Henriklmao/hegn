@@ -255,7 +255,7 @@ impl App {
                     self.open_selected_projects_vm()
                 }
             }
-            ActionId::StartVm | ActionId::Shell => self.attach_active_vm(),
+            ActionId::StartVm | ActionId::Shell => self.attach_active_vm_ssh(),
             ActionId::StopVm => self.stop_selected_vm(),
             ActionId::ApplyVm => self.apply_selected_vm(),
             ActionId::DeleteVm => self.confirm_delete_vm(),
@@ -658,7 +658,7 @@ mod tests {
 
         assert!(matches!(
             app.handle_action(ActionId::StartVm).as_slice(),
-            [Effect::AttachVm { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm }] if vm == "rust"
         ));
         assert!(matches!(
             app.handle_action(ActionId::StopVm).as_slice(),

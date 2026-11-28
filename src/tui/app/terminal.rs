@@ -87,6 +87,28 @@ impl App {
         self.attach_project_vm()
     }
 
+    /// Attach the active VM over SSH, booting it first when needed.
+    pub(super) fn attach_active_vm_ssh(&mut self) -> Vec<Effect> {
+        let vm = self.active_vm_name().or_else(|| {
+            self.session
+                .as_ref()
+                .map(|session| session.vm_name().to_string())
+        });
+        let Some(vm) = vm else {
+            self.toast("no VM selected", ToastLevel::Warn);
+            return Vec::new();
+        };
+        self.request_ssh_attach(vm)
+    }
+
+    /// Queue the external SSH attach; the worker starts the VM and waits for
+    /// sshd before the event loop suspends the TUI.
+    pub(super) fn request_ssh_attach(&mut self, vm: String) -> Vec<Effect> {
+        self.pending_launch = None;
+        self.vm.note = Some(format!("preparing SSH attach to {vm}"));
+        vec![Effect::AttachSsh { vm }]
+    }
+
     /// Start/attach one VM by name and prepare the embedded terminal.
     pub(super) fn attach_vm(&mut self, name: &str) -> Vec<Effect> {
         if self.vm.state == VmUiState::Starting {

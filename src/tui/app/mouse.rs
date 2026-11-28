@@ -251,7 +251,7 @@ impl App {
                             crate::tui::app::VmSection::Snapshots => {
                                 self.confirm_restore_snapshot()
                             }
-                            crate::tui::app::VmSection::Tools => self.attach_active_vm(),
+                            crate::tui::app::VmSection::Tools => self.attach_active_vm_ssh(),
                             crate::tui::app::VmSection::Health => Vec::new(),
                         };
                     }
@@ -657,9 +657,8 @@ mod tests {
 
         assert!(matches!(
             effects.as_slice(),
-            [Effect::StartVm { vm, .. }] if vm == "rust"
+            [Effect::AttachSsh { vm }] if vm == "rust"
         ));
-        assert_eq!(app.vm.state, VmUiState::Starting);
     }
 
     #[test]

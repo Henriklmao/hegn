@@ -416,8 +416,8 @@ impl App {
                 self.open_project_via_path(path)
             }
             KeyCode::Enter if self.focus == Focus::Snapshots => self.confirm_restore_snapshot(),
-            KeyCode::Enter if self.focus == Focus::Tools => self.attach_active_vm(),
-            KeyCode::Char('s') => self.attach_active_vm(),
+            KeyCode::Enter if self.focus == Focus::Tools => self.attach_active_vm_ssh(),
+            KeyCode::Char('s') => self.attach_active_vm_ssh(),
             KeyCode::Char('S') => self.stop_selected_vm(),
             KeyCode::Char('A') => self.apply_selected_vm(),
             KeyCode::Char('p') => self.set_selected_primary(),
@@ -1306,7 +1306,12 @@ mod tests {
 
         assert!(matches!(
             app.handle_key(key(KeyCode::Char('s'))).as_slice(),
-            [Effect::AttachVm { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm }] if vm == "rust"
+        ));
+        app.focus = Focus::Tools;
+        assert!(matches!(
+            app.handle_key(key(KeyCode::Enter)).as_slice(),
+            [Effect::AttachSsh { vm }] if vm == "rust"
         ));
         assert!(matches!(
             app.handle_key(key(KeyCode::Char('S'))).as_slice(),

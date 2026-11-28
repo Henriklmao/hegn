@@ -49,8 +49,8 @@ pub(crate) fn hints(section: VmSection) -> Vec<Hint<'static>> {
             ),
         ],
         VmSection::Tools => vec![
-            Hint::new("Enter", "shell", ActionId::Shell, "hegn attach --vm <vm>"),
-            Hint::new("s", "start", ActionId::StartVm, "hegn vm start"),
+            Hint::new("Enter", "attach", ActionId::Shell, "hegn attach --vm <vm>"),
+            Hint::new("s", "attach", ActionId::StartVm, "hegn attach --vm <vm>"),
             Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
             Hint::new("A", "apply", ActionId::ApplyVm, "hegn vm apply"),
             Hint::new(
@@ -241,8 +241,8 @@ mod tests {
         app.open_vm_screen("rust".into());
         app.focus = Focus::Tools;
         let (text, hits) = render(&app);
-        assert!(text.contains("<Enter> shell"), "{text}");
-        assert!(text.contains("<s> start"), "{text}");
+        assert!(text.contains("<Enter> attach"), "{text}");
+        assert!(text.contains("<s> attach"), "{text}");
         assert!(text.contains("<A> apply"), "{text}");
         assert!(hits.hints.iter().any(|h| h.action == ActionId::ApplyVm));
     }
@@ -259,7 +259,7 @@ mod tests {
             "missing snapshot hints:\n{text}"
         );
         assert!(
-            !text.contains("<s> start"),
+            !text.contains("<s> attach"),
             "Tools hints leaked while Snapshots is focused:\n{text}"
         );
         assert!(

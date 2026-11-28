@@ -208,7 +208,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             HelpRow {
                 keys: "Enter",
                 mouse: "double-click row",
-                action: "Open member · shell · restore",
+                action: "Open member · attach over SSH · restore",
                 cli: "hegn open · hegn attach",
             },
             HelpRow {
@@ -226,8 +226,8 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             HelpRow {
                 keys: "s / S / A",
                 mouse: "click chip",
-                action: "Start, stop or apply the VM",
-                cli: "hegn vm start · stop · apply",
+                action: "Attach over SSH, stop or apply the VM",
+                cli: "hegn attach · hegn vm stop · apply",
             },
             HelpRow {
                 keys: "D",
@@ -528,7 +528,7 @@ mod tests {
             "the section title is English:\n{text}"
         );
         assert!(text.contains("hegn project create"), "{text}");
-        assert!(text.contains("hegn vm start"), "{text}");
+        assert!(text.contains("Attach over SSH"), "{text}");
         assert!(
             hits.footer
                 .iter()

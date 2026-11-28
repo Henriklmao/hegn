@@ -24,9 +24,9 @@ use crate::session::ssh::{SshIdentity, SshTarget, TitleGuard};
 use crate::tui::App;
 use crate::tui::app::{Effect, ToastLevel};
 use crate::tui::jobs::{
-    spawn_apply_vm, spawn_assign_project, spawn_attach_vm, spawn_clone, spawn_create_vm,
-    spawn_delete_vm, spawn_fork_workspace, spawn_image_download, spawn_scan, spawn_set_primary,
-    spawn_start_vm, spawn_stop_vm, spawn_unassign_project,
+    spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm, spawn_clone,
+    spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download, spawn_scan,
+    spawn_set_primary, spawn_start_vm, spawn_stop_vm, spawn_unassign_project,
 };
 use crate::tui::launch::launch_agent;
 use crate::tui::messages::ScanMessage;
@@ -393,6 +393,11 @@ pub(super) fn handle_effects(
             Effect::AttachVm { vm } => {
                 app.toast(format!("attaching to VM {vm}…"), ToastLevel::Info);
                 spawn_attach_vm(app.config.clone(), vm, scan_tx.clone());
+            }
+            Effect::AttachSsh { vm } => {
+                app.pending_launch = None;
+                app.toast(format!("preparing SSH attach to {vm}…"), ToastLevel::Info);
+                spawn_attach_ssh(app.config.clone(), vm, scan_tx.clone());
             }
             Effect::ApplyVm { vm } => {
                 app.toast(format!("restarting VM {vm}…"), ToastLevel::Info);
