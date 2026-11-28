@@ -18,6 +18,13 @@ inactive panes and sections render no hint row. The footer carries only the four
 pane tabs and the global `Space`, `?` and `q` actions. Hovering a chip
 highlights it, and keyboard input clears the hover state.
 
+Every action is also reachable with the mouse: click a pane title or section
+header to focus it, click a row to select it, double-click a row to open or
+attach, and click a hint chip to run its action. Dialogs focus a field when you
+click its row, switch tabs by clicking them, and step values by clicking the
+`‹`/`›` arrows. The mouse wheel scrolls the focused list or dialog. While a
+dialog is open it owns the footer; the screen footer behind it is hidden.
+
 ---
 
 ## Dashboard
