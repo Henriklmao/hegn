@@ -248,9 +248,6 @@ pub(crate) fn render_add_project(
         chunks[1],
         &[
             Hint::new("Tab", "field", ActionId::NextField, "—"),
-            Hint::new("1", "new", ActionId::AddTabNew, "hegn project create"),
-            Hint::new("2", "link", ActionId::AddTabLink, "hegn project import"),
-            Hint::new("3", "clone", ActionId::AddTabClone, "hegn project clone"),
             Hint::new("Enter", submit, ActionId::SubmitAdd, "hegn project add"),
             Hint::new("Esc", "cancel", ActionId::Close, "—"),
         ],
@@ -509,6 +506,41 @@ mod tests {
             hits.footer
                 .iter()
                 .any(|hit| hit.action == ActionId::SubmitAdd)
+        );
+    }
+
+    #[test]
+    fn add_project_footer_does_not_duplicate_the_tab_numbers() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::New)));
+        let (text, hits) = render(&app);
+
+        // The chrome tab strip already shows "1 New 2 Link 3 Clone".
+        for duplicate in ["<1> new", "<2> link", "<3> clone"] {
+            assert!(
+                !text.contains(duplicate),
+                "{duplicate} still rendered:\n{text}"
+            );
+        }
+        for hint in ["<Tab> field", "<Enter>", "<Esc> cancel"] {
+            assert!(text.contains(hint), "{hint} missing:\n{text}");
+        }
+        assert!(
+            hits.footer
+                .iter()
+                .any(|hit| hit.action == ActionId::NextField)
+        );
+        assert!(
+            hits.footer
+                .iter()
+                .any(|hit| hit.action == ActionId::SubmitAdd)
+        );
+        assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Close));
+        // The clickable tab strip cells are still recorded.
+        assert!(
+            hits.footer
+                .iter()
+                .any(|hit| hit.action == ActionId::AddTabClone)
         );
     }
 
