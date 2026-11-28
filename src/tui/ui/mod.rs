@@ -99,7 +99,13 @@ pub fn draw(frame: &mut Frame, app: &App) -> UiHits {
         Screen::Project => screens::project::render_project(frame, app, chunks[1]),
         Screen::Vm => screens::vm::render_vm(frame, app, chunks[1]),
     };
-    let mut footer_hits = footer::render_footer(frame, app, chunks[2]);
+    // A dialog owns the interaction: the screen footer behind it must not
+    // advertise actions that the modal would not run.
+    let mut footer_hits = if app.modal.is_none() {
+        footer::render_footer(frame, app, chunks[2])
+    } else {
+        Vec::new()
+    };
     let hints = hits.hints;
     let mut config = Vec::new();
     let mut config_steppers = Vec::new();
@@ -158,7 +164,10 @@ pub(crate) struct RenderHits {
 mod tests {
     use crate::config::Harness;
     use crate::config::form::ConfigForm;
-    use crate::tui::app::{AddProjectForm, AddTab, CreateVmForm, HelpState, Modal, PaletteState};
+    use crate::tui::app::{
+        AddProjectForm, AddTab, ConfirmAction, ConfirmPrompt, CreateVmForm, HelpState, Modal,
+        PaletteState,
+    };
     use crate::tui::ui::test_support::*;
 
     #[test]
@@ -166,6 +175,27 @@ mod tests {
         let (_dir, app) = app();
         let (text, _) = render(&app);
         assert!(text.contains("/ filter"), "{text}");
+    }
+
+    #[test]
+    fn dialogs_do_not_advertise_the_screen_footer() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::Confirm(ConfirmPrompt {
+            title: "confirm".into(),
+            message: "safe".into(),
+            confirm_label: "yes".into(),
+            action: ConfirmAction::SetupEnvironment,
+            scroll: 0,
+        }));
+        let (text, hits) = render_sized(&app, 120, 40);
+        assert!(!text.contains("<Space> Actions"), "{text}");
+        assert!(
+            !hits
+                .footer
+                .iter()
+                .any(|hit| hit.action == crate::tui::app::ActionId::Quit),
+            "only the dialog footer is interactive"
+        );
     }
 
     #[test]
