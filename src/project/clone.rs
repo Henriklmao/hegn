@@ -1,14 +1,16 @@
 //! Safe `git clone` into the projects root.
 //!
 //! The clone runs with repository hooks, fsmonitor, LFS smudging and local
-//! protocol access disabled, into a temporary sibling directory that is only
-//! renamed into place after git succeeds. The repository is scanned afterwards;
-//! nothing from the cloned repository is executed on the host.
+//! protocol access disabled, into an unpredictably named private temporary
+//! sibling directory that is only renamed into place after git succeeds. The
+//! repository is scanned afterwards; nothing from the cloned repository is
+//! executed on the host.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
@@ -19,11 +21,23 @@ use super::scan::{RepoReport, scan_repo};
 
 /// Everything needed to run one clone. The inspection is kept so the caller can
 /// show tirith findings before executing.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClonePlan {
     pub url: String,
     pub target: PathBuf,
     pub inspection: Inspection,
+}
+
+impl std::fmt::Debug for ClonePlan {
+    /// Never render credentials, even if a caller logs the plan.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("ClonePlan")
+            .field("url", &redact_clone_url(&self.url))
+            .field("target", &self.target)
+            .field("inspection", &self.inspection)
+            .finish()
+    }
 }
 
 /// A cloned repository plus its security scan.
@@ -147,6 +161,49 @@ pub fn redact_clone_url(url: &str) -> String {
     )
 }
 
+/// Build the command string handed to the security engine.
+///
+/// The engine inspects the *original* URL: a credential must never be able to
+/// hide a dangerous URL from inspection. The findings are redacted afterwards,
+/// before anything is printed or stored.
+fn inspect_command(url: &str, target: &Path) -> String {
+    format!("git clone -- {url} {}", target.display())
+}
+
+/// Credentials embedded in a URL authority (`user:token@host`), if any.
+///
+/// A bare user name (scp-style `git@host:path`) is not a secret; only a
+/// `user:password` pair is.
+fn url_credentials(url: &str) -> Option<&str> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let (userinfo, _host) = authority.rsplit_once('@')?;
+    userinfo.contains(':').then_some(userinfo)
+}
+
+fn redact_text(text: &str, url: &str, redacted: &str, credentials: Option<&str>) -> String {
+    let text = text.replace(url, redacted);
+    match credentials {
+        Some(credentials) => text.replace(credentials, "***"),
+        None => text,
+    }
+}
+
+/// Strip credentials from inspection findings before they are shown or stored.
+///
+/// The engine saw the real URL, so a finding may quote it (or just its
+/// userinfo). Both forms are replaced with the redacted URL or `***`.
+fn redact_inspection(inspection: &mut Inspection, url: &str) {
+    let redacted = redact_clone_url(url);
+    let credentials = url_credentials(url);
+    for finding in &mut inspection.findings {
+        finding.title = redact_text(&finding.title, url, &redacted, credentials);
+        finding.description = redact_text(&finding.description, url, &redacted, credentials);
+    }
+}
+
 /// Build a clone plan after validating the URL, name and security inspection.
 ///
 /// `Decision::Block` is an error. `Decision::Warn` is carried in the plan; the
@@ -168,12 +225,8 @@ pub fn plan_clone(
         }
     }
 
-    let command = format!(
-        "git clone -- {} {}",
-        redact_clone_url(url),
-        target.display()
-    );
-    let inspection = engine.inspect(&command, Some(root));
+    let mut inspection = engine.inspect(&inspect_command(url, &target), Some(root));
+    redact_inspection(&mut inspection, url);
     if inspection.decision == Decision::Block {
         bail!(
             "clone blocked by the security policy:\n{}",
@@ -221,18 +274,7 @@ fn run_clone(plan: &ClonePlan, allow_file_protocol: bool) -> Result<CloneOutcome
         }
     }
 
-    let temp = root.join(format!(".clone-{name}-{}", std::process::id()));
-    match fs::symlink_metadata(&temp) {
-        Ok(_) => bail!(
-            "temporary clone directory {} already exists; remove it and retry",
-            temp.display()
-        ),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("failed to inspect {}", temp.display()));
-        }
-    }
-
+    let temp = create_clone_temp_dir(root, &name)?;
     let result = clone_into(plan, &temp, allow_file_protocol).and_then(|()| {
         fs::rename(&temp, &plan.target).with_context(|| {
             format!(
@@ -251,6 +293,56 @@ fn run_clone(plan: &ClonePlan, allow_file_protocol: bool) -> Result<CloneOutcome
         path: plan.target.clone(),
         report,
     })
+}
+
+/// Create the private temporary sibling a clone is written into.
+///
+/// The name carries an unpredictable suffix and the directory is created with
+/// `0700` and `create` semantics, which fail on any pre-existing entry
+/// (including a symlink). Another local process therefore cannot pre-create the
+/// path, plant a link there, or make the clone write through one.
+fn create_clone_temp_dir(root: &Path, name: &str) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+
+    for _ in 0..16 {
+        let candidate = root.join(format!(".clone-{name}-{}", random_suffix()));
+        match fs::DirBuilder::new().mode(0o700).create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create a temporary clone directory in {}",
+                        root.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "failed to allocate a temporary clone directory in {}; remove stale .clone-* entries \
+         and retry",
+        root.display()
+    )
+}
+
+/// Sixteen hex characters from the kernel CSPRNG.
+///
+/// The fallback still mixes the clock and pid so a retry cannot loop forever if
+/// `getrandom` is unavailable; `create` still refuses any existing path.
+fn random_suffix() -> String {
+    let mut bytes = [0u8; 8];
+    // Safety: `bytes` is valid for `len` bytes and `getrandom` never writes
+    // past the provided length.
+    let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    if filled == bytes.len() as isize {
+        return hex::encode(bytes);
+    }
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    format!("{unique:x}{:x}", std::process::id())
 }
 
 fn clone_into(plan: &ClonePlan, temp: &Path, allow_file_protocol: bool) -> Result<()> {
@@ -454,6 +546,17 @@ mod tests {
         String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
+    fn source_repo() -> tempfile::TempDir {
+        let source = tempfile::tempdir().unwrap();
+        git(source.path(), &["init", "--quiet"]);
+        git(source.path(), &["config", "user.email", "test@example.com"]);
+        git(source.path(), &["config", "user.name", "Test"]);
+        std::fs::write(source.path().join("README.md"), "# demo\n").unwrap();
+        git(source.path(), &["add", "."]);
+        git(source.path(), &["commit", "--quiet", "-m", "init"]);
+        source
+    }
+
     #[test]
     fn clone_disables_hooks_and_lfs_smudge() {
         let source = tempfile::tempdir().unwrap();
@@ -541,5 +644,102 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty(), "leftovers: {leftovers:?}");
         assert!(!plan.target.exists());
+    }
+
+    #[test]
+    fn a_pre_created_predictable_temp_directory_cannot_capture_the_clone() {
+        let source = source_repo();
+        let root = tempfile::tempdir().unwrap();
+        // The old naming scheme was `.clone-<name>-<pid>`; a local process could
+        // pre-create or symlink it. It must now be neither used nor touched.
+        let predictable = root
+            .path()
+            .join(format!(".clone-demo-{}", std::process::id()));
+        std::fs::create_dir(&predictable).unwrap();
+        let marker = predictable.join("marker");
+        std::fs::write(&marker, "keep me\n").unwrap();
+
+        let plan = ClonePlan {
+            url: format!("file://{}", source.path().display()),
+            target: root.path().join("demo"),
+            inspection: Inspection::allowed(),
+        };
+        let outcome = execute_clone_with_file_protocol(&plan).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(outcome.path.join("README.md")).unwrap(),
+            "# demo\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            "keep me\n",
+            "the predictable directory must stay untouched"
+        );
+    }
+
+    #[test]
+    fn temporary_clone_directories_are_private_and_not_pid_named() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let first = create_clone_temp_dir(root.path(), "demo").unwrap();
+        let second = create_clone_temp_dir(root.path(), "demo").unwrap();
+        assert_ne!(first, second, "every attempt gets a fresh name");
+        for path in [&first, &second] {
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(name.starts_with(".clone-demo-"), "{name}");
+            assert_ne!(name, format!(".clone-demo-{}", std::process::id()));
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{name} must be private"
+            );
+        }
+    }
+
+    #[test]
+    fn the_security_engine_sees_the_original_url_and_the_report_is_redacted() {
+        let root = tempfile::tempdir().unwrap();
+        let url = "https://user:sup3r-s3cret@example.com/demo.git";
+        let command = inspect_command(url, &root.path().join("demo"));
+        assert!(
+            command.contains(url),
+            "tirith must inspect the unredacted URL: {command}"
+        );
+        assert!(!command.contains("***"), "{command}");
+
+        // A finding that quotes the URL (or just its credentials) must never
+        // carry the secret into the printed report or the stored plan.
+        let mut inspection = Inspection {
+            decision: Decision::Warn,
+            findings: vec![crate::security::Finding {
+                rule: "redaction_test".into(),
+                severity: crate::security::Severity::Medium,
+                title: format!("clone {url}"),
+                description: "sends user:sup3r-s3cret to the remote".into(),
+            }],
+            destructive: false,
+            suggest_checkpoint: false,
+        };
+        redact_inspection(&mut inspection, url);
+        let printed = format!("{inspection:?}\n{}", inspection.explanation());
+        assert!(!printed.contains("sup3r-s3cret"), "{printed}");
+        assert!(
+            printed.contains("https://***@example.com/demo.git"),
+            "{printed}"
+        );
+
+        let plan = plan_clone(root.path(), url, "demo", &engine()).unwrap();
+        assert!(
+            !format!("{:?}", plan.inspection).contains("sup3r-s3cret"),
+            "the plan must not persist credentials"
+        );
+        assert!(
+            !format!("{plan:?}").contains("sup3r-s3cret"),
+            "logging the plan must not leak credentials"
+        );
+        assert_eq!(
+            redact_clone_url(&plan.url),
+            "https://***@example.com/demo.git"
+        );
     }
 }
