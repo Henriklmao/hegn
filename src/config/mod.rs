@@ -169,6 +169,10 @@ impl Config {
             Self::default()
         };
         config.apply_env_overrides();
+        // `config.toml` documents `~/...` defaults, and an environment override
+        // may use the same shorthand. Expand before validating absoluteness so
+        // `~/Projects` keeps working instead of resolving against the cwd.
+        config.expand_paths();
         config.validate()?;
         Ok(config)
     }
@@ -180,8 +184,9 @@ impl Config {
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        let (config, migrated) = Self::parse_with_migration(path, &raw)?;
+        let (mut config, migrated) = Self::parse_with_migration(path, &raw)?;
         Self::warn_deprecated_keys(&raw, migrated);
+        config.expand_paths();
         Ok(config)
     }
 
@@ -220,17 +225,25 @@ impl Config {
 
     /// Create runtime and config directories. Safe to call repeatedly.
     pub fn ensure_dirs(&self) -> Result<()> {
+        // Every directory below is created or written into by hegn. A planted
+        // symlink would redirect that work (and the guest-visible state) to an
+        // arbitrary location, so refuse the link itself instead of following it.
+        for (name, dir) in [
+            ("state_dir", &self.state_dir),
+            ("snapshots_dir", &self.snapshots_dir),
+            ("vms_dir", &self.vms_dir),
+            ("profiles_dir", &self.profiles_dir),
+            ("templates_dir", &self.templates_dir),
+            ("projects_root", &self.projects_root),
+        ] {
+            refuse_symlinked(name, dir)?;
+        }
         for dir in [
             &self.state_dir,
             &self.snapshots_dir,
             &self.vms_dir,
             &self.profiles_dir,
         ] {
-            if let Ok(metadata) = fs::symlink_metadata(dir)
-                && metadata.file_type().is_symlink()
-            {
-                bail!("refusing symlinked private directory {}", dir.display());
-            }
             fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
             #[cfg(unix)]
@@ -252,17 +265,55 @@ impl Config {
 
     /// Write a commented default configuration if none exists yet.
     pub fn write_default_if_missing(&self) -> Result<bool> {
-        let path = Self::config_path();
-        if path.exists() {
-            return Ok(false);
+        self.write_default_to(&Self::config_path())
+    }
+
+    /// [`Self::write_default_if_missing`] for an explicit path.
+    ///
+    /// `Path::exists` follows symbolic links, so a dangling link would look
+    /// absent and a plain `fs::write` would create the link target. The link
+    /// itself is inspected first and the file is then created with
+    /// `create_new`/`O_NOFOLLOW`, so a config can never be written through a
+    /// symlink planted in the config directory. An existing file is left alone
+    /// and reported as "not written".
+    fn write_default_to(&self, path: &Path) -> Result<bool> {
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!(
+                    "refusing to write config through symlinked {}",
+                    path.display()
+                );
+            }
+            Ok(_) => return Ok(false),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to inspect {}", path.display()));
+            }
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let toml = toml::to_string_pretty(self)?;
         let header = "# hegn configuration\n# Docs: https://github.com/Henriklmao/hegn\n\n";
-        fs::write(&path, format!("{header}{toml}"))
+        let mut file = match fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+        {
+            Ok(file) => file,
+            // A concurrent writer (or a link that appeared after the check
+            // above) already created the entry: never clobber it.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+            Err(error) => {
+                return Err(error).with_context(|| format!("failed to write {}", path.display()));
+            }
+        };
+        file.write_all(format!("{header}{toml}").as_bytes())
             .with_context(|| format!("failed to write {}", path.display()))?;
+        file.sync_all()?;
         Ok(true)
     }
 
@@ -371,6 +422,20 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Refuse a directory that is itself a symbolic link.
+///
+/// `symlink_metadata` describes the link, not its target, so a directory that
+/// merely *contains* a symlink is still accepted. The setting name is part of
+/// the message so a rejected path can be fixed in `config.toml`.
+fn refuse_symlinked(name: &str, dir: &Path) -> Result<()> {
+    if let Ok(metadata) = fs::symlink_metadata(dir)
+        && metadata.file_type().is_symlink()
+    {
+        bail!("refusing symlinked {name} {}", dir.display());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -537,6 +602,102 @@ root_device = "/dev/vda"
         config.projects_root = dir.path().join("projects");
         let err = config.ensure_dirs().unwrap_err().to_string();
         assert!(err.contains("symlinked"), "{err}");
+    }
+
+    #[test]
+    fn ensure_dirs_refuses_symlinked_templates_and_projects_root() {
+        for setting in ["templates_dir", "projects_root"] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("target");
+            fs::create_dir(&target).unwrap();
+            let link = dir.path().join(setting);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+
+            let mut config = Config::default();
+            config.state_dir = dir.path().join("state");
+            config.snapshots_dir = dir.path().join("snapshots");
+            config.vms_dir = dir.path().join("vms");
+            config.templates_dir = dir.path().join("templates");
+            config.profiles_dir = dir.path().join("profiles");
+            config.projects_root = dir.path().join("projects");
+            let expected = format!("refusing symlinked {setting} {}", link.display());
+            if setting == "templates_dir" {
+                config.templates_dir = link;
+            } else {
+                config.projects_root = link;
+            }
+
+            let err = config.ensure_dirs().unwrap_err().to_string();
+            assert_eq!(err, expected);
+        }
+    }
+
+    #[test]
+    fn write_default_if_missing_never_writes_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.toml");
+        fs::write(&target, b"vcpus = 4\n").unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let config = Config::default();
+        let err = config.write_default_to(&link).unwrap_err().to_string();
+        assert!(err.contains("symlinked"), "{err}");
+        assert_eq!(
+            fs::read(&target).unwrap(),
+            b"vcpus = 4\n",
+            "the symlink target must be left untouched"
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // A dangling link is the dangerous case: `Path::exists` reports it as
+        // absent, so a plain `fs::write` would create the link's target.
+        let missing = dir.path().join("missing.toml");
+        let dangling = dir.path().join("dangling.toml");
+        std::os::unix::fs::symlink(&missing, &dangling).unwrap();
+        assert!(config.write_default_to(&dangling).is_err());
+        assert!(!missing.exists(), "no file is created behind the link");
+        assert!(
+            fs::symlink_metadata(&dangling)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[test]
+    fn write_default_to_writes_once_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hegn/config.toml");
+        let config = Config::default();
+        assert!(config.write_default_to(&path).unwrap());
+        assert!(
+            !config.write_default_to(&path).unwrap(),
+            "an existing config is never clobbered"
+        );
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(Config::load_from(&path).unwrap(), config);
+    }
+
+    #[test]
+    fn tilde_prefixed_paths_are_expanded_before_validation() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let (_dir, path) = temp_config("projects_root = \"~/hegn-test-projects\"\n");
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.projects_root, home.join("hegn-test-projects"));
+        config.validate().unwrap();
     }
 
     #[test]

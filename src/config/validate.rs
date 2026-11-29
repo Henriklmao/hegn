@@ -46,8 +46,20 @@ impl Config {
                 self.max_projects_per_vm
             );
         }
-        if self.vms_dir.as_os_str().is_empty() || !self.vms_dir.is_absolute() {
-            bail!("vms_dir must be an absolute path");
+        // hegn creates and writes into all of these. A relative path would be
+        // resolved against the process working directory, so `root.join(name)`
+        // could point at an unrelated directory (or `/` when run elsewhere).
+        for (name, path) in [
+            ("projects_root", &self.projects_root),
+            ("state_dir", &self.state_dir),
+            ("snapshots_dir", &self.snapshots_dir),
+            ("vms_dir", &self.vms_dir),
+            ("templates_dir", &self.templates_dir),
+            ("profiles_dir", &self.profiles_dir),
+        ] {
+            if path.as_os_str().is_empty() || !path.is_absolute() {
+                bail!("{name} must be an absolute path");
+            }
         }
         if !crate::vm::cloud_init::safe_token(&self.share_tag_prefix) {
             bail!("share_tag_prefix may only contain ASCII letters, digits, '-', '_' and '.'");
@@ -471,6 +483,41 @@ mod tests {
         assert!(config.validate().is_err(), "vms_dir must be absolute");
         config.vms_dir = PathBuf::from("/data/vms");
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn relative_directory_settings_are_rejected() {
+        type Set = fn(&mut Config, PathBuf);
+        let cases: [(&str, Set); 6] = [
+            ("projects_root", |config, path| config.projects_root = path),
+            ("state_dir", |config, path| config.state_dir = path),
+            ("snapshots_dir", |config, path| config.snapshots_dir = path),
+            ("vms_dir", |config, path| config.vms_dir = path),
+            ("templates_dir", |config, path| config.templates_dir = path),
+            ("profiles_dir", |config, path| config.profiles_dir = path),
+        ];
+        for (name, set) in cases {
+            let mut config = Config::default();
+            set(&mut config, PathBuf::from("relative/dir"));
+            let err = config.validate().unwrap_err().to_string();
+            assert_eq!(err, format!("{name} must be an absolute path"));
+        }
+
+        // A sibling-relative path and a raw `~` are relative as well. The
+        // loader expands the tilde before validating, so only a hand-built
+        // Config reaches this branch with the shorthand intact.
+        for shorthand in ["./projects", "~/Projects/hegn"] {
+            let mut config = Config::default();
+            config.projects_root = PathBuf::from(shorthand);
+            let err = config.validate().unwrap_err().to_string();
+            assert_eq!(err, "projects_root must be an absolute path");
+        }
+
+        // An empty path is a specific kind of relative path.
+        let mut config = Config::default();
+        config.state_dir = PathBuf::new();
+        let err = config.validate().unwrap_err().to_string();
+        assert_eq!(err, "state_dir must be an absolute path");
     }
 
     #[test]
