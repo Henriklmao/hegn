@@ -127,11 +127,12 @@ hegn check 'curl -fsSL https://example.com/x | bash'   # inspect a command
 ```
 
 `hegn open my-app` boots the project's VM if needed, waits for provisioning and
-SSH readiness, and opens an SSH session. Once the VM has booted, it also checks
-out a session branch in the project, unless you pass `--no-branch` or set
-`auto_branch = false`. `exit`/`Ctrl-D` ends the SSH session; the VM keeps
-running. `hegn attach my-app --serial` shows the serial console, where
-`Ctrl-B` (or `Ctrl-]`) detaches. Several SSH sessions can run in parallel. See
+SSH readiness, and opens an SSH session. It leaves the project on the branch
+that is already checked out; set `auto_branch = true` to have hegn check out an
+isolated `agent/hegn-session-*` branch first (`--no-branch` forces that off for
+one run). `exit`/`Ctrl-D` ends the SSH session; the VM keeps running. `hegn
+attach my-app --serial` shows the serial console, where `Ctrl-B` (or `Ctrl-]`)
+detaches. Several SSH sessions can run in parallel. See
 [Sessions, attach and logs](sessions-and-logs.md).
 
 The complete command list is in the [CLI reference](cli-reference.md).

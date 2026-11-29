@@ -15,12 +15,15 @@ or attaching any member starts or attaches the whole VM.
 
 ## Session branches
 
-With `auto_branch = true` (the default), `hegn open <project>` checks out a branch
-named `agent/hegn-session-<timestamp>` in that project on the host once the VM
-has booted. Each opened project therefore gets its own branch, and the agent's
-commits end up there instead of on your main branch. With `auto_branch = false`,
-`hegn open` creates no branch automatically. `hegn open --no-branch` forces the
-branch off for one run.
+By default `auto_branch = false`, so `hegn open <project>` leaves the project
+repository on whatever branch is already checked out. The agent then works and
+commits on that branch like any normal checkout.
+
+Set `auto_branch = true` to opt into isolation: hegn then creates and checks out
+a branch named `agent/hegn-session-<timestamp>` in that project on the host once
+the VM has booted. Each opened project gets its own branch, and the agent's
+commits end up there instead of on your working branch. `hegn open --no-branch`
+forces the branch off for one run, even when the option is enabled.
 
 The setting lives in `config.toml` (see [Configuration](configuration.md)).
 `hegn attach` never creates a branch; it only opens a session.

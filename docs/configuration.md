@@ -66,7 +66,7 @@ guest_credential_hardening = false # opt-in: non-root console, passworded sudo
 harness         = "shell"     # default for new VMs
 network         = "guarded"   # "guarded" (web+DNS) or "off" (control-only, no egress)
 extra_packages  = []          # seeded into new VMs
-auto_branch     = true
+auto_branch     = false       # opt-in: isolated agent/hegn-session-* branch per open
 # Rolling checkpoints let a restart resume instead of cold booting.
 periodic_snapshots     = true
 snapshot_interval_secs = 300 # 30–86400
