@@ -170,10 +170,10 @@ The guest is configured once more after upgrading because the seed version and
 instance id change. `hegn vm apply <vm>` regenerates the seed; a reboot inside
 the guest alone does not.
 
-Inside the guest, each project is at `/projects/<slug>`. `/workspace` is a
-symlink to the VM's primary project, and the login shell starts there. Change the
-primary with `hegn vm primary <vm> <project>`; the symlink moves on the next
-start.
+Inside the guest, each project is at `/projects/<slug>`. The VM's primary
+member is the default working directory for attaches, and a login shell with no
+explicit directory enters it from `$HOME`. Change the primary with
+`hegn vm primary <vm> <project>`; the change takes effect on the next start.
 
 ---
 

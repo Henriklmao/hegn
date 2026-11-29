@@ -84,8 +84,8 @@ to trust them with your whole machine. hegn gives every project a boundary:
   network and your host stay closed, except for the local LLM endpoints you
   configure.
 - **Command guardrails** based on [`tirith-core`](https://crates.io/crates/tirith-core)
-  and hegn's own checks. Every `/projects/*` mount and `/workspace` is a guarded
-  workspace root.
+  and hegn's own checks. Every project mount (for example `/projects/<slug>`) is
+  a guarded workspace root.
 - **Terminal UI and CLI.** Everything in the TUI also works as a command, with
   `--json` output for scripts.
 - **SSH sessions and a recovery console.** Every VM has a private control TAP for

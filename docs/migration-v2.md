@@ -57,7 +57,7 @@ automatic serial fallback; `--serial` is the explicit recovery path.
 | `instances_dir` in `config.toml` | Deprecated alias for `vms_dir`; warning |
 | `sandboxes_dir` in `config.toml` | Deprecated alias for `vms_dir`; warning |
 | `shared_tag` in `config.toml` | Deprecated alias for `share_tag_prefix`; warning |
-| `guest_mount` in `config.toml` | Deprecated alias; `/workspace` migrates to `/projects` with a specific warning |
+| `guest_mount` in `config.toml` | Deprecated alias; the v1 default migrates to `/projects` with a specific warning |
 | v1 instance directories | Ignored, reported by `hegn doctor`, never deleted |
 | v1 snapshots without a fingerprint | Listed as legacy; never restored or deleted |
 | v1 session logs | Still readable with `hegn logs` |
@@ -66,16 +66,11 @@ A v1 `config.toml` keeps working for the renamed global keys, so startup does no
 fail. The old values are read; rewrite them to the new names when convenient.
 Unknown keys are still rejected.
 
-The old v1 default `guest_mount = "/workspace"` is migrated to
-`/projects` with this exact warning:
-
-```text
-warning: legacy guest_mount = "/workspace" is reserved for the primary /workspace symlink; using guest_projects_base = "/projects" instead. Set guest_projects_base explicitly to silence this warning.
-```
-
-Set `guest_projects_base` explicitly to remove the warning. A new
-`guest_projects_base = "/workspace"` is rejected because `/workspace` and paths
-under it are reserved for the primary-project symlink.
+The old v1 default `guest_mount` is migrated to `/projects` with a specific
+warning that names `guest_projects_base = "/projects"`. Set
+`guest_projects_base` explicitly to remove the warning. The migration only
+applies to the legacy key with the old workspace value. The old v1 workspace
+path has no special meaning in v2 and is not reserved.
 
 Per-VM `security`, `periodic_snapshots`, `snapshot_interval_secs`,
 `snapshot_keep` and `auto_resume` in `vm.toml` are effective and are seeded from

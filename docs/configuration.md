@@ -126,24 +126,18 @@ hegn prints a warning to stderr for each deprecated key found in `config.toml`.
 (marked `!`). The old values still apply, but rewrite the file with the new
 names. `vms_dir` must be an absolute path and must not contain a comma.
 
-The old v1 default `guest_mount = "/workspace"` is migrated to `/projects` with
-this exact warning:
-
-```text
-warning: legacy guest_mount = "/workspace" is reserved for the primary /workspace symlink; using guest_projects_base = "/projects" instead. Set guest_projects_base explicitly to silence this warning.
-```
-
-The migration only applies to the legacy key with the old `/workspace` value.
-An explicit `guest_projects_base = "/workspace"` is rejected: `/workspace` and
-paths under it are reserved for the primary symlink.
+The old v1 default `guest_mount` is migrated to `/projects` with a warning that
+names `guest_projects_base = "/projects"`. The migration only applies to the
+legacy key with the old workspace value. Set `guest_projects_base` explicitly to
+silence the warning. The old v1 workspace path has no special meaning in v2 and
+is not reserved.
 
 `share_tag_prefix` must leave room for `-<index>` within the 36-byte virtio-fs
 tag limit and must not be the reserved profile tag `hegn-profile`.
 
 `guest_projects_base` must be an absolute guest path with simple components.
-A base other than `/projects` is allowed; projects then mount below that base,
-and `/workspace` points at the primary project below it. `/workspace` and paths
-under it are reserved for the primary symlink and cannot be the project base.
+A base other than `/projects` is allowed; projects then mount below that base.
+There is no reserved project base.
 
 Some key groups have their own pages:
 
@@ -171,7 +165,7 @@ memory_mib = 16384
 extra_packages = ["rustup"]
 profiles = ["rust", "svelte"]  # named toolchains; additive to the harness
 # rootfs_image = "/abs/optional.qcow2"   # omit for a private per-VM copy
-primary = "parser"             # picker name; drives /workspace
+primary = "parser"             # picker name; default attach directory
 security = "enforce"
 periodic_snapshots = true
 snapshot_interval_secs = 300
@@ -194,7 +188,7 @@ name to members by scanning the private registry, so membership has one source
 of truth.
 
 `primary` must name a current exported member. Changing it requires a restart
-(`hegn vm apply`) because `/workspace` is a boot-time symlink. When the first
+(`hegn vm apply`); a running VM warns until then. When the first
 project is assigned to an empty VM, it becomes primary automatically.
 
 `network_index` is the **TAP slot**, not a data-only index. It is assigned once
