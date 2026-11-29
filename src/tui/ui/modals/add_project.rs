@@ -280,7 +280,16 @@ pub(crate) fn render_clone_report(
         .split(inner);
 
     let mut lines = Vec::new();
-    if modal.report.findings.is_empty() {
+    // A cut-short walk is the report's most important fact: entries beyond the
+    // limit were never inspected, so findings may be hiding behind them. The
+    // warning goes first and suppresses the reassuring "no findings" line.
+    if let Some(warning) = modal.report.truncation_warning() {
+        lines.push(Line::from(Span::styled(
+            format!(" warning: {warning}"),
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+        )));
+    }
+    if modal.report.findings.is_empty() && !modal.report.truncated {
         lines.push(Line::from(Span::styled(
             " no findings; the repository looks ordinary",
             Style::default().fg(GREEN),
@@ -575,6 +584,43 @@ mod tests {
                 ..
             }))
         ));
+    }
+
+    #[test]
+    fn clone_report_warns_when_the_scan_was_truncated() {
+        let (_dir, mut app) = app();
+        app.modal = Some(Modal::CloneReport(CloneReportModal {
+            name: "demo".into(),
+            path: PathBuf::from("/projects/demo"),
+            vm: None,
+            report: RepoReport {
+                truncated: true,
+                entries_scanned: 100_000,
+                ..RepoReport::default()
+            },
+            scroll: 0,
+        }));
+        let (text, _, buffer) = render_buffer(&app, 120, 42);
+        assert!(
+            text.contains("scan stopped after 100000 entries; the list is incomplete"),
+            "{text}"
+        );
+        assert!(
+            !text.contains("the repository looks ordinary"),
+            "a truncated scan must never look reassuring:\n{text}"
+        );
+        let row = text
+            .lines()
+            .position(|line| line.contains("scan stopped after"))
+            .expect("the truncation warning is rendered") as u16;
+        let column = (0..buffer.area.width)
+            .find(|x| buffer[(*x, row)].symbol() == "w")
+            .expect("the warning starts with its label");
+        assert_eq!(
+            buffer[(column, row)].fg,
+            YELLOW,
+            "the truncation warning uses the warning colour"
+        );
     }
 
     #[test]
