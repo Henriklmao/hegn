@@ -19,8 +19,9 @@ use crate::vm::registry::VmRegistry;
 use super::config::run_editor;
 use super::vm::{
     SERIAL_CONSOLE_CWD, SSH_READY_TIMEOUT, TransportChoice, guest_cwd_command, guest_path_for,
-    only_running_vm, primary_guest_path, resolve_project_entry, run_ssh_session, running_session,
-    ssh_ready_context, ssh_session_command, ssh_target, vm_for_entry, wait_for_provision,
+    no_primary_member_warning, only_running_vm, primary_guest_path, resolve_project_entry,
+    run_ssh_session, running_session, ssh_ready_context, ssh_session_command, ssh_target,
+    vm_for_entry, wait_for_provision,
 };
 use crate::cli::args::LegacyMappingCommands;
 
@@ -144,6 +145,18 @@ pub(crate) fn open(
     }
 }
 
+/// Guest path `attach` should enter for a whole VM.
+///
+/// Attaching is read-only, so a member whose host directory is gone is skipped
+/// with one warning instead of failing the attach the way it fails a boot.
+fn attach_guest_path(registry: &VmRegistry, vm: &VmConfig) -> Result<Option<String>> {
+    let membership = registry.manager(vm.clone())?.attach_membership()?;
+    for skipped in &membership.skipped {
+        eprintln!("{}", skipped.warning());
+    }
+    Ok(membership.guest_path)
+}
+
 pub(crate) fn attach(
     project: Option<String>,
     requested_vm: Option<String>,
@@ -171,12 +184,12 @@ pub(crate) fn attach(
         }
         (None, Some(vm)) => {
             let vm = registry.resolve(vm)?;
-            let guest = primary_guest_path(&config, &vm)?;
+            let guest = attach_guest_path(&registry, &vm)?;
             (vm, guest)
         }
         (None, None) => {
             let vm = only_running_vm(&registry)?;
-            let guest = primary_guest_path(&config, &vm)?;
+            let guest = attach_guest_path(&registry, &vm)?;
             (vm, guest)
         }
     };
@@ -198,6 +211,9 @@ pub(crate) fn attach(
         TransportChoice::Ssh => {
             let session = running_session(&manager, &vm)?;
             let target = ssh_target(&config, &vm, &session)?;
+            if guest_path.is_none() {
+                eprintln!("{}", no_primary_member_warning(&vm.name));
+            }
             let remote = ssh_session_command(guest_path.as_deref(), command.as_deref());
             run_ssh_session(&target, remote.as_deref())
         }
@@ -289,6 +305,9 @@ pub(crate) fn launch_command(
                 Ok(0)
             }
             TransportChoice::Ssh => {
+                if guest_path.is_none() {
+                    eprintln!("{}", no_primary_member_warning(&vm.name));
+                }
                 ssh_launch(&config, &vm, &manager, started_now, ssh_command.as_deref())
             }
         },
@@ -307,6 +326,9 @@ pub(crate) fn launch_command(
                 Ok(0)
             }
             TransportChoice::Ssh => {
+                if guest_path.is_none() {
+                    eprintln!("{}", no_primary_member_warning(&vm.name));
+                }
                 ssh_launch(&config, &vm, &manager, started_now, ssh_command.as_deref())
             }
         },
@@ -444,7 +466,60 @@ mod tests {
 
     #[test]
     fn serial_attach_lands_at_the_filesystem_root() {
-        assert_eq!(guest_cwd_command(SERIAL_CONSOLE_CWD, None), "cd /");
+        assert_eq!(SERIAL_CONSOLE_CWD, "/");
+        let typed = guest_cwd_command(SERIAL_CONSOLE_CWD, None);
+        assert!(typed.starts_with("cd / "), "{typed}");
+        assert!(!typed.contains("&&"), "{typed}");
+    }
+
+    #[test]
+    fn attach_skips_gone_members_instead_of_failing() {
+        use crate::project::{ProjectEntry, ProjectKind, ProjectRegistry};
+        use chrono::Utc;
+
+        let (dir, config) = config();
+        let store = crate::vm::config::VmStore::new(&config);
+        let mut vm = VmConfig::from_config(&config, "rust", None);
+        vm.primary = Some("parser".into());
+        store.save(&vm).unwrap();
+
+        let mut registry = ProjectRegistry::load(&config.state_dir).unwrap();
+        let mut members = Vec::new();
+        for name in ["parser", "cli"] {
+            let path = dir.path().join("projects").join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            let entry = ProjectEntry {
+                name: name.into(),
+                path: path.canonicalize().unwrap(),
+                vm: None,
+                read_only: false,
+                kind: ProjectKind::External,
+                parent: None,
+                managed: false,
+                hidden: false,
+                created_at: Utc::now(),
+            };
+            registry.upsert(entry).unwrap();
+            registry.assign(name, "rust", false).unwrap();
+            members.push(path);
+        }
+
+        let vms = VmRegistry::new(config.clone());
+        assert_eq!(
+            attach_guest_path(&vms, &vm).unwrap().as_deref(),
+            Some("/projects/parser")
+        );
+
+        // A gone primary must not fail the attach: the first present member is
+        // used instead and the skipped one is only warned about.
+        std::fs::remove_dir_all(&members[0]).unwrap();
+        assert_eq!(
+            attach_guest_path(&vms, &vm).unwrap().as_deref(),
+            Some("/projects/cli")
+        );
+
+        std::fs::remove_dir_all(&members[1]).unwrap();
+        assert_eq!(attach_guest_path(&vms, &vm).unwrap(), None);
     }
 
     #[test]

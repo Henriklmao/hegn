@@ -736,12 +736,36 @@ pub(crate) fn prompt_yes(json: bool, question: &str) -> Result<bool> {
 /// The launch API has no dedicated cwd field yet: the typed command is the
 /// only channel the serial console offers. This helper keeps that wiring in one
 /// place instead of teaching each caller the shell quoting.
+///
+/// A project mount can be gone while the VM keeps running, and the serial
+/// console is also the recovery channel. The `cd` therefore never aborts the
+/// line: on failure it prints one `hegn:` warning to stderr and the command
+/// still runs from the current directory.
 pub(crate) fn guest_cwd_command(guest_path: &str, command: Option<&str>) -> String {
-    let quoted = shell_quote(guest_path);
+    let cd = guarded_guest_cd(guest_path);
     match command.map(str::trim).filter(|command| !command.is_empty()) {
-        Some(command) => format!("cd {quoted} && {command}"),
-        None => format!("cd {quoted}"),
+        Some(command) => format!("{cd}; {command}"),
+        None => cd,
     }
+}
+
+/// `cd` into `guest_path` that warns to stderr instead of failing the line.
+fn guarded_guest_cd(guest_path: &str) -> String {
+    format!(
+        "cd {} 2>/dev/null || {{ printf '%s\\n' {} >&2; }}",
+        shell_quote(guest_path),
+        shell_quote(&guest_path_unavailable(guest_path))
+    )
+}
+
+/// The one-line stderr message [`guarded_guest_cd`] prints.
+fn guest_path_unavailable(guest_path: &str) -> String {
+    format!("hegn: {guest_path} is not available")
+}
+
+/// Warning line for an SSH attach that has no project member to enter.
+pub(crate) fn no_primary_member_warning(vm: &str) -> String {
+    format!("hegn: {vm} has no primary member; starting in $HOME")
 }
 
 /// How long `hegn open`/`hegn vm shell` wait for a booted guest to accept SSH.
@@ -922,8 +946,9 @@ pub(crate) fn ssh_target(
 /// The remote command for an SSH session, anchored in the guest project path.
 ///
 /// With a project path and no command the remote shell is replaced by an
-/// interactive login shell that starts in that directory. Without a path the
-/// raw command is passed through unchanged.
+/// interactive login shell that starts in that directory. A missing mount must
+/// not kill the session, so the guarded `cd` warns and the `exec` still runs.
+/// Without a path the raw command is passed through unchanged.
 pub(crate) fn ssh_session_command(
     guest_path: Option<&str>,
     command: Option<&str>,
@@ -932,8 +957,8 @@ pub(crate) fn ssh_session_command(
     match (guest_path, command) {
         (Some(path), Some(command)) => Some(guest_cwd_command(path, Some(command))),
         (Some(path), None) => Some(format!(
-            "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
-            shell_quote(path)
+            "{}; exec \"${{SHELL:-/bin/sh}}\" -l",
+            guarded_guest_cd(path)
         )),
         (None, Some(command)) => Some(command.to_string()),
         (None, None) => None,
@@ -1066,15 +1091,81 @@ mod tests {
     fn guest_cwd_command_quotes_paths_and_keeps_the_command_verbatim() {
         assert_eq!(
             guest_cwd_command("/projects/demo", Some("opencode")),
-            "cd /projects/demo && opencode"
+            "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' >&2; }; \
+             opencode"
         );
         assert_eq!(
             guest_cwd_command("/projects/demo", Some("  ")),
-            "cd /projects/demo"
+            "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' >&2; }"
         );
         assert_eq!(
             guest_cwd_command("/projects/a b", Some("printf '%s' \"x\"")),
-            "cd '/projects/a b' && printf '%s' \"x\""
+            "cd '/projects/a b' 2>/dev/null || { printf '%s\\n' 'hegn: /projects/a b is not available' >&2; }; \
+             printf '%s' \"x\""
+        );
+    }
+
+    #[test]
+    fn guest_cwd_command_warns_and_runs_from_the_current_directory_when_the_cd_fails() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone");
+        let command = guest_cwd_command(&missing.display().to_string(), Some("pwd -P"));
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            format!("hegn: {} is not available", missing.display())
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            dir.path().canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    #[test]
+    fn guest_cwd_command_enters_the_mount_when_the_cd_succeeds() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let command = guest_cwd_command(&project.display().to_string(), Some("pwd -P"));
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{command}");
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            project.canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    #[test]
+    fn no_primary_member_warning_names_the_home_fallback() {
+        assert_eq!(
+            no_primary_member_warning("rust"),
+            "hegn: rust has no primary member; starting in $HOME"
         );
     }
 
@@ -1368,17 +1459,75 @@ mod tests {
     fn ssh_session_command_anchors_the_guest_path_and_quotes_it() {
         assert_eq!(
             ssh_session_command(Some("/projects/a b"), Some("opencode")),
-            Some("cd '/projects/a b' && opencode".into())
+            Some(
+                "cd '/projects/a b' 2>/dev/null || { printf '%s\\n' 'hegn: /projects/a b is not available' \
+                 >&2; }; opencode"
+                    .into()
+            )
         );
         assert_eq!(
             ssh_session_command(Some("/projects/demo"), Some("  ")),
-            Some("cd /projects/demo && exec \"${SHELL:-/bin/sh}\" -l".into())
+            Some(
+                "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' \
+                 >&2; }; exec \"${SHELL:-/bin/sh}\" -l"
+                    .into()
+            )
         );
         assert_eq!(
             ssh_session_command(None, Some("opencode")),
             Some("opencode".into())
         );
         assert_eq!(ssh_session_command(None, None), None);
+    }
+
+    #[test]
+    fn ssh_session_command_starts_the_shell_when_the_cd_fails() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone");
+        let command = ssh_session_command(Some(&missing.display().to_string()), None).unwrap();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .env("SHELL", "/bin/true")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            format!("hegn: {} is not available", missing.display())
+        );
+    }
+
+    #[test]
+    fn ssh_session_command_does_not_warn_when_the_mount_exists() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let command = ssh_session_command(Some(&project.display().to_string()), None).unwrap();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .env("SHELL", "/bin/true")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{command}");
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
