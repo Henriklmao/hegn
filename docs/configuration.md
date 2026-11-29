@@ -90,7 +90,9 @@ bar             = false      # full-screen commands should own every row
 # Optional: host-loopback services the guest may reach (local LLM servers).
 # The guest URL is http://<tap-ip>:<port>; the host must listen on
 # 127.0.0.1:<port>. After changing this list, run `sudo hegn network reload`
-# (or `sudo hegn network setup` for a full reinstall).
+# (or `sudo hegn network setup` for a full reinstall). If the boot service is
+# installed, use `sudo hegn network setup --persist` so the unit pins the
+# current config path.
 # [[local_endpoints]]
 # name = "ollama"   # guest env: HEGN_ENDPOINT_OLLAMA (and OLLAMA_HOST)
 # port = 11434

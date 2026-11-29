@@ -39,7 +39,8 @@ Common membership errors:
 | `already exported by running VM` | Stop the other VM first |
 | `above max_projects_per_vm` | Unassign projects or raise the limit (hard ceiling 32) |
 | `primary project ... is not an exported member` | `hegn vm primary <vm> <project>` |
-| `network marker ... older` / `network setup` missing | `sudo hegn network setup --user "$USER"` |
+| `network marker ... older` / `network setup` missing | `sudo hegn network setup --user "$USER" --persist` |
+| guard missing after every reboot | The setup ran without `--persist`, so no boot unit exists. Run `sudo hegn network setup --user "$USER" --persist`; `hegn network status` shows whether the boot service is enabled. |
 | `ssh`/`ssh-keygen` missing | Install the OpenSSH client |
 | `session metadata ... unreadable or from an older hegn version` | Run `hegn vm start <vm>`, `hegn vm stop <vm>` or restore again. hegn archives the stale run files under `run/stale-<timestamp>/` automatically and continues; no manual directory removal is needed. |
 | `failed to remove .../profile/bundle/files: Permission denied` | A root-run (for example `sudo hegn vm apply`) left a root-owned bundle directory. The next start replaces an empty leftover automatically; for a non-empty one the error prints the exact `sudo rm -rf` command. Root-run hegn hands the bundle back to `SUDO_UID`, and the next start rewrites root-owned `manifest`/`env.sh`/`local.json` in the user-owned directory. |
@@ -47,6 +48,13 @@ Common membership errors:
 
 If you changed membership while the VM was running, run `hegn vm apply <vm>`.
 That restarts the VM and kills running agents and SSH sessions.
+
+The guard is intentionally volatile: TAPs, nftables rules and the `/run` marker
+all disappear on reboot. Without the boot service, every reboot needs a manual
+`hegn network setup`. Install the service once with `--persist` (see
+[Networking](networking.md#one-time-setup)); `systemctl status
+hegn-network.service` and `journalctl -u hegn-network.service` show whether the
+last boot succeeded.
 
 ---
 
@@ -129,7 +137,7 @@ mount. The boot log names the member.
 | `Permission denied` on `ssh/known_hosts` | A root-run (for example `sudo hegn vm apply`) left a root-owned cache in the user-owned `ssh/` directory. The next start/apply unlinks and recreates it automatically; root-run hegn also hands new identity files back to `SUDO_UID`. |
 | `missing guest_ip` / `missing ssh_user` | The session record predates this release. Use `hegn attach --vm <vm> --serial` until `hegn vm apply <vm>` has refreshed it. |
 | `ssh: command not found` | Install the host OpenSSH client; `hegn doctor` checks `ssh` and `ssh-keygen`. |
-| SSH fails but the data network works | Check `hegn doctor` for marker version 3, control TAPs and control nftables rules; run `sudo hegn network setup --user "$USER"` if needed. |
+| SSH fails but the data network works | Check `hegn doctor` for marker version 3, control TAPs and control nftables rules; run `sudo hegn network setup --user "$USER" --persist` if needed. |
 
 There is no automatic serial fallback. The recovery paths are explicit:
 
@@ -161,7 +169,7 @@ Messages such as `Temporary failure in name resolution` usually come from a host
 firewall that was set up after hegn's network. Run the network setup again:
 
 ```bash
-sudo hegn network setup --user "$USER"
+sudo hegn network setup --user "$USER" --persist
 ```
 
 The full explanation is in [Networking](networking.md#the-guest-has-no-network).

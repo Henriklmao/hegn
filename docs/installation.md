@@ -142,8 +142,11 @@ The SSH/control-TAP release keeps the v2 config format but changes the network
 setup, seed and snapshots:
 
 1. Install the OpenSSH client (`ssh`, `ssh-keygen`) if it is missing.
-2. Run `sudo hegn network setup --user "$USER"` again for marker version 3 and
-   the control TAPs. This is required even with `network = "off"`.
+2. Run `sudo hegn network setup --user "$USER" --persist` again for marker
+   version 3 and the control TAPs. This is required even with
+   `network = "off"`. `--persist` installs the boot service so the guard is
+   recreated after every reboot; it is optional, but without it the setup must
+   be repeated manually.
 3. Run `hegn vm apply <vm>` (or start a stopped VM) so the next boot uses seed
    version 13, configures sshd and rotates the guest host keys.
 4. Snapshots from the old fingerprint domain are not resumed; the next start

@@ -20,10 +20,12 @@ existing v2 host in this order:
 
 1. **Host tools.** Install the OpenSSH client if it is missing. `ssh` and
    `ssh-keygen` must be on `PATH`; `hegn doctor` now checks both.
-2. **Network setup.** Run `sudo hegn network setup --user "$USER"` again. The
-   marker moves to version 3 and the 16 control TAPs (`hegnc0`–`hegnc15`) plus
-   the control nftables rules are created. This is required even for
-   `network = "off"`, because every VM now gets a control TAP for SSH.
+2. **Network setup.** Run `sudo hegn network setup --user "$USER" --persist`
+   again. The marker moves to version 3 and the 16 control TAPs (`hegnc0`–`hegnc15`)
+   plus the control nftables rules are created. This is required even for
+   `network = "off"`, because every VM now gets a control TAP for SSH. Add
+   `--persist` to install the boot service; without it, the guard must be set up
+   manually after every reboot.
 3. **Seed and guest.** `hegn vm apply <vm>` regenerates the seed with version 13
    and restarts the VM. The next boot re-runs cloud-init once, configures the
    control netplan and sshd, generates fresh guest host keys and authorizes the
