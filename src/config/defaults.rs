@@ -52,7 +52,7 @@ impl Default for Config {
             network: NetworkMode::Guarded,
             local_endpoints: Vec::new(),
             extra_packages: Vec::new(),
-            auto_branch: true,
+            auto_branch: false,
             periodic_snapshots: true,
             snapshot_interval_secs: 300,
             snapshot_keep: 2,
@@ -95,6 +95,10 @@ mod tests {
         assert_eq!(config.share_tag_prefix, "hegn-prj");
         assert_eq!(config.max_projects_per_vm, 16);
         assert_eq!(config.security, SecurityMode::Enforce);
+        assert!(
+            !config.auto_branch,
+            "session branches are opt-in so agents work on the checked-out branch"
+        );
         assert!(
             config.projects_root.ends_with("Projects/hegn"),
             "new projects belong in Projects/hegn: {}",

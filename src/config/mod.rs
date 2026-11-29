@@ -121,8 +121,9 @@ pub struct Config {
     pub local_endpoints: Vec<LocalEndpoint>,
     /// Extra packages installed while creating a VM template.
     pub extra_packages: Vec<String>,
-    /// Create `agent/hegn-session-<timestamp>` when `hegn open` attaches.
-    /// `--no-branch` is the only force-off flag.
+    /// Opt-in: create and check out `agent/hegn-session-<timestamp>` when
+    /// `hegn open` attaches, isolating agent work from your current branch.
+    /// Off by default; `--no-branch` still forces it off for one run.
     pub auto_branch: bool,
     /// Keep a rolling automatic snapshot of a running VM so it can be resumed
     /// instead of cold booted.
