@@ -6,6 +6,15 @@ use crate::config::Config;
 
 use crate::cli::args::NetworkCommands;
 
+fn boot_service_json(service: crate::network::BootService) -> serde_json::Value {
+    serde_json::json!({
+        "installed": service.installed,
+        "enabled": service.enabled,
+        "label": service.label(),
+        "survives_reboot": service.survives_reboot(),
+    })
+}
+
 pub(crate) fn network_command(command: NetworkCommands, config: Config, json: bool) -> Result<i32> {
     match command {
         NetworkCommands::Status => {
@@ -22,12 +31,7 @@ pub(crate) fn network_command(command: NetworkCommands, config: Config, json: bo
                         "endpoints": config.endpoint_ports(),
                         "endpoints_applied": marker.as_ref().map(|marker| marker.endpoints.clone()),
                         "taps": taps,
-                        "boot_service": {
-                            "installed": boot_service.installed,
-                            "enabled": boot_service.enabled,
-                            "label": boot_service.label(),
-                            "survives_reboot": boot_service.survives_reboot(),
-                        },
+                        "boot_service": boot_service_json(boot_service),
                     }))?
                 );
             } else {
@@ -118,7 +122,7 @@ pub(crate) fn network_command(command: NetworkCommands, config: Config, json: bo
                         "ready": true,
                         "user": user,
                         "persist": persist,
-                        "boot_service": crate::network::boot_service().label(),
+                        "boot_service": boot_service_json(crate::network::boot_service()),
                     })
                 );
             } else {
@@ -157,7 +161,10 @@ pub(crate) fn network_command(command: NetworkCommands, config: Config, json: bo
             if json {
                 println!(
                     "{}",
-                    serde_json::json!({"ready": false, "boot_service": false})
+                    serde_json::json!({
+                        "ready": false,
+                        "boot_service": boot_service_json(crate::network::boot_service()),
+                    })
                 );
             } else {
                 println!("guarded network and boot service removed.");
