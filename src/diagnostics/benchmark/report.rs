@@ -376,7 +376,7 @@ mod tests {
             generated_at: Utc::now(),
             sessions: vec![SessionCost {
                 vm: "demo".into(),
-                project: Some(PathBuf::from("/workspace/demo")),
+                project: Some(PathBuf::from("/projects/demo")),
                 workspace: None,
                 harness: Some("OpenCode".into()),
                 vcpus: 2,
@@ -396,7 +396,7 @@ mod tests {
             process_rss_bytes: 4096,
             started: true,
             cleanup: Some(Cleanup {
-                project: PathBuf::from("/workspace/hegn-benchmark-1"),
+                project: PathBuf::from("/projects/hegn-benchmark-1"),
                 vm: "bench".into(),
                 vm_stopped: true,
                 removed: true,
@@ -446,7 +446,7 @@ mod tests {
     #[test]
     fn legacy_instance_json_aliases_still_load() {
         let cleanup: Cleanup = serde_json::from_value(serde_json::json!({
-            "project": "/workspace/hegn-benchmark-1",
+            "project": "/projects/hegn-benchmark-1",
             "instance": "bench",
             "instance_stopped": true,
             "removed": true,
@@ -457,7 +457,7 @@ mod tests {
 
         let session: SessionCost = serde_json::from_value(serde_json::json!({
             "instance": "demo",
-            "project": "/workspace/demo",
+            "project": "/projects/demo",
             "workspace": null,
             "harness": "OpenCode",
             "vcpus": 2,
@@ -477,7 +477,7 @@ mod tests {
             generated_at: Utc::now(),
             sessions: vec![SessionCost {
                 vm: "demo".into(),
-                project: Some(PathBuf::from("/workspace/demo")),
+                project: Some(PathBuf::from("/projects/demo")),
                 workspace: None,
                 harness: Some("OpenCode".into()),
                 vcpus: 2,

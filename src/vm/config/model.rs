@@ -67,7 +67,7 @@ pub struct VmConfig {
     /// base image.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rootfs_image: Option<PathBuf>,
-    /// Picker name of the project that drives `/workspace`.
+    /// Picker name of the VM's primary member.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary: Option<String>,
     pub security: SecurityMode,
