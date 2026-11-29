@@ -33,7 +33,7 @@ impl App {
             .unwrap_or_default();
         let vm = VmStatus::from_config(&config);
         let security_engine = SecurityEngine::new(config.security);
-        Self {
+        let mut app = Self {
             config,
             store,
             projects: Vec::new(),
@@ -87,6 +87,8 @@ impl App {
             provision: None,
             pending_launch: None,
             pending_attach: None,
+            ssh_attach_in_flight: None,
+            ssh_attach_sequence: 0,
             provision_running: false,
             provision_ready_seen: false,
             footer_hits: Vec::new(),
@@ -107,9 +109,13 @@ impl App {
             tick: 0,
             security_engine,
             pending_clone: None,
+            clone_modal: None,
+            guest_paths: HashMap::new(),
             zoxide_cache: None,
             last_click: None,
-        }
+        };
+        app.refresh_guest_paths();
+        app
     }
 
     /// Install a fresh project list (usually from the background scanner).
@@ -134,6 +140,7 @@ impl App {
         {
             self.selected = index;
         }
+        self.refresh_guest_paths();
     }
 
     pub fn add_project(&mut self, project: Project) {
@@ -162,6 +169,7 @@ impl App {
         {
             self.selected = index;
         }
+        self.refresh_guest_paths();
     }
 
     /// Reload the private project registry (assignment and membership).
@@ -254,39 +262,61 @@ impl App {
         self.project_vm_name(&project).map(str::to_string)
     }
 
-    pub fn active_vm_summary(&self) -> Option<&VmSummary> {
-        self.active_vm_name()
-            .and_then(|name| self.vms.iter().find(|summary| summary.name == name))
-            .or_else(|| self.selected_vm())
-            .or_else(|| self.vms.first())
-    }
-
-    /// VM badge shown next to a dashboard project row.
-    pub fn project_vm_badge(&self, path: &std::path::Path) -> String {
-        match self.project_vm_name(path) {
-            Some(name) => {
-                let members = self
-                    .vms
-                    .iter()
-                    .find(|summary| summary.name == name)
-                    .map(|summary| summary.members)
-                    .unwrap_or(0);
-                if members > 1 {
-                    format!("⬢ {name} · {members}p")
-                } else {
-                    format!("⬢ {name}")
-                }
-            }
-            None => "unassigned".to_string(),
-        }
-    }
-
-    /// Guest paths of every exported member of a VM.
+    /// The one VM the UI may act on without asking, if any.
     ///
-    /// Uses the boot plan when the registry is valid; otherwise falls back to
-    /// the deterministic `<guest_projects_base>/<slug>` mapping so the TUI can
-    /// still show a path for a broken membership.
-    pub fn vm_guest_paths(&self, vm: &str) -> HashMap<String, String> {
+    /// Only an explicitly attached console or the VM screen's open VM is
+    /// unambiguous. The dashboard's filtered VM list and the first entry are
+    /// not: using them let delete/config/launch act on an arbitrary VM.
+    pub fn active_vm_summary(&self) -> Option<&VmSummary> {
+        let name = if let Some(vm) = &self.attached_vm {
+            Some(vm.as_str())
+        } else if self.screen == Screen::Vm {
+            self.vm_open.as_deref()
+        } else {
+            None
+        }?;
+        self.vms.iter().find(|summary| summary.name == name)
+    }
+
+    /// Recompute the cached guest mount paths for the VMs this session knows.
+    ///
+    /// [`crate::vm::manager::BootPlan::build`] reads the VM config and the
+    /// membership manifest. Keeping it here means neither `draw()` nor effect
+    /// dispatch ever builds a boot plan; callers refresh after VM start/stop,
+    /// assignment/detach and membership changes, and once a screen opens.
+    pub fn refresh_guest_paths(&mut self) {
+        let mut names = BTreeSet::new();
+        if let Some(vm) = &self.attached_vm {
+            names.insert(vm.clone());
+        }
+        if let Some(vm) = self.session.as_ref().map(|session| session.vm_name()) {
+            names.insert(vm.to_string());
+        }
+        if let Some(vm) = &self.vm_open {
+            names.insert(vm.clone());
+        }
+        if let Some(vm) = self.active_vm_name() {
+            names.insert(vm);
+        }
+        for vm in &self.vms {
+            names.insert(vm.name.clone());
+        }
+        for entry in &self.project_entries {
+            if let Some(vm) = &entry.vm {
+                names.insert(vm.clone());
+            }
+        }
+        let mut cache = HashMap::new();
+        for name in names {
+            let paths = self.resolve_vm_guest_paths(&name);
+            cache.insert(name, paths);
+        }
+        self.guest_paths = cache;
+    }
+
+    /// Resolve the guest paths of one VM from disk. Only cache refreshes call
+    /// this; the renderer and effect dispatcher read [`App::guest_paths`].
+    fn resolve_vm_guest_paths(&self, vm: &str) -> HashMap<String, String> {
         let store = crate::vm::config::VmStore::new(&self.config);
         let Ok(registry) = ProjectRegistry::load(&self.config.state_dir) else {
             return HashMap::new();
@@ -323,11 +353,38 @@ impl App {
             .collect()
     }
 
+    /// Guest paths of every exported member of a VM, from the cache.
+    pub fn vm_guest_paths(&self, vm: &str) -> HashMap<String, String> {
+        self.guest_paths.get(vm).cloned().unwrap_or_default()
+    }
+
     /// Guest path of one project, when it is an exported member.
+    ///
+    /// Cache-only: this is called from `draw()`, so it must never touch disk.
     pub fn project_guest_path(&self, path: &std::path::Path) -> Option<String> {
         let entry = self.project_entry(path)?;
         let vm = entry.vm.as_deref()?;
-        self.vm_guest_paths(vm).remove(&entry.name)
+        self.guest_paths.get(vm)?.get(&entry.name).cloned()
+    }
+
+    /// VM badge shown next to a dashboard project row.
+    pub fn project_vm_badge(&self, path: &std::path::Path) -> String {
+        match self.project_vm_name(path) {
+            Some(name) => {
+                let members = self
+                    .vms
+                    .iter()
+                    .find(|summary| summary.name == name)
+                    .map(|summary| summary.members)
+                    .unwrap_or(0);
+                if members > 1 {
+                    format!("⬢ {name} · {members}p")
+                } else {
+                    format!("⬢ {name}")
+                }
+            }
+            None => "unassigned".to_string(),
+        }
     }
 
     /// Newest snapshot owned by `vm`.
@@ -357,6 +414,7 @@ impl App {
             self.select_vm_member(&path);
         }
         self.refresh_vm_snapshots();
+        self.refresh_guest_paths();
         Vec::new()
     }
 
@@ -549,7 +607,19 @@ impl App {
         let vm = project
             .as_deref()
             .and_then(|project| self.project_vm_name(project))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| {
+                // The registry may not have loaded yet (for example right after
+                // a scan). A VM whose summary names this exact project is still
+                // an unambiguous match; never pick the first VM instead.
+                let project = project.as_deref()?;
+                let mut matches = self
+                    .vms
+                    .iter()
+                    .filter(|summary| crate::vm::same_project(&summary.project, project));
+                let first = matches.next()?;
+                matches.next().is_none().then(|| first.name.clone())
+            });
         self.vm_visible = match vm {
             Some(vm) => self
                 .vms
@@ -1195,6 +1265,61 @@ mod tests {
         app.vm.state = VmUiState::Starting;
         app.refresh_vms();
         assert_eq!(app.vm.state, VmUiState::Starting);
+    }
+
+    #[test]
+    fn active_vm_summary_does_not_fall_back_to_an_arbitrary_vm() {
+        let (_dir, mut app) = test_app();
+        let one = app.config.projects_root.join("one");
+        let two = app.config.projects_root.join("two");
+        app.vms = vec![fake_vm(&app, "one", one), fake_vm(&app, "two", two)];
+
+        assert!(
+            app.active_vm_summary().is_none(),
+            "a dashboard list selection is not an unambiguous target"
+        );
+
+        app.attached_vm = Some("two".into());
+        assert_eq!(app.active_vm_summary().unwrap().name, "two");
+
+        app.attached_vm = None;
+        app.screen = Screen::Vm;
+        app.vm_open = Some("one".into());
+        assert_eq!(app.active_vm_summary().unwrap().name, "one");
+    }
+
+    #[test]
+    fn cached_guest_paths_do_not_read_disk_on_lookup() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let canonical = project.canonicalize().unwrap();
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "rust",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        assign_fake_project(&mut app, &project, "rust");
+        app.guest_paths.clear();
+
+        assert!(
+            app.project_guest_path(&canonical).is_none(),
+            "the render-path lookup is cache-only"
+        );
+
+        app.refresh_guest_paths();
+        let cached = app
+            .project_guest_path(&canonical)
+            .expect("refresh resolves the guest path");
+
+        std::fs::remove_file(app.config.vms_dir.join("rust/vm.toml")).unwrap();
+        assert_eq!(
+            app.project_guest_path(&canonical).as_deref(),
+            Some(cached.as_str()),
+            "lookups keep using the cache after the VM config disappears"
+        );
     }
 
     #[test]

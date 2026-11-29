@@ -37,15 +37,11 @@ impl App {
 
     /// Open the `vm.toml` editor for the active VM.
     pub(super) fn open_vm_config(&mut self) -> Vec<Effect> {
-        let Some(vm) = self
-            .active_vm_name()
-            .or_else(|| self.selected_vm().map(|vm| vm.name.clone()))
-            .or_else(|| self.vms.first().map(|vm| vm.name.clone()))
-        else {
+        let Some(vm) = self.active_vm_summary().cloned() else {
             self.toast("select a VM first", ToastLevel::Warn);
             return Vec::new();
         };
-        self.show_vm_config_form(&vm, None);
+        self.show_vm_config_form(&vm.name, None);
         Vec::new()
     }
 
@@ -313,7 +309,7 @@ impl App {
 
         let Some(vm) = self.active_vm_summary().cloned() else {
             self.toast(
-                "assign the project to a VM first; the command runs inside it",
+                "select a VM first; the command runs inside it",
                 ToastLevel::Warn,
             );
             return Vec::new();
@@ -498,6 +494,7 @@ mod tests {
     fn project_settings_save_and_launch_returns_a_launch_effect() {
         let (_dir, mut app) = test_app();
         let project = selected_project_app(&mut app);
+        app.attached_vm = Some("rust".into());
         app.config.launch.default = Some(launch::HARNESS.to_string());
 
         app.handle_action(ActionId::ProjectConfig);
@@ -544,6 +541,7 @@ mod tests {
         app.focus = Focus::Vm;
         app.vms = vec![fake_vm(&app, "demo", inside.clone())];
         assign_fake_project(&mut app, &project, "demo");
+        app.attached_vm = Some("demo".into());
         let stored = crate::vm::config::VmConfig {
             name: "demo".into(),
             harness: Harness::Shell,
@@ -556,6 +554,45 @@ mod tests {
         app.handle_action(ActionId::VmConfig);
         match &app.modal {
             Some(Modal::Config(form)) => assert_eq!(form.kind, ConfigKind::Vm),
+            other => panic!("expected VM settings, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn vm_config_requires_an_unambiguous_vm() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        app.vms = vec![
+            fake_vm(&app, "one", project.clone()),
+            fake_vm(&app, "two", project),
+        ];
+
+        app.handle_action(ActionId::VmConfig);
+        assert!(
+            app.modal.is_none(),
+            "the first VM in the list is not a valid target"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("select a VM first"))
+        );
+
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "two",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        app.attached_vm = Some("two".into());
+        app.handle_action(ActionId::VmConfig);
+        match &app.modal {
+            Some(Modal::Config(form)) => {
+                assert_eq!(form.kind, ConfigKind::Vm);
+                assert_eq!(form.value(ConfigField::Harness), "shell");
+            }
             other => panic!("expected VM settings, got {other:?}"),
         }
     }
@@ -650,6 +687,7 @@ mod tests {
             .unwrap();
         app.vms = vec![fake_vm(&app, "demo", inside)];
         assign_fake_project(&mut app, &project, "demo");
+        app.attached_vm = Some("demo".into());
         app.focus = Focus::Vm;
 
         app.handle_action(ActionId::VmConfig);
