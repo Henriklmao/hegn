@@ -97,6 +97,7 @@ impl App {
                     return Vec::new();
                 };
                 form.busy = Some("clone".into());
+                self.clone_modal = Some(form.clone());
                 self.modal = Some(Modal::AddProject(form));
                 vec![Effect::CloneProject(plan)]
             }
@@ -189,6 +190,23 @@ mod tests {
             command: command.into(),
             project,
             inspection: app.security_engine().inspect(command, None),
+            error: None,
+            scroll: 0,
+        }
+    }
+
+    /// Build a prompt through the same engine/policy path as `submit_input`,
+    /// so the assigned member-mount guard is actually exercised.
+    fn guarded_prompt(app: &App, command: &str, project: &Path) -> SecurityPrompt {
+        let (mode, policy) = app
+            .command_security(Some(project))
+            .expect("command security policy");
+        let engine = SecurityEngine::new(mode);
+        let inspection = engine.inspect_with_policy(command, Some(project), &policy);
+        SecurityPrompt {
+            command: command.into(),
+            project: project.to_path_buf(),
+            inspection,
             error: None,
             scroll: 0,
         }
@@ -357,15 +375,14 @@ mod tests {
     #[test]
     fn security_prompt_deny_closes_modal() {
         let (_dir, mut app) = test_app();
-        app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /projects/parser".into(),
-            project: PathBuf::from("/tmp"),
-            inspection: app
-                .security_engine()
-                .inspect("rm -rf /projects/parser", None),
-            error: None,
-            scroll: 0,
-        }));
+        save_vm(&app, "rust");
+        let project = vm_project_path(&app, "parser");
+        register_project(&mut app, "parser", &project, Some("rust"));
+        app.modal = Some(Modal::Security(guarded_prompt(
+            &app,
+            "rm -rf /projects/parser",
+            &project,
+        )));
         app.handle_key(key(KeyCode::Char('d')));
         assert!(app.modal.is_none());
     }
@@ -373,15 +390,14 @@ mod tests {
     #[test]
     fn security_allow_without_session_warns() {
         let (_dir, mut app) = test_app();
-        app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /projects/parser".into(),
-            project: PathBuf::from("/tmp"),
-            inspection: app
-                .security_engine()
-                .inspect("rm -rf /projects/parser", None),
-            error: None,
-            scroll: 0,
-        }));
+        save_vm(&app, "rust");
+        let project = vm_project_path(&app, "parser");
+        register_project(&mut app, "parser", &project, Some("rust"));
+        app.modal = Some(Modal::Security(guarded_prompt(
+            &app,
+            "rm -rf /projects/parser",
+            &project,
+        )));
         app.handle_key(key(KeyCode::Char('a')));
         assert!(app.modal.is_none());
         let toast = app.toast.as_ref().expect("a warning toast");
@@ -657,15 +673,14 @@ mod tests {
     #[test]
     fn checkpoint_for_non_git_project_keeps_modal_with_error() {
         let (_dir, mut app) = test_app();
-        app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /projects/parser".into(),
-            project: PathBuf::from("/tmp"),
-            inspection: app
-                .security_engine()
-                .inspect("rm -rf /projects/parser", None),
-            error: None,
-            scroll: 0,
-        }));
+        save_vm(&app, "rust");
+        let project = vm_project_path(&app, "parser");
+        register_project(&mut app, "parser", &project, Some("rust"));
+        app.modal = Some(Modal::Security(guarded_prompt(
+            &app,
+            "rm -rf /projects/parser",
+            &project,
+        )));
         app.handle_key(key(KeyCode::Char('c')));
         match &app.modal {
             Some(Modal::Security(prompt)) => assert!(prompt.error.is_some()),

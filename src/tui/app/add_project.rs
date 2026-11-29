@@ -342,6 +342,7 @@ impl App {
                     return Vec::new();
                 }
                 form.busy = Some("clone".into());
+                self.clone_modal = Some(form.clone());
                 self.modal = Some(Modal::AddProject(form));
                 vec![Effect::CloneProject(plan)]
             }
@@ -375,17 +376,33 @@ impl App {
     }
 
     pub fn finish_clone(&mut self, path: PathBuf, report: project::RepoReport) {
-        let vm = match self.modal.take() {
-            Some(Modal::AddProject(form)) => form.vm,
-            other => {
-                self.modal = other;
-                None
-            }
-        };
+        let tracked = self.clone_modal.take();
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        let owns_modal = matches!(
+            &self.modal,
+            Some(Modal::AddProject(form)) if form.busy.as_deref() == Some("clone")
+        );
+        if !owns_modal {
+            // The user opened another modal while the clone ran; never replace
+            // it. Keep the result discoverable instead of stealing focus.
+            self.toast(
+                format!(
+                    "clone {name} is ready at {}; press c to add it",
+                    path.display()
+                ),
+                ToastLevel::Info,
+            );
+            return;
+        }
+        let vm = tracked
+            .and_then(|form| form.vm)
+            .or_else(|| match &self.modal {
+                Some(Modal::AddProject(form)) => form.vm.clone(),
+                _ => None,
+            });
         self.modal = Some(Modal::CloneReport(CloneReportModal {
             name,
             path,
@@ -396,9 +413,18 @@ impl App {
     }
 
     pub fn fail_clone(&mut self, err: String) {
+        let tracked = self.clone_modal.take();
+        let owns_modal = matches!(
+            &self.modal,
+            Some(Modal::AddProject(form)) if form.busy.as_deref() == Some("clone")
+        );
+        if !owns_modal {
+            self.toast(format!("clone failed: {err}"), ToastLevel::Error);
+            return;
+        }
         let mut form = match self.modal.take() {
             Some(Modal::AddProject(form)) => form,
-            _ => AddProjectForm::new(AddTab::Clone),
+            _ => tracked.unwrap_or_else(|| AddProjectForm::new(AddTab::Clone)),
         };
         form.busy = None;
         form.error = Some(err);
@@ -596,4 +622,77 @@ fn apply_zoxide(form: &mut AddProjectForm, paths: &[PathBuf]) {
     form.suggestions = items;
     form.suggestion_cursor = Some(0);
     form.error = None;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::test_support::*;
+
+    fn clone_form() -> AddProjectForm {
+        let mut form = AddProjectForm::new(AddTab::Clone);
+        form.busy = Some("clone".into());
+        form.vm = Some("rust".into());
+        form
+    }
+
+    #[test]
+    fn clone_completion_never_replaces_an_unrelated_modal() {
+        let (_dir, mut app) = test_app();
+        let path = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&path).unwrap();
+
+        app.modal = Some(Modal::Help(HelpState::default()));
+        app.clone_modal = Some(clone_form());
+        app.finish_clone(path, project::RepoReport::default());
+        assert!(
+            matches!(app.modal, Some(Modal::Help(_))),
+            "a finished clone must not steal the help modal"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("is ready")),
+            "the result stays discoverable as a toast"
+        );
+
+        app.modal = Some(Modal::Help(HelpState::default()));
+        app.clone_modal = Some(clone_form());
+        app.fail_clone("no network".into());
+        assert!(
+            matches!(app.modal, Some(Modal::Help(_))),
+            "a failed clone must not steal the help modal"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("clone failed"))
+        );
+    }
+
+    #[test]
+    fn clone_completion_updates_the_modal_it_owns() {
+        let (_dir, mut app) = test_app();
+        let path = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&path).unwrap();
+
+        app.modal = Some(Modal::AddProject(clone_form()));
+        app.clone_modal = Some(clone_form());
+        app.finish_clone(path, project::RepoReport::default());
+        match &app.modal {
+            Some(Modal::CloneReport(modal)) => assert_eq!(modal.vm.as_deref(), Some("rust")),
+            other => panic!("expected the clone report, got {other:?}"),
+        }
+
+        app.modal = Some(Modal::AddProject(clone_form()));
+        app.clone_modal = Some(clone_form());
+        app.fail_clone("no network".into());
+        match &app.modal {
+            Some(Modal::AddProject(form)) => {
+                assert!(form.busy.is_none());
+                assert_eq!(form.error.as_deref(), Some("no network"));
+            }
+            other => panic!("expected the clone form, got {other:?}"),
+        }
+    }
 }

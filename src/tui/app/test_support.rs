@@ -220,6 +220,7 @@ pub(super) fn assign_fake_project(app: &mut App, path: &std::path::Path, vm: &st
         .unwrap();
     registry.assign(&name, vm, false).unwrap();
     app.refresh_project_entries();
+    app.refresh_guest_paths();
 }
 
 /// Install a VM list and select the matching fake project, so the
@@ -242,6 +243,7 @@ pub(super) fn install_vms(app: &mut App, vms: Vec<VmSummary>) {
     }
     app.vms = vms;
     app.refresh_vm_filter();
+    app.refresh_guest_paths();
 }
 
 /// Fixture with a picker alias (`display-tui`) symlinked to a canonical
@@ -290,6 +292,7 @@ pub(super) fn symlink_alias_app() -> AliasFixture {
     }];
     app.visible = vec![0];
     app.selected = 0;
+    app.refresh_guest_paths();
 
     AliasFixture {
         dir,
