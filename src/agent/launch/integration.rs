@@ -104,18 +104,42 @@ pub enum LaunchAction {
     },
 }
 
+/// Window/tab label for a multiplexer pane.
+///
+/// The project name keeps tabs distinguishable: one VM can host several
+/// projects and several tabs can point at the same VM. The attached project
+/// wins over the pane's working directory, which may be a VM-level path. Falls
+/// back to the VM name when neither yields a name.
+pub fn tab_label(attach_project: Option<&Path>, project: &Path, vm: &str) -> String {
+    attach_project
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(project)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| vm.to_string())
+}
+
 /// Translate a resolved spec into the action the TUI/CLI should perform.
 ///
 /// `attach_project` selects the project whose guest directory an `attach`
 /// integration should open. It is ignored for non-attach launches.
+///
+/// `label` overrides the multiplexer window/tab name. Callers pass one when the
+/// project is only known out of band; otherwise the name is derived from
+/// `attach_project`, then `project`, then the VM.
 pub fn action(
     spec: &LaunchSpec,
     vm: &str,
     project: &Path,
     hegn: &Path,
     attach_project: Option<&Path>,
+    label: Option<&str>,
 ) -> Result<LaunchAction> {
     let integration = spec.integration.resolve();
+    let label = label
+        .map(str::to_string)
+        .unwrap_or_else(|| tab_label(attach_project, project, vm));
     let command = (!spec.is_shell()).then(|| spec.command.clone());
     match integration {
         Integration::Embedded => Ok(LaunchAction::Embedded {
@@ -137,7 +161,7 @@ pub fn action(
                 args: vec![
                     "new-window".into(),
                     "-n".into(),
-                    format!("hegn-{vm}"),
+                    label,
                     "-c".into(),
                     project.display().to_string(),
                     pane_command,
@@ -157,7 +181,7 @@ pub fn action(
                     spec.bar,
                 ),
                 cwd: project.to_path_buf(),
-                label: format!("hegn-{vm}"),
+                label,
             })
         }
         Integration::Auto => unreachable!("Auto is resolved before building an action"),
@@ -313,6 +337,7 @@ mod tests {
             Path::new("/tmp/demo"),
             Path::new("/bin/hegn"),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -407,6 +432,7 @@ mod tests {
             Path::new("/tmp/demo"),
             Path::new("/bin/hegn"),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -433,6 +459,7 @@ mod tests {
             Path::new("/tmp/demo"),
             Path::new("/bin/hegn"),
             None,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -444,16 +471,40 @@ mod tests {
     }
 
     #[test]
+    fn tab_labels_prefer_the_project_name() {
+        // The attached project wins over the pane's working directory.
+        assert_eq!(
+            tab_label(
+                Some(Path::new("/projects/disp")),
+                Path::new("/projects/other"),
+                "main"
+            ),
+            "disp"
+        );
+        // Without an attached project, the working directory names the tab.
+        assert_eq!(
+            tab_label(None, Path::new("/projects/disp"), "hegn-main"),
+            "disp"
+        );
+        // Unknown project: fall back to the VM name, never to a bare path.
+        assert_eq!(tab_label(None, Path::new(""), "hegn-main"), "hegn-main");
+        assert_eq!(
+            tab_label(Some(Path::new("")), Path::new("/"), "main"),
+            "main"
+        );
+    }
+
+    #[test]
     fn herdr_tab_args_carry_cwd_label_and_focus() {
         assert_eq!(
-            herdr_tab_args(Path::new("/tmp/demo"), "hegn-demo"),
+            herdr_tab_args(Path::new("/tmp/demo"), "demo"),
             vec![
                 "tab",
                 "create",
                 "--cwd",
                 "/tmp/demo",
                 "--label",
-                "hegn-demo",
+                "demo",
                 "--focus"
             ]
         );

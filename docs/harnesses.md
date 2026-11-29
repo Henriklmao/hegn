@@ -159,6 +159,10 @@ The integration only chooses where the session is shown. The command always runs
 inside the VM. External, tmux and herdr integrations get a real guest PTY, so
 several launches can run in parallel. The embedded terminal remains serial.
 
+The tmux window and herdr tab are named after the project, not the VM, so
+several tabs on the same VM stay distinguishable. Without a project the VM name
+is used.
+
 ### Configuration
 
 ```toml

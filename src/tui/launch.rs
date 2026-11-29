@@ -23,7 +23,7 @@ pub(super) fn launch_agent(
     project: std::path::PathBuf,
 ) -> Result<()> {
     let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
-    let action = match launch::action(&spec, &vm, &project, &hegn, None) {
+    let action = match launch::action(&spec, &vm, &project, &hegn, None, None) {
         Ok(action) => action,
         Err(err) => {
             app.toast(format!("launch failed: {err}"), ToastLevel::Error);
@@ -113,15 +113,15 @@ pub(super) fn attach_multiplexed(
     let target = registry.store().load(vm)?;
     let summary = registry.summary(target);
     let project = project.filter(|path| !path.as_os_str().is_empty());
-    let cwd = project
+    // The tab/window is named after the project, not the VM: one VM can host
+    // several projects and several tabs can point at the same VM.
+    let label_project = project
         .map(std::path::Path::to_path_buf)
-        .unwrap_or_else(|| {
-            if summary.project.as_os_str().is_empty() {
-                app.config.projects_root.clone()
-            } else {
-                summary.project
-            }
-        });
+        .or_else(|| (!summary.project.as_os_str().is_empty()).then(|| summary.project.clone()));
+    let cwd = label_project
+        .clone()
+        .unwrap_or_else(|| app.config.projects_root.clone());
+    let label = launch::tab_label(label_project.as_deref(), &cwd, vm);
     let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
     let spec = LaunchSpec {
         name: "attach".into(),
@@ -129,7 +129,7 @@ pub(super) fn attach_multiplexed(
         integration: app.config.launch.integration,
         bar: true,
     };
-    let action = launch::action(&spec, vm, &cwd, &hegn, project)?;
+    let action = launch::action(&spec, vm, &cwd, &hegn, project, Some(&label))?;
     match action {
         LaunchAction::Spawn { program, args } => {
             let status = Command::new(&program)
@@ -139,7 +139,7 @@ pub(super) fn attach_multiplexed(
             if !status.success() {
                 anyhow::bail!("{program} attach integration failed");
             }
-            Ok(format!("opened tmux window: hegn-{vm}"))
+            Ok(format!("opened tmux window: {label}"))
         }
         LaunchAction::HerdrTab {
             command,
