@@ -25,8 +25,9 @@ use crate::tui::App;
 use crate::tui::app::{Effect, ToastLevel};
 use crate::tui::jobs::{
     spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm, spawn_clone,
-    spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download, spawn_scan,
-    spawn_set_primary, spawn_start_vm, spawn_stop_vm, spawn_unassign_project,
+    spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
+    spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm, spawn_stop_vm,
+    spawn_unassign_project,
 };
 use crate::tui::launch::launch_agent;
 use crate::tui::messages::ScanMessage;
@@ -304,7 +305,7 @@ pub(super) fn handle_effects(
     app: &mut App,
     effects: Vec<Effect>,
     scan_tx: &mpsc::Sender<ScanMessage>,
-    runtime: &tokio::runtime::Runtime,
+    _runtime: &tokio::runtime::Runtime,
 ) -> Result<()> {
     for effect in effects {
         match effect {
@@ -445,10 +446,14 @@ pub(super) fn handle_effects(
                 app.toast(format!("attaching to VM {vm}…"), ToastLevel::Info);
                 spawn_attach_vm(app.config.clone(), vm, scan_tx.clone());
             }
-            Effect::AttachSsh { vm, project } => {
+            Effect::AttachSsh {
+                vm,
+                project,
+                request,
+            } => {
                 app.pending_launch = None;
                 app.toast(format!("preparing SSH attach to {vm}…"), ToastLevel::Info);
-                spawn_attach_ssh(app.config.clone(), vm, project, scan_tx.clone());
+                spawn_attach_ssh(app.config.clone(), vm, project, request, scan_tx.clone());
             }
             Effect::ApplyVm { vm } => {
                 app.toast(format!("restarting VM {vm}…"), ToastLevel::Info);
@@ -544,6 +549,7 @@ pub(super) fn handle_effects(
                         Ok(message) => app.toast(message, ToastLevel::Info),
                         Err(err) => {
                             let message = format!("attach to {vm} failed: {err:#}");
+                            app.vm.note = None;
                             app.toast(message.clone(), ToastLevel::Error);
                             app.show_error("Attach failed", message);
                         }
@@ -572,6 +578,7 @@ pub(super) fn handle_effects(
                     ),
                     Err(err) => {
                         let message = format!("SSH attach to {vm} failed: {err:#}");
+                        app.vm.note = None;
                         app.toast(message.clone(), ToastLevel::Error);
                         app.show_error("SSH attach failed", message);
                     }
@@ -603,27 +610,11 @@ pub(super) fn handle_effects(
                 Err(err) => app.toast(format!("delete project failed: {err:#}"), ToastLevel::Error),
             },
             Effect::RestoreSnapshot(snapshot) => {
-                let registry = crate::vm::registry::VmRegistry::new(app.config.clone());
-                let Some(vm) = snapshot
-                    .vm()
-                    .and_then(|name| registry.store().load(name).ok())
-                else {
-                    app.toast("restore failed: no VM for snapshot", ToastLevel::Error);
-                    continue;
-                };
-                let manager = registry.manager(vm)?;
-                match runtime.block_on(manager.restore_snapshot(&snapshot)) {
-                    Ok(()) => match manager.attach_console() {
-                        Ok(console) => {
-                            app.attach_console(Box::new(console));
-                            app.toast(format!("restored {}", snapshot.name), ToastLevel::Info);
-                        }
-                        Err(err) => app.fail_start(format!(
-                            "snapshot restored, but console attach failed: {err}"
-                        )),
-                    },
-                    Err(err) => app.toast(format!("restore failed: {err}"), ToastLevel::Error),
-                }
+                app.toast(
+                    format!("restoring snapshot {}…", snapshot.name),
+                    ToastLevel::Info,
+                );
+                spawn_restore_snapshot(app.config.clone(), snapshot, scan_tx.clone());
             }
         }
     }

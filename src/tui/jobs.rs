@@ -19,6 +19,7 @@ use crate::project::{
     self, ClonePlan, ProjectKind, ProjectRegistry, assign_project_detailed, unassign_project,
 };
 use crate::project::{ForkMode, WorkspaceService};
+use crate::session::snapshot::SnapshotMeta;
 use crate::tui::app::ToastLevel;
 use crate::tui::messages::ScanMessage;
 use crate::vm::config::{VmConfig, VmStore};
@@ -152,6 +153,7 @@ pub(super) fn spawn_attach_ssh(
     config: Config,
     vm: String,
     project: Option<PathBuf>,
+    request: u64,
     tx: mpsc::Sender<ScanMessage>,
 ) {
     let thread_tx = tx.clone();
@@ -167,6 +169,7 @@ pub(super) fn spawn_attach_ssh(
                     let _ = thread_tx.send(ScanMessage::SshFailed {
                         vm: thread_vm.clone(),
                         error: err.to_string(),
+                        request,
                     });
                     return;
                 }
@@ -182,12 +185,14 @@ pub(super) fn spawn_attach_ssh(
                     let _ = thread_tx.send(ScanMessage::SshReady {
                         vm: thread_vm,
                         project: thread_project,
+                        request,
                     });
                 }
                 Err(err) => {
                     let _ = thread_tx.send(ScanMessage::SshFailed {
                         vm: thread_vm.clone(),
                         error: format!("{err:#}"),
+                        request,
                     });
                 }
             }
@@ -196,7 +201,76 @@ pub(super) fn spawn_attach_ssh(
         let _ = tx.send(ScanMessage::SshFailed {
             vm,
             error: format!("could not start the SSH attach thread: {err}"),
+            request,
         });
+    }
+}
+
+/// Restore a snapshot in a worker and report the reattached console back.
+///
+/// `VmManager::restore_snapshot` is async and can take a while; it must never
+/// run on the UI thread.
+pub(super) fn spawn_restore_snapshot(
+    config: Config,
+    snapshot: SnapshotMeta,
+    tx: mpsc::Sender<ScanMessage>,
+) {
+    let thread_tx = tx.clone();
+    let snapshot_name = snapshot.name.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-restore-snapshot".into())
+        .spawn(move || {
+            let failed = |error: String| {
+                let _ = thread_tx.send(ScanMessage::SnapshotRestoreFailed(error));
+            };
+            let registry = VmRegistry::new(config.clone());
+            let Some(vm_name) = snapshot.vm().map(str::to_string) else {
+                failed(format!("snapshot {} has no VM", snapshot.name));
+                return;
+            };
+            let vm = match registry.store().load(&vm_name) {
+                Ok(vm) => vm,
+                Err(err) => {
+                    failed(format!("{err:#}"));
+                    return;
+                }
+            };
+            let manager = match registry.manager(vm) {
+                Ok(manager) => manager,
+                Err(err) => {
+                    failed(format!("{err:#}"));
+                    return;
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    failed(format!("could not build the restore runtime: {err}"));
+                    return;
+                }
+            };
+            match runtime.block_on(manager.restore_snapshot(&snapshot)) {
+                Ok(()) => match manager.attach_console() {
+                    Ok(console) => {
+                        let _ = thread_tx.send(ScanMessage::SnapshotRestored {
+                            console: Box::new(console),
+                            snapshot: snapshot_name,
+                        });
+                    }
+                    Err(err) => failed(format!(
+                        "snapshot {snapshot_name} restored, but console attach failed: {err}"
+                    )),
+                },
+                Err(err) => failed(format!("{err:#}")),
+            }
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::SnapshotRestoreFailed(format!(
+            "could not start the snapshot restore worker: {err}"
+        )));
     }
 }
 
@@ -772,6 +846,26 @@ mod tests {
             panic!("expected VmsChanged");
         };
         assert_eq!(level, ToastLevel::Error);
+    }
+
+    #[test]
+    fn restoring_a_snapshot_without_a_vm_reports_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let snapshot = crate::session::snapshot::SnapshotMeta {
+            name: "before-upgrade".into(),
+            vm: None,
+            ..crate::session::snapshot::SnapshotMeta::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        spawn_restore_snapshot(config, snapshot, tx);
+        let ScanMessage::SnapshotRestoreFailed(error) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not report a result")
+        else {
+            panic!("expected SnapshotRestoreFailed");
+        };
+        assert!(error.contains("no VM"), "{error}");
     }
 
     #[test]

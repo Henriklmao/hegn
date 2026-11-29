@@ -4,7 +4,7 @@
 //! [`crate::tui::app`] and the pure renderer in [`crate::tui::ui`]. They carry
 //! no behaviour beyond small pure helpers on the forms and health line.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -150,7 +150,12 @@ pub enum TerminalMode {
     Normal,
     /// Command line, inspected by tirith-core before it is submitted.
     Insert,
-    /// Every key is forwarded to the guest unchanged.
+    /// Legacy alias of [`TerminalMode::Insert`].
+    ///
+    /// Raw used to forward every key to the guest unchanged. That bypassed the
+    /// command inspector, so the variant now follows the same buffered and
+    /// inspected path as insert mode. It is kept only for the existing mode
+    /// labels and tests.
     Raw,
 }
 
@@ -203,6 +208,8 @@ pub enum Effect {
     AttachSsh {
         vm: String,
         project: Option<PathBuf>,
+        /// Generation of the one in-flight SSH attach request.
+        request: u64,
     },
     /// Restart a running VM so a changed config or membership takes effect.
     ApplyVm {
@@ -305,6 +312,19 @@ pub struct PendingLaunch {
 pub struct PendingAttach {
     pub vm: String,
     pub project: Option<PathBuf>,
+    /// Generation of the worker that produced this result.
+    pub request: u64,
+}
+
+/// The SSH attach request currently in flight.
+///
+/// Only one request may run at a time per VM. A newer request for another VM
+/// bumps the generation and makes the older worker's result stale.
+#[derive(Debug, Clone)]
+pub struct SshAttachRequest {
+    pub vm: String,
+    pub project: Option<PathBuf>,
+    pub request: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1414,6 +1434,10 @@ pub struct App {
     pub pending_launch: Option<PendingLaunch>,
     /// VM whose SSH handshake finished; the event loop attaches it next.
     pub pending_attach: Option<PendingAttach>,
+    /// SSH attach worker that is still waiting for sshd.
+    pub(super) ssh_attach_in_flight: Option<SshAttachRequest>,
+    /// Monotonic generation for [`App::ssh_attach_in_flight`].
+    pub(super) ssh_attach_sequence: u64,
     /// Provisioning progress arrived before the console was attached.
     pub(super) provision_running: bool,
     /// The "preset ready" marker arrived before the console was attached.
@@ -1445,6 +1469,13 @@ pub struct App {
     pub(super) security_engine: SecurityEngine,
     /// Plan and form waiting for the security prompt to allow a clone.
     pub(super) pending_clone: Option<(crate::project::ClonePlan, AddProjectForm)>,
+    /// The add-project form that owns the running clone worker.
+    ///
+    /// Completion only updates that modal; replacing an unrelated modal would
+    /// steal focus from whatever the user opened while the clone ran.
+    pub(super) clone_modal: Option<AddProjectForm>,
+    /// Resolved guest mount paths per VM, refreshed outside the render path.
+    pub(super) guest_paths: HashMap<String, HashMap<String, String>>,
     /// Cached zoxide database: outer `None` means not queried yet.
     pub(super) zoxide_cache: Option<Option<Vec<PathBuf>>>,
     pub(super) last_click: Option<(Instant, String)>,
