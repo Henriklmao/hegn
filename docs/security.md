@@ -199,9 +199,22 @@ understand every way a command can be assembled:
   `/projects/<slug>` path matches a member. `$name`, `$PWD` and `~user` are not
   expanded, and a guest symlink that points into a member is not followed, so a
   target spelled that way can be missed.
+- **`cd` is simulated, not executed.** Targets are resolved against the
+  directory the scan believes the guest is in, starting at `/` because that is
+  where the serial console and a fresh login start. A `cd` without an argument,
+  `cd -`, `cd $X` or `cd ~user` leaves the directory unknown, and only targets
+  that are absolute, start with a glob, `.` or `~`, or contain a `/` are then
+  resolved.
+- **Globs are only understood in the member position.** `/projects/*`,
+  `/projects/pa*`, `/projects/{a,b}` and `/projects/*/src` count as deleting
+  every member, while `/projects/parser/src/*` counts as that member only.
 - **`rm` must be in command position.** It has to be the command word after the
-  known wrappers. `for f in …; do rm -rf …; done`, or a variable that holds
-  `rm`, are not classified.
+  known wrappers, shell keywords (`!`, `do`, `then`, `if`, `for`, `case`, …) and
+  function headers; a variable that holds `rm` is not classified.
+- **Deletes with run-time targets are refused.** `… | xargs rm -rf`,
+  `find … -exec rm -rf`, `find … -delete` and other commands whose paths only
+  exist at run time produce `recursive delete of unknown paths` instead of a
+  guess.
 - **Only `-r`, `-R`, `-f`, `--recursive` and `--force` are parsed.** Other `rm`
   spellings are not treated as a recursive delete.
 - **`$'…'` decodes single-character escapes only.**
