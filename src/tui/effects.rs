@@ -377,7 +377,8 @@ pub(super) fn handle_effects(
                     app.toast("configuring the guarded network…", ToastLevel::Info);
                     let ports = app.config.endpoint_ports();
                     match with_suspended_terminal(terminal, || setup_network(&ports)) {
-                        Ok(()) => notes.push("guarded network configured".to_string()),
+                        Ok(()) => notes
+                            .push("guarded network configured; boot service enabled".to_string()),
                         Err(err) => {
                             failed = true;
                             notes.push(format!("network setup failed: {err:#}"));
@@ -663,7 +664,7 @@ fn editor_command(editor: &str, path: &Path) -> Result<Command> {
 fn setup_network(ports: &[u16]) -> Result<()> {
     let user = crate::network::invoking_user()
         .context("could not determine the current user for TAP ownership")?;
-    crate::network::setup_with_privilege(&user, ports)
+    crate::network::setup_with_privilege_and_persist(&user, ports, true)
 }
 
 fn open_lazygit(path: &Path) -> Result<()> {

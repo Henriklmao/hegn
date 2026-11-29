@@ -41,6 +41,9 @@ impl App {
             lines.push(
                 "• create the guarded TAP pool and host nftables rules (asks for sudo)".into(),
             );
+            lines.push(
+                "• install and enable the systemd unit that reapplies the guard on boot".into(),
+            );
         }
         lines.push(String::new());
         lines.push("Continue?".into());
