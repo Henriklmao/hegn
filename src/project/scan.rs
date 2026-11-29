@@ -395,17 +395,15 @@ fn scan_worktree(repo: &Path, max_entries: usize, report: &mut RepoReport) {
 fn scan_symlink(path: &Path, root: &Path, report: &mut RepoReport) {
     let link = fs::read_link(path).unwrap_or_default();
     let absolute = link.is_absolute();
-    let escaping = match fs::canonicalize(path) {
-        Ok(target) => !target.starts_with(root),
-        Err(_) => {
-            let target = if link.is_absolute() {
-                link.clone()
-            } else {
-                path.parent().unwrap_or(root).join(&link)
-            };
-            !lexical_normalize(&target).starts_with(root)
-        }
-    };
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| {
+        let target = if link.is_absolute() {
+            link.clone()
+        } else {
+            path.parent().unwrap_or(root).join(&link)
+        };
+        lexical_normalize(&target)
+    });
+    let escaping = !resolved.starts_with(root);
     if escaping {
         report.findings.push(finding(
             Severity::High,
@@ -413,7 +411,7 @@ fn scan_symlink(path: &Path, root: &Path, report: &mut RepoReport) {
             relative(path, root),
             format!(
                 "Symlink target {} points outside the repository.",
-                link.display()
+                relative_target(&resolved, root).display()
             ),
         ));
     } else if absolute {
@@ -421,7 +419,10 @@ fn scan_symlink(path: &Path, root: &Path, report: &mut RepoReport) {
             Severity::Medium,
             "absolute_symlink",
             relative(path, root),
-            format!("Symlink uses an absolute target: {}", link.display()),
+            format!(
+                "Symlink uses an absolute target: {}",
+                relative_target(&link, root).display()
+            ),
         ));
     }
 }
@@ -497,6 +498,32 @@ fn relative(path: &Path, root: &Path) -> String {
         .unwrap_or(path)
         .display()
         .to_string()
+}
+
+/// Render `target` relative to the repository `root`.
+///
+/// A symlink may point outside the repository, where `strip_prefix` fails; the
+/// path is then walked up with `..` instead. Reports therefore never quote an
+/// absolute host path such as `/home/<user>/…`.
+fn relative_target(target: &Path, root: &Path) -> PathBuf {
+    let target = lexical_normalize(target);
+    let mut root_parts = root.components().peekable();
+    let mut target_parts = target.components().peekable();
+    while root_parts.peek().is_some() && root_parts.peek() == target_parts.peek() {
+        root_parts.next();
+        target_parts.next();
+    }
+    let mut relative = PathBuf::new();
+    for _ in root_parts {
+        relative.push("..");
+    }
+    for part in target_parts {
+        relative.push(part.as_os_str());
+    }
+    if relative.as_os_str().is_empty() {
+        relative.push(".");
+    }
+    relative
 }
 
 fn human_size(bytes: u64) -> String {
@@ -700,6 +727,64 @@ mod tests {
             }
             .is_empty(),
             "a truncated report is never 'empty'"
+        );
+    }
+
+    #[test]
+    fn a_high_finding_beyond_the_entry_limit_is_only_visible_as_truncation() {
+        let repo = Repo::new();
+        let outside = tempfile::tempdir().unwrap();
+        repo.write("payload/filler.txt", "x\n");
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("payload/escape")).unwrap();
+
+        // `.git` and `payload` fill the budget before `payload` is walked, so
+        // the escaping symlink below it is never seen.
+        let limited = scan_repo_with_limit(repo.path(), 2);
+        assert!(limited.truncated, "the walk must report truncation");
+        assert!(
+            !limited.has_high_findings(),
+            "the high finding sits beyond the budget: {limited:?}"
+        );
+
+        let complete = scan_repo_with_limit(repo.path(), 10_000);
+        assert!(!complete.truncated);
+        assert!(
+            complete.has_high_findings(),
+            "an unlimited walk must find the symlink: {complete:?}"
+        );
+    }
+
+    #[test]
+    fn escaping_symlink_details_are_relative_to_the_repository() {
+        let repo = Repo::new();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), repo.path().join("escape")).unwrap();
+
+        let report = scan_repo(repo.path());
+        let escape = report
+            .findings
+            .iter()
+            .find(|finding| finding.rule == "escaping_symlink")
+            .unwrap();
+        let target = escape
+            .detail
+            .strip_prefix("Symlink target ")
+            .and_then(|rest| rest.strip_suffix(" points outside the repository."))
+            .unwrap_or_else(|| panic!("unexpected detail: {}", escape.detail));
+        assert!(
+            !target.starts_with('/'),
+            "the detail must not quote an absolute host path: {target}"
+        );
+        assert!(
+            !escape
+                .detail
+                .contains(&outside.path().display().to_string()),
+            "{}",
+            escape.detail
+        );
+        assert!(
+            target.contains(".."),
+            "an escaping target walks up from the repository: {target}"
         );
     }
 }

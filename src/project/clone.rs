@@ -10,7 +10,6 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
@@ -137,28 +136,40 @@ pub fn derive_name(url: &str) -> Option<String> {
 
 /// Strip credentials from a clone URL before it is shown or logged.
 ///
-/// Tokens are commonly embedded as `https://user:token@host/repo`. The full
-/// URL is still handed to git, but every display, error and inspection string
-/// uses this redacted form.
+/// Tokens are commonly embedded as `https://user:token@host/repo`, but they
+/// also travel in a query or fragment (`…/repo?token=…`). The full URL is still
+/// handed to git, but every display, error and inspection string uses this
+/// redacted form: the userinfo is replaced by `***` and everything from the
+/// first `?` or `#` onward by `<delimiter>redacted`, keeping the host and path
+/// visible.
 pub fn redact_clone_url(url: &str) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        // scp-style URLs only carry a user name, never a secret.
-        return url.to_string();
+    let (base, secret_tail) = match url.find(['?', '#']) {
+        Some(index) => (&url[..index], Some(&url[index..])),
+        None => (url, None),
     };
+    let base = redact_userinfo(base).unwrap_or_else(|| base.to_string());
+    match secret_tail {
+        Some(tail) => format!("{base}{}redacted", &tail[..1]),
+        None => base,
+    }
+}
+
+/// Mask a `user:password@` authority, keeping scheme, host and path.
+///
+/// Returns `None` when there is no userinfo to mask.
+fn redact_userinfo(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
     let authority_start = scheme_end + 3;
     let rest = &url[authority_start..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
-    let Some(at) = authority.rfind('@') else {
-        return url.to_string();
-    };
-    let host = &authority[at + 1..];
-    format!(
+    let at = authority.rfind('@')?;
+    Some(format!(
         "{}***@{}{}",
         &url[..authority_start],
-        host,
+        &authority[at + 1..],
         &rest[authority_end..]
-    )
+    ))
 }
 
 /// Build the command string handed to the security engine.
@@ -170,11 +181,36 @@ fn inspect_command(url: &str, target: &Path) -> String {
     format!("git clone -- {url} {}", target.display())
 }
 
-/// Credentials embedded in a URL authority (`user:token@host`), if any.
+/// Credential strings embedded in a clone URL that must be scrubbed from any
+/// text derived from it.
 ///
-/// A bare user name (scp-style `git@host:path`) is not a secret; only a
-/// `user:password` pair is.
-fn url_credentials(url: &str) -> Option<&str> {
+/// This covers a `user:token` authority pair, the whole query/fragment tail
+/// (it routinely carries `?token=…`) and each `key=value` pair inside that
+/// tail, so an error that echoes only the token is still redacted. A bare user
+/// name (scp-style `git@host:path`) is not a secret.
+fn url_credentials(url: &str) -> Vec<&str> {
+    let mut credentials = Vec::new();
+    if let Some(userinfo) = userinfo_credentials(url) {
+        credentials.push(userinfo);
+    }
+    let Some(index) = url.find(['?', '#']) else {
+        return credentials;
+    };
+    let tail = &url[index..];
+    credentials.push(tail);
+    for pair in tail[1..].split('&') {
+        if let Some((key, value)) = pair.split_once('=')
+            && !key.is_empty()
+            && !value.is_empty()
+        {
+            credentials.push(pair);
+        }
+    }
+    credentials
+}
+
+/// A `user:password` pair in a URL authority, if any.
+fn userinfo_credentials(url: &str) -> Option<&str> {
     let scheme_end = url.find("://")?;
     let rest = &url[scheme_end + 3..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -183,24 +219,24 @@ fn url_credentials(url: &str) -> Option<&str> {
     userinfo.contains(':').then_some(userinfo)
 }
 
-fn redact_text(text: &str, url: &str, redacted: &str, credentials: Option<&str>) -> String {
+fn redact_text(text: &str, url: &str, redacted: &str, credentials: &[&str]) -> String {
     let text = text.replace(url, redacted);
-    match credentials {
-        Some(credentials) => text.replace(credentials, "***"),
-        None => text,
-    }
+    credentials
+        .iter()
+        .fold(text, |text, credential| text.replace(credential, "***"))
 }
 
 /// Strip credentials from inspection findings before they are shown or stored.
 ///
 /// The engine saw the real URL, so a finding may quote it (or just its
-/// userinfo). Both forms are replaced with the redacted URL or `***`.
+/// userinfo, or just a query token). Every form is replaced with the redacted
+/// URL or `***`.
 fn redact_inspection(inspection: &mut Inspection, url: &str) {
     let redacted = redact_clone_url(url);
     let credentials = url_credentials(url);
     for finding in &mut inspection.findings {
-        finding.title = redact_text(&finding.title, url, &redacted, credentials);
-        finding.description = redact_text(&finding.description, url, &redacted, credentials);
+        finding.title = redact_text(&finding.title, url, &redacted, &credentials);
+        finding.description = redact_text(&finding.description, url, &redacted, &credentials);
     }
 }
 
@@ -305,7 +341,7 @@ fn create_clone_temp_dir(root: &Path, name: &str) -> Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
 
     for _ in 0..16 {
-        let candidate = root.join(format!(".clone-{name}-{}", random_suffix()));
+        let candidate = root.join(format!(".clone-{name}-{}", random_suffix()?));
         match fs::DirBuilder::new().mode(0o700).create(&candidate) {
             Ok(()) => return Ok(candidate),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -328,21 +364,26 @@ fn create_clone_temp_dir(root: &Path, name: &str) -> Result<PathBuf> {
 
 /// Sixteen hex characters from the kernel CSPRNG.
 ///
-/// The fallback still mixes the clock and pid so a retry cannot loop forever if
-/// `getrandom` is unavailable; `create` still refuses any existing path.
-fn random_suffix() -> String {
+/// A guessable fallback name would let a local process pre-create the directory
+/// or plant a symlink in it, so an unavailable CSPRNG is a hard error instead of
+/// a weaker name; `create` still refuses any existing path.
+fn random_suffix() -> Result<String> {
     let mut bytes = [0u8; 8];
     // Safety: `bytes` is valid for `len` bytes and `getrandom` never writes
     // past the provided length.
     let filled = unsafe { libc::getrandom(bytes.as_mut_ptr().cast(), bytes.len(), 0) };
+    random_suffix_from(&bytes, filled)
+}
+
+/// Turn a `getrandom` result into a suffix, or fail closed.
+fn random_suffix_from(bytes: &[u8], filled: isize) -> Result<String> {
     if filled == bytes.len() as isize {
-        return hex::encode(bytes);
+        return Ok(hex::encode(bytes));
     }
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    format!("{unique:x}{:x}", std::process::id())
+    bail!(
+        "cannot create the clone temporary directory securely: the kernel random source is \
+         unavailable"
+    )
 }
 
 fn clone_into(plan: &ClonePlan, temp: &Path, allow_file_protocol: bool) -> Result<()> {
@@ -388,11 +429,8 @@ fn clone_into(plan: &ClonePlan, temp: &Path, allow_file_protocol: bool) -> Resul
         ""
     };
     let redacted = redact_clone_url(&plan.url);
-    let stderr = if redacted != plan.url {
-        stderr.replace(&plan.url, &redacted)
-    } else {
-        stderr.to_string()
-    };
+    let credentials = url_credentials(&plan.url);
+    let stderr = redact_text(stderr, &plan.url, &redacted, &credentials);
     bail!("git clone failed: {stderr}{hint}")
 }
 
@@ -458,6 +496,54 @@ mod tests {
         assert_eq!(
             redact_clone_url("git@example.com:org/demo.git"),
             "git@example.com:org/demo.git"
+        );
+    }
+
+    #[test]
+    fn redact_clone_url_hides_query_and_fragment_secrets() {
+        assert_eq!(
+            redact_clone_url("https://example.com/org/demo.git?token=ghp_abc123"),
+            "https://example.com/org/demo.git?redacted"
+        );
+        assert_eq!(
+            redact_clone_url("https://example.com/org/demo.git#access_token=ghp_abc123"),
+            "https://example.com/org/demo.git#redacted"
+        );
+        assert_eq!(
+            redact_clone_url("https://user:sup3r-s3cret@example.com/org/demo.git?token=ghp_abc123"),
+            "https://***@example.com/org/demo.git?redacted"
+        );
+        // A URL without credentials is returned unchanged, path and all.
+        assert_eq!(
+            redact_clone_url("https://example.com/org/demo.git"),
+            "https://example.com/org/demo.git"
+        );
+    }
+
+    #[test]
+    fn failed_clone_stderr_is_redacted_in_both_credential_forms() {
+        let url = "https://user:sup3r-s3cret@example.com/org/demo.git?token=ghp_abc123";
+        let stderr = format!(
+            "fatal: could not read from '{}'\nremote: rejected user:sup3r-s3cret and token=ghp_abc123",
+            url
+        );
+        let redacted = redact_text(&stderr, url, &redact_clone_url(url), &url_credentials(url));
+        assert!(!redacted.contains("sup3r-s3cret"), "{redacted}");
+        assert!(!redacted.contains("ghp_abc123"), "{redacted}");
+        assert!(
+            redacted.contains("https://***@example.com/org/demo.git?redacted"),
+            "{redacted}"
+        );
+    }
+
+    #[test]
+    fn an_unavailable_random_source_fails_the_temp_name_closed() {
+        let err = random_suffix_from(&[0u8; 8], -1).unwrap_err().to_string();
+        assert!(err.contains("securely"), "{err}");
+        assert!(err.contains("random source"), "{err}");
+        assert_eq!(
+            random_suffix_from(&[0xab; 8], 8).unwrap(),
+            "abababababababab"
         );
     }
 
