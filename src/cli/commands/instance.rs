@@ -156,7 +156,15 @@ pub(crate) fn attach(
     let registry = VmRegistry::new(config.clone());
     let (vm, guest_path) = match (project.as_deref(), requested_vm.as_deref()) {
         (Some(project), _) => {
-            let entry = resolve_project_entry(&config, project)?;
+            let entry = match resolve_project_entry(&config, project) {
+                Ok(entry) => entry,
+                Err(err) if registry.store().load(project).is_ok() => {
+                    return Err(err.context(format!(
+                        "'{project}' is a VM, not a project; use `hegn attach --vm {project}`"
+                    )));
+                }
+                Err(err) => return Err(err),
+            };
             let vm = vm_for_entry(&config, &entry)?;
             let guest = Some(guest_path_for(&config, &vm, &entry.name)?);
             (vm, guest)
@@ -419,6 +427,19 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no running VM"), "{err}");
+    }
+
+    #[test]
+    fn attaching_a_vm_name_as_a_project_points_at_the_vm_flag() {
+        let (_dir, config) = config();
+        crate::vm::config::VmStore::new(&config)
+            .save(&VmConfig::from_config(&config, "rust", None))
+            .unwrap();
+        let err = attach(Some("rust".into()), None, false, false, None, config)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is a VM, not a project"), "{err}");
+        assert!(err.contains("hegn attach --vm rust"), "{err}");
     }
 
     #[test]
