@@ -7,6 +7,7 @@ it protects against, and what it does not protect against.
 - [Layers of protection](#layers-of-protection)
 - [Projects in one VM are mutually visible](#projects-in-one-vm-are-mutually-visible)
 - [Command guardrails](#command-guardrails)
+- [Known limitations](#known-limitations)
 - [Input that bypasses the guardrails](#input-that-bypasses-the-guardrails)
 - [Persistent data](#persistent-data)
 - [Harness profiles and skills](#harness-profiles-and-skills)
@@ -66,7 +67,8 @@ it protects against, and what it does not protect against.
    by `tirith-core` and by hegn's own workspace guardrails. Every exported member
    mount is treated as a workspace root, so `rm -rf /projects/parser` is guarded.
    A policy with no members guards no guest path; read-only members are still
-   readable.
+   readable. Raw terminal mode is buffered and inspected like insert mode; it is
+   no longer a passthrough.
 7. **Policy.** The `security` setting decides what happens with findings:
    - `enforce` blocks high and critical findings and asks about medium ones,
    - `warn` reports everything,
@@ -150,6 +152,13 @@ Consequences:
 - encoded or obfuscated payloads,
 - destructive operations in any workspace root.
 
+hegn's own checks first split the line with a quote-aware scanner: separators
+inside quotes are literal text, and commands nested in `$(…)`, backticks,
+subshells and `sh -c '…'` are scanned again. Command names are matched
+case-insensitively (`RM -RF` is still `rm -rf`), but guest paths are compared
+byte for byte, because the Linux guest is case-sensitive: `/PROJECTS/PARSER` is
+not the member `/projects/parser`.
+
 A flagged command can be allowed once, denied, or preceded by a git checkpoint.
 See the [Security modal](tui.md#security-modal).
 
@@ -166,6 +175,36 @@ The exit code tells you the verdict, so `hegn check` works in scripts and CI:
 | `0` | allow |
 | `1` | block |
 | `2` | warn |
+
+### Known limitations
+
+The scanner is a guardrail, not a shell. It fails closed, but it does not
+understand every way a command can be assembled:
+
+- **Budgets fail closed.** More than eight levels of nested substitutions and
+  wrappers, more than 1024 simple commands, or more than 256 KiB of scanned text
+  produces one High finding, `command too complex to inspect safely`. A long but
+  harmless one-liner is therefore blocked until it is split up.
+- **Substitutions are scanned separately.** Each `$(…)`, backtick and `${…}`
+  body is re-scanned on its own, so quoting that spans the boundary is not
+  modelled.
+- **Only known wrappers are followed.** `sudo`, `doas`, `env`, `command`,
+  `exec`, `nohup`, `setsid`, `nice`, `ionice`, `stdbuf`, `timeout`, `time`,
+  `xargs`, `busybox`, leading `NAME=value` assignments, `sh`/`bash`/`dash`/`zsh`/
+  `ksh`/`mksh`/`ash`/`fish` with `-c`, and `su -c`. A payload behind `find
+  -exec`, `watch`, `parallel`, a shell function or alias, `python -c`, `perl
+  -e`, `make`, `npm run`, `cargo run` or `ssh host '…'` is not followed, and a
+  command string built at runtime cannot be inspected at all.
+- **No variable expansion or symlink resolution.** Only a literal
+  `/projects/<slug>` path matches a member. `$name`, `$PWD` and `~user` are not
+  expanded, and a guest symlink that points into a member is not followed, so a
+  target spelled that way can be missed.
+- **`rm` must be in command position.** It has to be the command word after the
+  known wrappers. `for f in …; do rm -rf …; done`, or a variable that holds
+  `rm`, are not classified.
+- **Only `-r`, `-R`, `-f`, `--recursive` and `--force` are parsed.** Other `rm`
+  spellings are not treated as a recursive delete.
+- **`$'…'` decodes single-character escapes only.**
 
 ---
 

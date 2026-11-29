@@ -15,6 +15,7 @@ Global flags:
 Run `hegn <command> --help` for the full options of each command.
 
 - [Commands](#commands)
+- [JSON output](#json-output)
 - [Exit codes](#exit-codes)
 - [Environment variables](#environment-variables)
 - [Examples](#examples)
@@ -131,7 +132,15 @@ Notes:
   recovery channel, so it starts at `/` instead of a project directory.
 - `--command` runs through SSH exec in the project's guest directory and
   propagates the remote exit code. It is not a command typed into the serial
-  shell.
+  shell. If the mount is missing, the `cd` prints one
+  `hegn: <path> is not available` line and the command still runs from the
+  current directory; the session is not aborted.
+- Attaching to a VM (`--vm <vm>`, or no selector) is read-only and tolerates a
+  member whose host directory is gone: it prints
+  `hegn: skipping member '<name>': host path <path> is gone` and enters the
+  recorded primary, or the first present member. A VM with no present member
+  prints `hegn: <vm> has no primary member; starting in $HOME`. Naming a gone
+  project directly, and `vm create`/`vm start`/`vm apply`, stay strict.
 - `--no-bar` applies only to the serial transport. SSH sessions get a real guest
   PTY, so they need no reserved row.
 - SSH sessions run in parallel: each `attach`/`open`/`vm shell` gets its own
@@ -139,6 +148,35 @@ Notes:
 - SSH needs `ssh` and `ssh-keygen` on the host. A missing `guest_ip`/`ssh_user`
   in the session record is a hard error that suggests `--serial` or
   `hegn vm apply`.
+
+---
+
+## JSON output
+
+`--json` prints machine-readable output and keeps stdout parseable. Prompts and
+progress go to stderr. Two commands return a shape worth relying on in scripts:
+
+`hegn project clone --json` prints the same object whether the clone was kept,
+deleted or failed:
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `ok` | bool | `false` when the clone failed; the exit code is then non-zero |
+| `error` | string or null | the error message when `ok` is `false` |
+| `name` | string or null | the project name, when it is known |
+| `path` | string or null | the clone path, when the clone got that far; `null` on a failure |
+| `vm` | string or null | the VM the clone was assigned to |
+| `kept` | bool | `true` only when the clone was registered |
+| `findings` | array | `{severity, rule, title, detail}` per scan finding |
+| `large_files` | array | `[path, bytes]` pairs, largest first (at most five) |
+| `truncated` | bool | `true` when the working-tree scan stopped at its entry limit |
+| `entries_scanned` | number | working-tree entries the scan visited |
+
+`hegn vm profiles --json` prints `{"configs": [...], "invalid": [...]}`. Each
+entry in `configs` carries `slug`, `label`, `description`, `builtin`,
+`user_file`, `path` and `used_by`; `invalid` lists the config files that were
+skipped, for example a name that is not a valid slug or a directory ending in
+`.toml`. Text mode prints the same problems as `warning:` lines on stderr.
 
 ---
 

@@ -34,7 +34,7 @@ Common membership errors:
 | Message | Fix |
 | --- | --- |
 | `VM '<vm>' has no projects` | `hegn project assign <project> --vm <vm>` |
-| `member directory ... missing` | Restore the directory or `hegn project unassign <project>` |
+| `member directory ... missing` | Restore the directory or `hegn project unassign <project>`. A read-only `hegn attach --vm <vm>` to a running VM does not fail on a gone member: it prints `hegn: skipping member '<name>': host path <path> is gone` and enters the primary or the first present member. |
 | `duplicate project path` / `nested inside` | Assign only one of the overlapping projects |
 | `already exported by running VM` | Stop the other VM first |
 | `above max_projects_per_vm` | Unassign projects or raise the limit (hard ceiling 32) |
@@ -119,9 +119,20 @@ hegn vm projects <vm>
 hegn vm apply <vm>
 ```
 
-Inside the guest, check `/projects` and each member's mount. If the latest
-`hegn-health` line reports `mounts=<ok>/<total>` with `<ok>` below `<total>`, a
-share failed to mount. The boot log names the member.
+Inside the guest, check `/projects` and each member's mount. The mounts are kept
+in one marked `/etc/fstab` block (`# >>> hegn mounts` … `# <<< hegn mounts`) and
+recreated by `hegn-mounts.service` on every boot; a member that was detached
+loses its row and its stale mount is unmounted. A failed `mkdir` or `mount` is no
+longer silent: `/usr/local/sbin/hegn-mounts` prints a `hegn:` line on stderr with
+the tag and target, finishes the remaining mounts, and exits non-zero. Search the
+boot log for `hegn:` lines. If the latest `hegn-health` line reports
+`mounts=<ok>/<total>` with `<ok>` below `<total>`, a share failed to mount.
+
+A login shell prints `hegn: /projects/<slug> is not mounted; staying in $HOME`
+when the primary mount is missing, and an SSH session prints
+`hegn: /projects/<slug> is not available` before running your command from the
+current directory. Both mean the mount is gone; the session stays usable, but
+work happens outside the project until you fix the mount.
 
 ---
 

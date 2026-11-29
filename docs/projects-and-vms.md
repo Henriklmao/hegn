@@ -198,10 +198,17 @@ Inside the guest:
 
 Every project is a separate mount below `guest_projects_base` (default
 `/projects`); there is no shared workspace symlink. A custom base changes the
-mount paths. The VM's primary member is the default working directory for SSH
-attaches, so a login shell that starts in `$HOME` with no explicit directory
-enters it, while an explicit project directory is never overridden. The serial
-console (`attach --serial`) is the boot and recovery channel and starts at `/`.
+mount paths. The guest keeps the mounts in one marked `/etc/fstab` block that
+hegn rewrites from the current membership on every boot, so a detached project
+loses its row and its stale mount is unmounted. A failed mount is reported: the
+boot log gets a `hegn:` line and the health line shows `mounts=<ok>/<total>`
+below the total. The VM's primary member is the default working directory for
+SSH attaches, so a login shell that starts in `$HOME` with no explicit directory
+enters it once it is a real mountpoint, while an explicit project directory is
+never overridden. If a member's host directory is gone, `hegn attach --vm <vm>`
+skips it with a warning and enters the primary, or the first present member;
+`vm start` and `vm apply` still refuse to boot. The serial console
+(`attach --serial`) is the boot and recovery channel and starts at `/`.
 
 Starting any member starts the whole VM. `hegn attach` opens SSH over the VM's
 control TAP by default; every session gets its own guest PTY, so several agents

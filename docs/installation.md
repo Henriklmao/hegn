@@ -148,7 +148,7 @@ setup, seed and snapshots:
    recreated after every reboot; it is optional, but without it the setup must
    be repeated manually.
 3. Run `hegn vm apply <vm>` (or start a stopped VM) so the next boot uses seed
-   version 14, configures sshd and rotates the guest host keys.
+   version 15, configures sshd and rotates the guest host keys.
 4. Snapshots from the old fingerprint domain are not resumed; the next start
    cold boots.
 5. A session record without `guest_ip`/`ssh_user` cannot use SSH attach yet; use

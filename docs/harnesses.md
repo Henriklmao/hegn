@@ -22,6 +22,13 @@ installs its runtime and CLI in the guest on first boot. Provisioning runs on
 every boot until it succeeds, and it needs the guest to have working DNS and
 the guarded network.
 
+hegn fingerprints the plan it will install and stores the digest in the guest.
+The fingerprint covers the package list, the selected toolchain configs and the
+bodies of the toolchain and harness install commands, so editing an install
+command re-provisions instead of leaving the VM on the old toolchain. A separate
+toolchain digest lets a package-only change skip the downloads: the boot log then
+shows `hegn: toolchain configs unchanged`.
+
 Node presets upgrade Jammy's old package to Node.js 22 from NodeSource inside the
 guest.
 
