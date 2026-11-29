@@ -122,11 +122,13 @@ Notes:
   path that resolves to its VM. `--instance` remains a hidden deprecated alias for
   `--vm` and prints a warning. Without `--vm`, `snapshot list` covers every VM.
 - `attach` takes a project as its positional selector; use `--vm <vm>` to
-  target a VM directly. `open`, `launch` and `vm shell` accept a VM or project
-  selector.
+  target a VM directly. `launch` accepts a VM name, a project name or a project
+  path; `open` takes a project; `vm shell` takes a VM name with an optional
+  `--project`.
 - `attach`, `open`, `launch` and `vm shell` use SSH over the VM's control TAP by
   default. `--serial` selects the serial console instead; it is an explicit
-  choice and there is no automatic fallback.
+  choice and there is no automatic fallback. The serial console is the boot and
+  recovery channel, so it starts at `/` instead of a project directory.
 - `--command` runs through SSH exec in the project's guest directory and
   propagates the remote exit code. It is not a command typed into the serial
   shell.

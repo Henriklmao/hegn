@@ -198,9 +198,10 @@ Inside the guest:
 
 Every project is a separate mount below `guest_projects_base` (default
 `/projects`); there is no shared workspace symlink. A custom base changes the
-mount paths. The VM's primary member is the default working directory for
+mount paths. The VM's primary member is the default working directory for SSH
 attaches, so a login shell that starts in `$HOME` with no explicit directory
-enters it, while an explicit project directory is never overridden.
+enters it, while an explicit project directory is never overridden. The serial
+console (`attach --serial`) is the boot and recovery channel and starts at `/`.
 
 Starting any member starts the whole VM. `hegn attach` opens SSH over the VM's
 control TAP by default; every session gets its own guest PTY, so several agents

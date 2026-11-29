@@ -581,10 +581,10 @@ The SSH attach release upgrades an existing v2 installation in place:
    reboot; omit it only if you prefer to run the setup manually.
 2. Install the host OpenSSH client (`ssh`, `ssh-keygen`); `hegn doctor` checks
    both.
-3. `hegn vm apply <vm>` regenerates the seed (version 13) and restarts the VM,
+3. `hegn vm apply <vm>` regenerates the seed (version 14) and restarts the VM,
    which re-runs cloud-init, configures sshd/control netplan and rotates the
    guest host keys.
-4. Snapshots from before seed version 13 or the v3 fingerprint domain are not
+4. Snapshots from before seed version 14 or the v3 fingerprint domain are not
    resumed; the next start cold boots.
 5. A VM whose `session.json` predates `guest_ip`/`ssh_user` refuses SSH attach;
    use `hegn attach --vm <vm> --serial` until `hegn vm apply` has refreshed it.

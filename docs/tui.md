@@ -249,14 +249,16 @@ headers. The pane stays open.
 The TUI does not embed SSH, tabs or a VT emulator. `Enter`/`s` open an
 external SSH session in the current terminal; each one gets its own guest PTY.
 The session starts in the selected member's guest directory and exports
-`HEGN_PROJECT`/`HEGN_WORKSPACE`, so it no longer falls back to the VM primary.
+`HEGN_PROJECT`/`HEGN_WORKSPACE`; with no project selected it falls back to the
+VM primary, and a VM without a primary member stays in `$HOME`.
 The serial pane is still there for boot, provisioning, recovery and checked
 input. If a running VM has no `guest_ip`/`ssh_user` in its session record, the
 TUI reports it and points at `hegn attach --vm <vm> --serial`.
 
 | Key | Action |
 | --- | --- |
-| `i` / `a` / `t` | Open or focus the terminal and enter insert mode |
+| `i` / `t` | Focus the terminal in normal mode |
+| `a` | Open the terminal in insert mode |
 | `L` | Launch the configured agent or command |
 | `Esc` | Insert → normal. Normal → section headers. |
 | `←` | Return to the dashboard (the VM keeps running) |
