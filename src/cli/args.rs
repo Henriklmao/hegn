@@ -59,7 +59,7 @@ pub enum Commands {
         /// Open the project in lazygit on the host instead of the VM.
         #[arg(long)]
         lazygit: bool,
-        /// Skip creating a transient git session branch.
+        /// Do not create a git session branch, even when `auto_branch` is enabled.
         #[arg(long)]
         no_branch: bool,
         /// Use the serial console instead of SSH.

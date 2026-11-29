@@ -58,9 +58,10 @@ pub(crate) fn snapshot_vm(registry: &VmRegistry, requested: Option<String>) -> R
 
 /// Decide whether `hegn open` creates a session branch.
 ///
-/// `auto_branch` comes from the configuration; `--no-branch` is the only
-/// force-off flag. There is no `--branch` flag, so a VM configured with
-/// `auto_branch = false` never creates one.
+/// `auto_branch` comes from the configuration and defaults to `false`, so
+/// agents work on the branch that is already checked out. Enabling it opts
+/// into an isolated `agent/hegn-session-*` branch; `--no-branch` forces the
+/// branch off for one run. There is no `--branch` flag.
 fn should_create_session_branch(auto_branch: bool, no_branch: bool) -> bool {
     auto_branch && !no_branch
 }
