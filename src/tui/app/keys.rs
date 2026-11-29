@@ -209,14 +209,19 @@ impl App {
         self.modal = Some(Modal::CreateVm(form));
     }
 
-    pub(super) fn create_vm_form(&self) -> CreateVmForm {
+    pub(super) fn create_vm_form(&mut self) -> CreateVmForm {
         let mut form = CreateVmForm::new(
             self.config.harness,
             self.config.vcpus,
             self.config.memory_mib,
         );
-        if let Ok(entries) = crate::agent::profile::ProfileStore::new(&self.config).list_configs() {
+        if let Ok((entries, ignored)) =
+            crate::agent::profile::ProfileStore::new(&self.config).list_configs_with_warnings()
+        {
             form.load_configs(&entries);
+            for warning in ignored {
+                self.toast(warning, ToastLevel::Warn);
+            }
         }
         form
     }
@@ -573,7 +578,7 @@ impl App {
     pub(super) fn handle_project_terminal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.code == KeyCode::Esc {
             match self.terminal_mode {
-                TerminalMode::Insert => {
+                TerminalMode::Insert | TerminalMode::Raw => {
                     self.terminal_mode = TerminalMode::Normal;
                     self.toast("normal mode — press i or a to type", ToastLevel::Info);
                 }
@@ -583,11 +588,6 @@ impl App {
         }
 
         match self.terminal_mode {
-            TerminalMode::Raw => {
-                if let Some(bytes) = encode_key(key) {
-                    self.write_bytes(&bytes);
-                }
-            }
             TerminalMode::Normal => match key.code {
                 KeyCode::Char('i') | KeyCode::Char('a') => {
                     self.terminal_mode = TerminalMode::Insert;
@@ -613,7 +613,7 @@ impl App {
                 }
                 _ => {}
             },
-            TerminalMode::Insert => match key.code {
+            TerminalMode::Insert | TerminalMode::Raw => match key.code {
                 KeyCode::Enter => {
                     return self.submit_input();
                 }
@@ -1328,11 +1328,17 @@ mod tests {
         app.vms = vec![fake_vm(&app, "rust", app.config.projects_root.join("demo"))];
         app.open_vm_screen("rust".into());
 
-        assert!(matches!(
-            app.handle_key(key(KeyCode::Char('s'))).as_slice(),
-            [Effect::AttachSsh { vm, .. }] if vm == "rust"
-        ));
+        let effects = app.handle_key(key(KeyCode::Char('s')));
+        let request = match effects.as_slice() {
+            [Effect::AttachSsh { vm, request, .. }] if vm == "rust" => *request,
+            other => panic!("expected AttachSsh, got {other:?}"),
+        };
         app.focus = Focus::Tools;
+        assert!(
+            app.handle_key(key(KeyCode::Enter)).is_empty(),
+            "a repeated attach request is suppressed while the worker runs"
+        );
+        assert!(app.handle_ssh_ready(request, "rust".into(), None));
         assert!(matches!(
             app.handle_key(key(KeyCode::Enter)).as_slice(),
             [Effect::AttachSsh { vm, .. }] if vm == "rust"
@@ -1353,6 +1359,7 @@ mod tests {
         let inside = app.config.vms_dir.join("demo").join("workspace");
         let vm = fake_vm(&app, "demo", inside);
         app.vms = vec![vm];
+        app.attached_vm = Some("demo".into());
         app.focus = Focus::Vm;
         app.confirm_delete_vm();
         app.handle_key(key(KeyCode::Enter));
@@ -1564,6 +1571,7 @@ mod tests {
         app.focus = Focus::Vm;
         let vm = fake_vm(&app, "demo", inside);
         app.vms = vec![vm];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
 
         app.handle_key(key(KeyCode::Char('y')));
@@ -1764,6 +1772,7 @@ mod tests {
         app.focus = Focus::Vm;
         let vm = fake_vm(&app, "demo", inside);
         app.vms = vec![vm];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
         app.handle_key(key(KeyCode::Char('y')));
         let effects = app.handle_key(key(KeyCode::Char('n')));
@@ -1858,6 +1867,7 @@ mod tests {
         let (_dir, mut app) = test_app();
         let inside = app.config.vms_dir.join("demo").join("workspace");
         app.vms = vec![fake_vm(&app, "demo", inside)];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
 
         app.handle_key(key(KeyCode::Char('d')));
@@ -1876,6 +1886,7 @@ mod tests {
         let (_dir, mut app) = test_app();
         let inside = app.config.vms_dir.join("demo").join("workspace");
         app.vms = vec![fake_vm(&app, "demo", inside)];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
         app.handle_key(key(KeyCode::Char('y')));
 

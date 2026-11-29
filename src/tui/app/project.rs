@@ -46,6 +46,7 @@ impl App {
         }
         self.refresh_vm_filter();
         self.refresh_snapshots();
+        self.refresh_guest_paths();
     }
 
     pub(super) fn show_session_project(&mut self) {
@@ -226,16 +227,10 @@ impl App {
         }
         self.input.clear();
 
-        if self.terminal_mode == TerminalMode::Raw {
-            self.write_line(&command);
-            return Vec::new();
-        }
-
         let cwd = self
-            .session
-            .as_ref()
-            .map(|s| s.project().to_path_buf())
-            .or_else(|| self.selected_project().map(|p| p.path.clone()));
+            .open_project
+            .clone()
+            .or_else(|| self.session.as_ref().map(|s| s.project().to_path_buf()));
         let (mode, policy) = match self.command_security(cwd.as_deref()) {
             Ok(security) => security,
             Err(err) => {
@@ -435,20 +430,35 @@ mod tests {
     }
 
     #[test]
-    fn raw_mode_forwards_keys_without_buffering_or_inspection() {
+    fn raw_mode_buffers_and_inspects_like_insert_mode() {
         let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "rust",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        assign_fake_project(&mut app, &project, "rust");
         let log = ConsoleLog::default();
-        app.attach_console(log.console("/projects/demo"));
+        app.attach_console(log.console(project));
+        app.attached_vm = None;
         app.terminal_mode = TerminalMode::Raw;
 
-        for c in "ls".chars() {
+        for c in "rm -rf /projects/demo".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
-        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.input, "rm -rf /projects/demo");
+        assert!(
+            log.sent().is_empty(),
+            "raw mode must not bypass inspection by forwarding keys"
+        );
 
-        assert!(app.input.is_empty());
-        assert_eq!(log.sent(), b"ls\r");
-        assert!(app.modal.is_none());
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(app.modal, Some(Modal::Security(_))));
+        assert!(log.sent().is_empty());
     }
 
     #[test]
@@ -541,6 +551,43 @@ mod tests {
     }
 
     #[test]
+    fn submit_input_inspects_the_open_project_not_the_session_project() {
+        let (_dir, mut app) = test_app();
+        let open = app.config.projects_root.join("open");
+        let session_project = app.config.projects_root.join("session");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::create_dir_all(&session_project).unwrap();
+        for (vm, mode) in [
+            ("loose", crate::config::SecurityMode::Off),
+            ("strict", crate::config::SecurityMode::Enforce),
+        ] {
+            let mut config =
+                crate::vm::config::VmConfig::from_config(&app.config, vm, Some(Harness::Shell));
+            config.security = mode;
+            crate::vm::config::VmStore::new(&app.config)
+                .save(&config)
+                .unwrap();
+        }
+        assign_fake_project(&mut app, &open, "loose");
+        assign_fake_project(&mut app, &session_project, "strict");
+
+        let log = ConsoleLog::default();
+        app.session = Some(log.console(session_project));
+        app.open_project = Some(open.clone());
+        app.screen = Screen::Project;
+        app.terminal_mode = TerminalMode::Insert;
+        app.input = format!("rm -rf {}", open.display());
+
+        app.submit_input();
+
+        assert!(
+            app.modal.is_none(),
+            "the open project's off mode must win over the session project"
+        );
+        assert_eq!(log.sent_text(), format!("rm -rf {}\r", open.display()));
+    }
+
+    #[test]
     fn benign_submit_without_session_warns_instead_of_crashing() {
         let (_dir, mut app) = test_app();
         app.screen = Screen::Project;
@@ -598,6 +645,34 @@ mod tests {
         assert_eq!(app.project_view, ProjectView::Split);
         assert_eq!(app.vm.state, VmUiState::Stopped);
         assert_eq!(app.open_project.as_deref(), Some(project.path.as_path()));
+    }
+
+    #[test]
+    fn delete_vm_requires_an_unambiguous_vm() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        app.vms = vec![
+            fake_vm(&app, "one", project.clone()),
+            fake_vm(&app, "two", project),
+        ];
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Projects;
+
+        app.confirm_delete_vm();
+        assert!(app.modal.is_none(), "the first VM is not a valid target");
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("no VM selected"))
+        );
+
+        app.attached_vm = Some("two".into());
+        app.confirm_delete_vm();
+        match &app.modal {
+            Some(Modal::DeleteVm(modal)) => assert_eq!(modal.vm.name, "two"),
+            other => panic!("expected the delete modal, got {other:?}"),
+        }
     }
 
     #[test]
