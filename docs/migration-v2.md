@@ -26,12 +26,12 @@ existing v2 host in this order:
    `network = "off"`, because every VM now gets a control TAP for SSH. Add
    `--persist` to install the boot service; without it, the guard must be set up
    manually after every reboot.
-3. **Seed and guest.** `hegn vm apply <vm>` regenerates the seed with version 13
+3. **Seed and guest.** `hegn vm apply <vm>` regenerates the seed with version 14
    and restarts the VM. The next boot re-runs cloud-init once, configures the
    control netplan and sshd, generates fresh guest host keys and authorizes the
    per-VM public key. For a stopped VM, `hegn vm start <vm>` does the same on
    its next boot; a reboot inside the guest does not rewrite the seed.
-4. **Snapshots.** Snapshots from before seed version 13 or the
+4. **Snapshots.** Snapshots from before seed version 14 or the
    `hegn-snapshot-boot-v3` fingerprint domain are not resumed. The next start
    cold boots and logs why. Manual restore refuses them; take a fresh snapshot
    after `hegn vm apply` if you need a restorable checkpoint.

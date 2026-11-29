@@ -330,7 +330,9 @@ remain available.
 2. Verify the recorded VMM pid is alive **and** still runs the configured
    Cloud Hypervisor binary (`/proc/<pid>/cmdline`).
 3. Choose the transport. SSH is the default; `--serial` selects the serial
-   console. There is no automatic fallback in either direction. `hegn attach`
+   console. There is no automatic fallback in either direction. A serial
+   console is the boot and recovery channel, so it lands at `/` and does not
+   run `--command`. `hegn attach`
    always runs in the current terminal and never spawns a multiplexer; only the
    TUI (and `hegn launch --integration`) open a new herdr tab or tmux window.
 4. **SSH path:** require a running VM, `guest_ip` and `ssh_user` in the session
@@ -1360,7 +1362,7 @@ a second path to the host, the local network or the internet.
 still needs the root-owned network setup and marker version 3 for the control
 TAP. Each VM owns a private key and `known_hosts`, and `apply`/`rebuild` must
 rotate the guest host keys. Existing VMs need `hegn vm apply` before SSH attach
-and snapshots from before seed version 13 / the v3 fingerprint domain cold boot.
+and snapshots from before seed version 14 / the v3 fingerprint domain cold boot.
 SSH sessions bypass `tirith-core`, exactly like raw serial input, and the TUI
 keeps its embedded terminal on the serial relay rather than embedding a VT
 emulator.
