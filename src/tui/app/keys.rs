@@ -1390,9 +1390,11 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Confirm(_))));
 
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/parser".into(),
             project: PathBuf::from("/tmp"),
-            inspection: app.security_engine().inspect("rm -rf /workspace", None),
+            inspection: app
+                .security_engine()
+                .inspect("rm -rf /projects/parser", None),
             error: None,
             scroll: 0,
         }));

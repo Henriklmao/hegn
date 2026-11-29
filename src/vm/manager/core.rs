@@ -148,8 +148,8 @@ impl VmManager {
                 )
             })
             .collect();
-        // `/workspace` is a boot-time symlink to the primary member, so a
-        // primary change is as much a drift as an added or removed export.
+        // A primary change is as much a drift as an added or removed export:
+        // it decides which member the VM treats as its default project.
         let current_primary = self
             .vm
             .primary

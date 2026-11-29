@@ -57,7 +57,7 @@ impl SharedMember {
 pub struct BootPlan {
     pub vm: String,
     pub members: Vec<SharedMember>,
-    /// Picker name of the primary project that drives `/workspace`.
+    /// Picker name of the primary project.
     pub primary: String,
     pub primary_slug: String,
     /// The VM config gained `primary` and must be saved.
@@ -166,7 +166,7 @@ impl BootPlan {
         })
     }
 
-    /// Guest path of the primary project and of the `/workspace` symlink.
+    /// Guest path of the primary project mount.
     pub fn primary_guest_path(&self) -> Option<&str> {
         self.members
             .iter()
@@ -188,14 +188,15 @@ impl BootPlan {
 
     /// Derive the guest workspace roots for this boot plan.
     ///
-    /// Every exported member becomes `<base>/<slug>` and `/workspace` is
-    /// included automatically. The plan's primary member drives `/workspace`,
-    /// including its read-only flag. The guest projects base is the one the
-    /// plan was built with: it is recovered from the recorded guest paths, so
-    /// cold-boot plans and snapshot-restored plans derive identical policies.
+    /// Every exported member becomes `<base>/<slug>` and is included in the
+    /// policy with its read-only flag. The plan's primary member is recorded
+    /// as the primary but does not add a root of its own. The guest projects
+    /// base is the one the plan was built with: it is recovered from the
+    /// recorded guest paths, so cold-boot plans and snapshot-restored plans
+    /// derive identical policies.
     ///
     /// A plan without exported members is rejected rather than silently
-    /// producing a `/workspace`-only policy with no actual mounts behind it.
+    /// producing an empty policy with no actual mounts behind it.
     pub fn workspace_policy(&self) -> Result<GuestWorkspacePolicy> {
         if self.members.is_empty() {
             bail!(
@@ -283,7 +284,7 @@ impl VmManager {
     /// [`crate::security::SecurityEngine::with_workspace_policy`] (or
     /// `set_workspace_policy` after switching VMs). That keeps the destructive
     /// and exfiltration guardrails aligned with the VM that is actually
-    /// attached instead of hardcoding `/workspace`.
+    /// attached instead of assuming a fixed mount location.
     pub fn workspace_policy(&self) -> Result<GuestWorkspacePolicy> {
         if let Some(manifest) = self.membership() {
             return manifest
@@ -658,12 +659,7 @@ mod tests {
         assert_eq!(policy.primary(), Some("beta"));
         assert_eq!(
             policy.roots(),
-            vec![
-                "/projects/alpha",
-                "/projects/beta",
-                "/projects/gamma",
-                "/workspace"
-            ]
+            vec!["/projects/alpha", "/projects/beta", "/projects/gamma"]
         );
         for slug in ["alpha", "beta", "gamma"] {
             let guest = format!("/projects/{slug}");
@@ -673,10 +669,7 @@ mod tests {
         assert!(policy.is_read_only_root("/projects/beta"));
         assert!(policy.is_read_only_root("/projects/beta/src"));
         assert!(!policy.is_read_only_root("/projects/alpha"));
-        assert!(
-            policy.is_read_only_root("/workspace"),
-            "workspace follows the read-only primary"
-        );
+        assert!(!policy.contains("/workspace"));
         assert!(!policy.contains("/projects/alpha-other"));
         assert!(!policy.contains("/projects/alpha2"));
         assert!(!policy.contains("/projects"));
@@ -704,7 +697,7 @@ mod tests {
         assert_eq!(policy.base(), "/legacy-workspace");
         assert!(policy.contains("/legacy-workspace/alpha/src"));
         assert!(!policy.contains("/projects/alpha"));
-        assert!(policy.contains("/workspace"));
+        assert!(!policy.contains("/workspace"));
     }
 
     #[test]
@@ -738,7 +731,7 @@ mod tests {
         );
 
         let policy = plan.workspace_policy().unwrap();
-        assert_eq!(policy.roots(), vec!["/projects/parser", "/workspace"]);
+        assert_eq!(policy.roots(), vec!["/projects/parser"]);
         assert!(!policy.contains("/projects/parser-fix"));
     }
 
@@ -807,7 +800,7 @@ mod tests {
         assert_eq!(policy.primary(), Some("recorded"));
         assert!(policy.contains("/projects/recorded"));
         assert!(!policy.contains("/projects/demo"));
-        assert!(policy.is_read_only_root("/workspace"));
+        assert!(policy.is_read_only_root("/projects/recorded"));
 
         fs::remove_file(&paths.membership).unwrap();
         let policy = manager.workspace_policy().unwrap();

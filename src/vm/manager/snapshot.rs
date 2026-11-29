@@ -476,7 +476,7 @@ pub(super) fn recorded_plan(manager: &VmManager, snapshot: &SnapshotMeta) -> Res
             snapshot.name
         )
     })?;
-    // `/workspace` is a boot-time symlink to the recorded primary.
+    // The recorded primary must name one of the recorded member mounts.
     let primary = recorded_boot
         .primary
         .clone()
@@ -1416,7 +1416,7 @@ mod tests {
             "rootfs /vms/rust/old-rootfs.qcow2 ->",
             "rootfs format raw -> qcow2",
             "network index 9 -> none",
-            "seed version 11 -> 13",
+            "seed version 11 -> 14",
             "network mode off -> guarded",
             "ssh user someone -> ",
             &format!("ssh public key {} -> ", "0".repeat(64)),

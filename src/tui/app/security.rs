@@ -137,7 +137,9 @@ impl App {
     /// Nothing is cached: attaching, detaching, applying a VM or editing a
     /// `vm.toml` security mode must be visible on the next command. The
     /// attached VM wins over the project's assignment; an unassigned project
-    /// falls back to the global mode and the configured guest base.
+    /// falls back to the global mode and the configured guest base. Without a
+    /// known VM membership that fallback policy has no members, so no guest
+    /// workspace root is guarded (only the policy-independent checks apply).
     pub fn command_security(
         &self,
         project: Option<&Path>,
@@ -211,7 +213,7 @@ mod tests {
         app.attach_console(log.console("/projects/demo"));
         app.modal = Some(Modal::Security(prompt(
             &app,
-            "rm -rf /workspace",
+            "rm -rf /projects/parser",
             PathBuf::from("/tmp"),
         )));
 
@@ -227,7 +229,7 @@ mod tests {
 
         app.handle_key(key(KeyCode::Char('a')));
         assert!(app.modal.is_none());
-        assert_eq!(log.sent_text(), "rm -rf /workspace\r");
+        assert_eq!(log.sent_text(), "rm -rf /projects/parser\r");
         assert!(
             app.toast
                 .as_ref()
@@ -243,7 +245,7 @@ mod tests {
 
         app.modal = Some(Modal::Security(prompt(
             &app,
-            "rm -rf /workspace",
+            "rm -rf /projects/parser",
             PathBuf::from("/tmp"),
         )));
         app.handle_key(key(KeyCode::Esc));
@@ -268,13 +270,15 @@ mod tests {
     #[test]
     fn warn_mode_still_prompts_and_needs_an_explicit_allow() {
         let (_dir, mut app) = test_app();
-        app.set_security_mode(SecurityMode::Warn);
+        save_vm_with_security(&app, "rust", SecurityMode::Warn);
+        let path = vm_project_path(&app, "parser");
+        register_project(&mut app, "parser", &path, Some("rust"));
         let log = ConsoleLog::default();
-        app.attach_console(log.console("/projects/demo"));
+        app.attach_console(log.console(path));
         app.attached_vm = None;
 
         app.handle_key(key(KeyCode::Char('i')));
-        for c in "rm -rf /workspace".chars() {
+        for c in "rm -rf /projects/parser".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
         app.handle_key(key(KeyCode::Enter));
@@ -291,25 +295,27 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Security(_))));
         assert!(log.sent().is_empty());
         app.handle_key(key(KeyCode::Char('a')));
-        assert_eq!(log.sent_text(), "rm -rf /workspace\r");
+        assert_eq!(log.sent_text(), "rm -rf /projects/parser\r");
     }
 
     #[test]
     fn off_mode_allows_but_keeps_the_destructive_workspace_guard() {
         let (_dir, mut app) = test_app();
-        app.set_security_mode(SecurityMode::Off);
+        save_vm_with_security(&app, "rust", SecurityMode::Off);
+        let path = vm_project_path(&app, "parser");
+        register_project(&mut app, "parser", &path, Some("rust"));
         let log = ConsoleLog::default();
-        app.attach_console(log.console("/projects/demo"));
+        app.attach_console(log.console(path));
         app.attached_vm = None;
 
         app.handle_key(key(KeyCode::Char('i')));
-        for c in "rm -rf /workspace".chars() {
+        for c in "rm -rf /projects/parser".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
         app.handle_key(key(KeyCode::Enter));
 
         assert!(app.modal.is_none(), "off mode does not prompt");
-        assert_eq!(log.sent_text(), "rm -rf /workspace\r");
+        assert_eq!(log.sent_text(), "rm -rf /projects/parser\r");
         let toast = app.toast.as_ref().expect("workspace guard toast");
         assert_eq!(toast.level, ToastLevel::Warn);
         assert!(toast.text.contains("workspace guard"), "{}", toast.text);
@@ -324,14 +330,14 @@ mod tests {
         app.attach_console(log.console(project.clone()));
         app.modal = Some(Modal::Security(prompt(
             &app,
-            "rm -rf /workspace",
+            "rm -rf /projects/demo",
             project.clone(),
         )));
 
         app.handle_key(key(KeyCode::Char('c')));
 
         assert!(app.modal.is_none());
-        assert_eq!(log.sent_text(), "rm -rf /workspace\r");
+        assert_eq!(log.sent_text(), "rm -rf /projects/demo\r");
         let toast = app.toast.as_ref().expect("checkpoint toast");
         assert!(toast.text.contains("checkpoint"), "{}", toast.text);
         assert!(toast.text.contains("approved"), "{}", toast.text);
@@ -352,9 +358,11 @@ mod tests {
     fn security_prompt_deny_closes_modal() {
         let (_dir, mut app) = test_app();
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/parser".into(),
             project: PathBuf::from("/tmp"),
-            inspection: app.security_engine().inspect("rm -rf /workspace", None),
+            inspection: app
+                .security_engine()
+                .inspect("rm -rf /projects/parser", None),
             error: None,
             scroll: 0,
         }));
@@ -366,9 +374,11 @@ mod tests {
     fn security_allow_without_session_warns() {
         let (_dir, mut app) = test_app();
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/parser".into(),
             project: PathBuf::from("/tmp"),
-            inspection: app.security_engine().inspect("rm -rf /workspace", None),
+            inspection: app
+                .security_engine()
+                .inspect("rm -rf /projects/parser", None),
             error: None,
             scroll: 0,
         }));
@@ -432,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn assigned_project_policy_covers_member_and_workspace_and_blocks_recursive_delete() {
+    fn assigned_project_policy_covers_member_and_blocks_recursive_delete() {
         let (_dir, mut app) = test_app();
         save_vm(&app, "rust");
         let path = vm_project_path(&app, "parser");
@@ -440,8 +450,8 @@ mod tests {
 
         let (_, policy) = app.command_security(Some(&path)).unwrap();
         assert!(policy.contains("/projects/parser"));
-        assert!(policy.contains("/workspace"));
-        assert_eq!(policy.roots(), vec!["/projects/parser", "/workspace"]);
+        assert!(!policy.contains("/workspace"));
+        assert_eq!(policy.roots(), vec!["/projects/parser"]);
 
         let inspection =
             app.security_engine()
@@ -451,14 +461,15 @@ mod tests {
     }
 
     #[test]
-    fn unassigned_project_falls_back_to_workspace_only() {
+    fn unassigned_project_falls_back_to_an_empty_policy() {
         let (_dir, mut app) = test_app();
         let path = vm_project_path(&app, "parser");
         register_project(&mut app, "parser", &path, None);
 
         let (_, policy) = app.command_security(Some(&path)).unwrap();
-        assert_eq!(policy.roots(), vec!["/workspace"]);
+        assert!(policy.roots().is_empty());
         assert!(!policy.contains("/projects/parser"));
+        assert!(!policy.contains("/workspace"));
     }
 
     #[test]
@@ -501,15 +512,18 @@ mod tests {
     #[test]
     fn security_mode_change_still_applies_after_policy_derivation() {
         let (_dir, mut app) = test_app();
+        save_vm_with_security(&app, "rust", SecurityMode::Off);
+        let path = vm_project_path(&app, "parser");
+        register_project(&mut app, "parser", &path, Some("rust"));
         app.set_security_mode(SecurityMode::Off);
         assert_eq!(app.security_engine().mode(), SecurityMode::Off);
         let log = ConsoleLog::default();
-        app.session = Some(log.console("/projects/demo"));
-        app.input = "rm -rf /workspace".into();
+        app.session = Some(log.console(path));
+        app.input = "rm -rf /projects/parser".into();
 
         app.submit_input();
 
-        assert_eq!(log.sent_text(), "rm -rf /workspace\r");
+        assert_eq!(log.sent_text(), "rm -rf /projects/parser\r");
         assert!(app.modal.is_none());
         assert!(
             app.toast
@@ -590,7 +604,7 @@ mod tests {
         let (mode, policy) = app.command_security(Some(&path)).unwrap();
 
         assert_eq!(mode, SecurityMode::Warn);
-        assert_eq!(policy.roots(), vec!["/workspace"]);
+        assert!(policy.roots().is_empty());
     }
 
     #[test]
@@ -644,9 +658,11 @@ mod tests {
     fn checkpoint_for_non_git_project_keeps_modal_with_error() {
         let (_dir, mut app) = test_app();
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/parser".into(),
             project: PathBuf::from("/tmp"),
-            inspection: app.security_engine().inspect("rm -rf /workspace", None),
+            inspection: app
+                .security_engine()
+                .inspect("rm -rf /projects/parser", None),
             error: None,
             scroll: 0,
         }));

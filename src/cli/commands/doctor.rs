@@ -153,8 +153,9 @@ mod tests {
         let (_dir, config) = config();
         assert_eq!(check_command_for_test(&config, "ls -la").unwrap(), 0);
         assert_eq!(
-            check_command_for_test(&config, "rm -rf /workspace").unwrap(),
-            1
+            check_command_for_test(&config, "rm -rf /").unwrap(),
+            1,
+            "the policy-independent filesystem-root guard must block"
         );
     }
 

@@ -148,8 +148,9 @@ impl MembershipManifest {
     /// `base` is the configured `guest_projects_base` the VM was booted with.
     /// Each recorded `guest_path` must be exactly `<base>/<slug>`; a manifest
     /// written under a different base is rejected instead of classifying a
-    /// live VM against paths it does not mount. `/workspace` always follows the
-    /// recorded primary member and inherits its read-only flag.
+    /// live VM against paths it does not mount. Every member becomes a root
+    /// carrying its own read-only flag, and the recorded primary must name one
+    /// of those members.
     ///
     /// The manifest does not store slugs separately, so the slug is the single
     /// component below `base`. Nested or foreign paths and an empty or unknown
@@ -295,15 +296,12 @@ mod tests {
         let policy = manifest().workspace_policy("/projects").unwrap();
         assert_eq!(policy.base(), "/projects");
         assert_eq!(policy.primary(), Some("parser"));
-        assert_eq!(
-            policy.roots(),
-            vec!["/projects/cli", "/projects/parser", "/workspace"]
-        );
+        assert_eq!(policy.roots(), vec!["/projects/cli", "/projects/parser"]);
         assert!(policy.contains("/projects/parser/src"));
         assert!(policy.contains("/projects/cli/.env"));
         assert!(policy.is_read_only_root("/projects/cli"));
         assert!(!policy.is_read_only_root("/projects/parser"));
-        assert!(!policy.is_read_only_root("/workspace"));
+        assert!(!policy.contains("/workspace"));
         assert!(!policy.contains("/projects/parser-other"));
         assert!(!policy.contains("/projects/parser2"));
         assert!(!policy.contains("/projects"));
@@ -315,8 +313,10 @@ mod tests {
         manifest.primary = "cli".into();
         let policy = manifest.workspace_policy("/projects").unwrap();
         assert_eq!(policy.primary(), Some("cli"));
-        assert!(policy.is_read_only_root("/workspace"));
-        assert!(policy.is_read_only_root("/workspace/src"));
+        assert!(policy.is_read_only_root("/projects/cli"));
+        assert!(policy.is_read_only_root("/projects/cli/src"));
+        assert!(!policy.is_read_only_root("/projects/parser"));
+        assert!(!policy.contains("/workspace"));
     }
 
     #[test]

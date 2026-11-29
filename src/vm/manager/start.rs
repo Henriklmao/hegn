@@ -158,8 +158,8 @@ impl VmManager {
         // repair the per-VM key before any child process is spawned. This runs
         // under the lifecycle lock, so two starts cannot race on the keypair.
         let (ssh_user, ssh_public_key) = prepare_guest_ssh(&self.config, &self.vm)?;
-        // Save the primary the first time an empty VM gets a member. `/workspace`
-        // is a boot-time symlink, so this is the only place it is chosen.
+        // Save the primary the first time an empty VM gets a member: it is
+        // recorded in the boot plan and the membership manifest.
         if plan.primary_changed {
             let mut vm = self.vm.clone();
             vm.primary = Some(plan.primary.clone());
@@ -482,10 +482,10 @@ impl VmManager {
                 .map(|lease| endpoint_urls(&self.config, lease.host_ip))
                 .unwrap_or_default(),
             note: Some(format!(
-                "{} project(s) mounted below {}; /workspace points at {}",
+                "{} project(s) mounted below {}; primary member is {}",
                 plan.members.len(),
                 self.config.guest_projects_base,
-                plan.primary_guest_path().unwrap_or("/workspace")
+                plan.primary_guest_path().unwrap_or("unset")
             )),
         };
 

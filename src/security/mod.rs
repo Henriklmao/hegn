@@ -16,9 +16,6 @@ mod severity;
 mod workspace;
 
 pub use engine::{Decision, Finding, Inspection, SecurityEngine};
-pub use risk::{WorkspaceRisk, detect_workspace_risk, detect_workspace_risk_with_policy};
+pub use risk::{WorkspaceRisk, detect_workspace_risk_with_policy};
 pub use severity::Severity;
-pub use workspace::{
-    DEFAULT_GUEST_PROJECTS_BASE, GuestWorkspacePolicy, GuestWorkspacePolicyError,
-    WORKSPACE_GUEST_PATH,
-};
+pub use workspace::{DEFAULT_GUEST_PROJECTS_BASE, GuestWorkspacePolicy, GuestWorkspacePolicyError};
