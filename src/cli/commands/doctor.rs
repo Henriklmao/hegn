@@ -92,7 +92,11 @@ pub(crate) fn doctor(config: Config, json: bool, fix: bool) -> Result<i32> {
             if actions.configure_network {
                 let user = crate::network::invoking_user()
                     .context("could not determine the current user for TAP ownership")?;
-                crate::network::setup_with_privilege(&user, &config.endpoint_ports())?;
+                crate::network::setup_with_privilege_and_persist(
+                    &user,
+                    &config.endpoint_ports(),
+                    true,
+                )?;
             }
         }
     }

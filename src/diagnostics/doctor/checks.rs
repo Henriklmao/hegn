@@ -183,6 +183,7 @@ pub(super) fn host_checks(config: &Config, permissions: &Audit) -> Vec<Check> {
         data_taps,
         live,
         guard_ready,
+        crate::network::boot_service(),
     ));
     checks.extend(running_vm_checks(config));
     checks.push(Check::new(
@@ -336,6 +337,7 @@ fn network_check(
     data_taps: bool,
     live: Option<bool>,
     ready: bool,
+    boot_service: crate::network::BootService,
 ) -> Check {
     let guarded = config.network == NetworkMode::Guarded;
     if ready {
@@ -374,6 +376,11 @@ fn network_check(
             Some(true) => detail.push_str("; rules verified live"),
             None => detail.push_str("; marker only (run as root to verify rules)"),
             Some(false) => {}
+        }
+        if boot_service.survives_reboot() {
+            detail.push_str("; boot service enabled");
+        } else {
+            detail.push_str("; no boot service (add --persist to reapply on boot)");
         }
         return Check::new("network guard", true, true, detail);
     }
@@ -418,7 +425,7 @@ fn network_check(
         false,
         true,
         format!(
-            "{}; run `sudo hegn network setup --user $USER`",
+            "{}; run `sudo hegn network setup --user $USER --persist`",
             problems.join("; ")
         ),
     )
@@ -1734,6 +1741,13 @@ mod tests {
         }
     }
 
+    fn enabled_boot_service() -> crate::network::BootService {
+        crate::network::BootService {
+            installed: true,
+            enabled: true,
+        }
+    }
+
     #[test]
     fn network_check_requires_marker_v3_and_control_taps_for_off() {
         let config = Config {
@@ -1742,15 +1756,35 @@ mod tests {
         };
         let marker = network_marker(Vec::new());
         // `off` needs control TAPs for SSH, but no data TAPs.
-        let ready = network_check(&config, Some(&marker), true, false, Some(true), true);
+        let ready = network_check(
+            &config,
+            Some(&marker),
+            true,
+            false,
+            Some(true),
+            true,
+            enabled_boot_service(),
+        );
         assert!(ready.ok, "{}", ready.detail);
         assert!(ready.required);
         assert!(ready.detail.contains("marker v3"), "{}", ready.detail);
         assert!(ready.detail.contains("control TAP"), "{}", ready.detail);
         assert!(ready.detail.contains("network = off"), "{}", ready.detail);
+        assert!(
+            ready.detail.contains("boot service enabled"),
+            "{}",
+            ready.detail
+        );
 
-        let missing_control =
-            network_check(&config, Some(&marker), false, false, Some(true), false);
+        let missing_control = network_check(
+            &config,
+            Some(&marker),
+            false,
+            false,
+            Some(true),
+            false,
+            enabled_boot_service(),
+        );
         assert!(!missing_control.ok);
         assert!(missing_control.required);
         assert!(
@@ -1764,7 +1798,15 @@ mod tests {
             missing_control.detail
         );
 
-        let no_marker = network_check(&config, None, true, false, Some(true), false);
+        let no_marker = network_check(
+            &config,
+            None,
+            true,
+            false,
+            Some(true),
+            false,
+            enabled_boot_service(),
+        );
         assert!(!no_marker.ok);
         assert!(no_marker.required);
         assert!(
@@ -1777,6 +1819,24 @@ mod tests {
             "{}",
             no_marker.detail
         );
+
+        let ready_without_service = network_check(
+            &config,
+            Some(&marker),
+            true,
+            false,
+            Some(true),
+            true,
+            crate::network::BootService::default(),
+        );
+        assert!(ready_without_service.ok);
+        assert!(
+            ready_without_service
+                .detail
+                .contains("no boot service (add --persist"),
+            "{}",
+            ready_without_service.detail
+        );
     }
 
     #[test]
@@ -1786,7 +1846,15 @@ mod tests {
             network: NetworkMode::Guarded,
             ..Config::default()
         };
-        let missing_data = network_check(&guarded, Some(&marker), true, false, Some(true), false);
+        let missing_data = network_check(
+            &guarded,
+            Some(&marker),
+            true,
+            false,
+            Some(true),
+            false,
+            enabled_boot_service(),
+        );
         assert!(!missing_data.ok);
         assert!(missing_data.required);
         assert!(
@@ -1799,7 +1867,15 @@ mod tests {
             network: NetworkMode::Off,
             ..Config::default()
         };
-        let bad_rules = network_check(&off, Some(&marker), true, false, Some(false), false);
+        let bad_rules = network_check(
+            &off,
+            Some(&marker),
+            true,
+            false,
+            Some(false),
+            false,
+            enabled_boot_service(),
+        );
         assert!(!bad_rules.ok);
         assert!(bad_rules.required);
         assert!(
@@ -1810,7 +1886,15 @@ mod tests {
 
         // The live parser verifies control sets, source drops, the established
         // accept before the drop, the forward drop and the masquerade absence.
-        let verified = network_check(&off, Some(&marker), true, false, Some(true), true);
+        let verified = network_check(
+            &off,
+            Some(&marker),
+            true,
+            false,
+            Some(true),
+            true,
+            enabled_boot_service(),
+        );
         assert!(verified.ok, "{}", verified.detail);
         assert!(
             verified.detail.contains("rules verified live"),
