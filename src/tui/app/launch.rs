@@ -144,6 +144,7 @@ mod tests {
         app.selected = 0;
         app.open_project = Some(project.clone());
         app.screen = Screen::Project;
+        app.attached_vm = Some("rust".into());
         (dir, app, project)
     }
 
@@ -301,6 +302,26 @@ mod tests {
         assert!(
             app.pending_launch.is_none(),
             "a manual launch clears the queue"
+        );
+    }
+
+    #[test]
+    fn request_launch_never_picks_an_arbitrary_vm() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        app.vms = vec![
+            fake_vm(&app, "one", project.clone()),
+            fake_vm(&app, "two", project),
+        ];
+
+        let effects = app.request_launch(None);
+
+        assert!(effects.is_empty());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("no VM selected"))
         );
     }
 
