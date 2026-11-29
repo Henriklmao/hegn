@@ -16,7 +16,7 @@ mod presets;
 mod script;
 mod watcher;
 
-pub use presets::{ProvisionPlan, Stage};
+pub use presets::{PROVISION_STATE_VERSION, ProvisionPlan, Stage};
 pub use watcher::{
     PROGRESS_PREFIX, ProvisionEvent, ProvisionProgress, ProvisionWatcher, parse_progress,
 };

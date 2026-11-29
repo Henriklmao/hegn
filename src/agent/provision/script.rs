@@ -31,7 +31,7 @@ MARKER={marker}
 PACKAGE_MARKER={package_marker}
 PROFILE_MARKER={profile_marker}
 PACKAGE_HASH={package_hash}
-PROFILES={profiles}
+PROFILE_HASH={profile_hash}
 PROVISION_ID={provision_id}
 
 progress() {{
@@ -136,7 +136,7 @@ if [ -e "$MARKER" ] && [ ! -f "$PACKAGE_MARKER" ]; then
   # Upgrade from a hegn version without a package marker: keep the existing,
   # already provisioned harness instead of hitting the network again.
   echo "$PACKAGE_HASH" > "$PACKAGE_MARKER"
-  echo "$PROFILES" > "$PROFILE_MARKER"
+  echo "$PROFILE_HASH" > "$PROFILE_MARKER"
   echo "hegn: recorded the existing package set"
   progress ready
   exit 0
@@ -161,7 +161,7 @@ progress packages
             package_marker = Self::package_marker(),
             profile_marker = Self::profile_marker(),
             package_hash = self.package_hash(),
-            profiles = shell_quote(&self.profiles.join(" ")),
+            profile_hash = self.profile_hash(),
             provision_id = shell_quote(provision_id),
         );
         if !self.packages.is_empty() {
@@ -170,16 +170,28 @@ progress packages
             script.push_str(" || { echo \"hegn: package installation failed\" >&2; exit 1; }\n");
         }
         if !self.toolchain_commands.is_empty() {
-            script.push_str("progress toolchains\n");
-            script.push_str("echo \"hegn: installing toolchain configs\"\n");
+            script.push_str(
+                r#"if [ -f "$PROFILE_MARKER" ] && [ "$(cat "$PROFILE_MARKER" 2>/dev/null || true)" = "$PROFILE_HASH" ]; then
+  # Everything the toolchain commands depend on is unchanged, so keep the
+  # installed toolchains instead of downloading them again.
+  echo "hegn: toolchain configs unchanged"
+else
+progress toolchains
+echo "hegn: installing toolchain configs"
+"#,
+            );
             for command in &self.toolchain_commands {
                 script.push_str(command);
                 script.push('\n');
             }
+            script.push_str(
+                r#"echo "$PROFILE_HASH" > "$PROFILE_MARKER"
+fi
+"#,
+            );
         }
         script.push_str(
             r#"echo "$PACKAGE_HASH" > "$PACKAGE_MARKER"
-echo "$PROFILES" > "$PROFILE_MARKER"
 apt-get clean || true
 if [ -e "$MARKER" ]; then
   echo "hegn: harness already installed; package list updated"
@@ -259,11 +271,85 @@ mod tests {
             .script();
         assert!(script.contains(ProvisionPlan::marker()));
         assert!(script.contains(ProvisionPlan::package_marker()));
+        assert!(script.contains(ProvisionPlan::profile_marker()));
         assert!(script.contains("if [ -e \"$MARKER\" ]"));
         assert!(script.contains("@anthropic-ai/claude-code"));
         assert!(script.contains("install -y --no-install-recommends"));
         assert!(script.contains("grow_rootfs"));
         assert!(script.contains("apt_network_ready"));
+    }
+
+    #[test]
+    fn the_script_markers_match_the_plan_fingerprints() {
+        let plan = rust_plan();
+        let script = plan.script_with_id("hegn-demo-v13-test");
+
+        assert!(
+            script.contains(&format!("PACKAGE_HASH={}", plan.package_hash())),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!("PROFILE_HASH={}", plan.profile_hash())),
+            "{script}"
+        );
+        assert!(
+            script.contains("\"$PACKAGE_HASH\" > \"$PACKAGE_MARKER\""),
+            "the provision fingerprint is stored in the guest: {script}"
+        );
+        assert!(
+            script.contains("\"$PROFILE_HASH\" > \"$PROFILE_MARKER\""),
+            "the toolchain fingerprint is stored in the guest: {script}"
+        );
+    }
+
+    #[test]
+    fn the_script_skips_unchanged_toolchains_before_installing_them() {
+        let plan = rust_plan();
+        let script = plan.script();
+
+        let check = script
+            .find("$(cat \"$PROFILE_MARKER\" 2>/dev/null || true)\" = \"$PROFILE_HASH\"")
+            .expect("the guest must compare the profile marker");
+        let unchanged = script
+            .find("hegn: toolchain configs unchanged")
+            .expect("a skipped toolchain stage must be announced");
+        let install = script
+            .find("hegn: installing toolchain configs")
+            .expect("the toolchain commands stay in the script");
+        let rewrite = script[install..]
+            .find("\"$PROFILE_HASH\" > \"$PROFILE_MARKER\"")
+            .expect("a toolchain run must refresh the marker");
+        let rewrite = install + rewrite;
+        assert!(check < unchanged && unchanged < install && install < rewrite);
+
+        for command in &plan.toolchain_commands {
+            let position = script.find(command).expect("every toolchain command runs");
+            assert!(
+                install < position && position < rewrite,
+                "the toolchain command must stay inside the install branch"
+            );
+        }
+
+        // A plan without toolchain commands cannot skip anything, so the
+        // marker check must not be emitted at all.
+        let shell = ProvisionPlan::new(Harness::Shell, &[]).unwrap().script();
+        assert!(!shell.contains("toolchain configs unchanged"), "{shell}");
+    }
+
+    /// A plan with real toolchain configs, resolved from a profile store.
+    fn rust_plan() -> ProvisionPlan {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::config::Config {
+            profiles_dir: dir.path().join("profiles"),
+            ..crate::config::Config::default()
+        };
+        std::fs::create_dir_all(&config.profiles_dir).unwrap();
+        let vm = crate::vm::config::VmConfig {
+            name: "demo".into(),
+            profiles: vec!["rust".into()],
+            ..crate::vm::config::VmConfig::default()
+        };
+        ProvisionPlan::for_vm(&config, &vm).unwrap()
     }
 
     #[test]
@@ -283,10 +369,22 @@ mod tests {
 
     #[test]
     fn provision_script_is_valid_bash() {
-        for harness in Harness::ALL {
-            let script = ProvisionPlan::new(harness, &["jq".into()])
-                .unwrap()
-                .script();
+        let mut scripts: Vec<(&str, String)> = Harness::ALL
+            .into_iter()
+            .map(|harness| {
+                (
+                    harness.label(),
+                    ProvisionPlan::new(harness, &["jq".into()])
+                        .unwrap()
+                        .script(),
+                )
+            })
+            .collect();
+        // A plan with toolchains renders the extra profile-marker branch, so
+        // that shape must be syntax checked as well.
+        scripts.push(("rust toolchains", rust_plan().script()));
+
+        for (label, script) in scripts {
             let output = std::process::Command::new("bash")
                 .arg("-n")
                 .arg("-c")
@@ -295,8 +393,7 @@ mod tests {
                 .expect("bash is required for the provisioning script");
             assert!(
                 output.status.success(),
-                "{}: {}",
-                harness.label(),
+                "{label}: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
         }
