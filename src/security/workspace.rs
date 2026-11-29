@@ -224,10 +224,19 @@ impl GuestWorkspacePolicy {
         if resolved == self.base {
             return true;
         }
-        resolved
+        let Some(rest) = resolved
             .strip_prefix(&self.base)
             .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| rest == "*" || rest == "**")
+        else {
+            return false;
+        };
+        let Some(slug) = rest.split('/').next() else {
+            return false;
+        };
+        // A glob or brace expression in the member position selects several
+        // mounts at once (`/projects/*`, `/projects/pa*`, `/projects/{a,b}`),
+        // so it is an aggregate target even though no single member matches.
+        slug.is_empty() || slug.chars().any(|c| matches!(c, '*' | '?' | '[' | '{'))
     }
 
     fn has_members(&self) -> bool {
@@ -268,7 +277,11 @@ fn normalize_guest_path(path: &str) -> Option<String> {
     (!components.is_empty()).then(|| format!("/{}", components.join("/")))
 }
 
-/// Resolve `.`/`..` lexically, refusing to climb above `/`.
+/// Resolve `.`/`..` lexically, clamping at `/`.
+///
+/// Clamping rather than rejecting matters for the guardrails: `/projects/..`
+/// names the filesystem root, and a target that resolves to `/` must be
+/// classified as the root instead of silently matching nothing.
 fn resolve_guest_path(path: &str) -> Option<String> {
     if !is_plain_absolute_path(path) {
         return None;
@@ -278,12 +291,16 @@ fn resolve_guest_path(path: &str) -> Option<String> {
         match component {
             "" | "." => {}
             ".." => {
-                components.pop()?;
+                components.pop();
             }
             other => components.push(other),
         }
     }
-    (!components.is_empty()).then(|| format!("/{}", components.join("/")))
+    if components.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", components.join("/")))
+    }
 }
 
 /// Absolute, non-empty, no NUL and no control characters.
@@ -504,8 +521,7 @@ mod tests {
             "/projects/parser/",
             "/projects/parser-other",
             "/projects/parser-other/*",
-            "/projects/*/src",
-            "/projects/*/*",
+            "/projects/parser/src/*",
             "/projects/..",
             "/projects/../etc",
             "/workspace",
@@ -517,6 +533,42 @@ mod tests {
                 "{path:?} must not cover every member"
             );
         }
+    }
+
+    #[test]
+    fn glob_and_brace_targets_cover_every_member() {
+        // A pattern in the member position selects several mounts at once, so
+        // it has to be classified as an aggregate target even though no single
+        // member path equals it.
+        let policy = guest_policy("/projects", &[("parser", false), ("cli", true)]);
+        for path in [
+            "/projects/*",
+            "/projects/**",
+            "/projects/pa*",
+            "/projects/p*",
+            "/projects/par?er",
+            "/projects/{parser}",
+            "/projects/{parser,cli}",
+            "/projects/*/*",
+            "/projects/*/src",
+            "/projects/*/",
+            "/projects/",
+        ] {
+            assert!(
+                policy.covers_all_members(path),
+                "{path:?} covers every member"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_guest_path_clamps_at_the_filesystem_root() {
+        // Climbing above `/` must not make a target unclassifiable: it names
+        // the root, and the root guard has to see it.
+        assert_eq!(resolve_guest_path("/projects/..").as_deref(), Some("/"));
+        assert_eq!(resolve_guest_path("/projects/../..").as_deref(), Some("/"));
+        assert_eq!(resolve_guest_path("/..").as_deref(), Some("/"));
+        assert_eq!(resolve_guest_path("/").as_deref(), Some("/"));
     }
 
     #[test]
