@@ -39,9 +39,13 @@ use crate::agent::launch::LaunchConfig;
 
 use self::tools::{alternate_cloud_hypervisor_name, resolve_binary};
 
-/// One warning replacing both the generic deprecation notice and a validation
-/// failure for the legacy `guest_mount = "/workspace"` default.
-const GUEST_MOUNT_MIGRATION_WARNING: &str = r#"warning: legacy guest_mount = "/workspace" is reserved for the primary /workspace symlink; using guest_projects_base = "/projects" instead. Set guest_projects_base explicitly to silence this warning."#;
+/// Old v1 default for the deprecated `guest_mount` key. It is only a migration
+/// marker: `/workspace` has no special meaning in the current schema.
+const LEGACY_WORKSPACE_GUEST_BASE: &str = "/workspace";
+
+/// One warning replacing both the generic deprecation notice and the silent
+/// rewrite of the legacy `guest_mount = "/workspace"` default.
+const GUEST_MOUNT_MIGRATION_WARNING: &str = r#"warning: legacy guest_mount = "/workspace" was the old default; using the modern guest_projects_base = "/projects" instead. Set guest_projects_base explicitly to silence this warning."#;
 
 /// User configuration, loaded from `~/.config/hegn/config.toml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,8 +154,9 @@ impl Config {
     ///
     /// Deprecated keys (`instances_dir`, `shared_tag`, `guest_mount`) still
     /// parse, but each one used in the file prints a warning to stderr. The
-    /// legacy `guest_mount = "/workspace"` form is migrated to the new default
-    /// with a single specific warning instead of the generic deprecation one.
+    /// legacy `guest_mount = "/workspace"` default is rewritten to the modern
+    /// `/projects` base with one specific warning instead of the generic
+    /// deprecation one.
     pub fn load() -> Result<Self> {
         let path = Self::config_path();
         let mut config = if path.exists() {
@@ -188,18 +193,17 @@ impl Config {
         Ok(Self::parse_with_migration(path, raw)?.0)
     }
 
-    /// Parse `raw` and migrate the legacy `guest_mount = "/workspace"` form.
+    /// Parse `raw` and migrate the legacy `guest_mount = "/workspace"` value.
     ///
-    /// `/workspace` is reserved for the primary-project symlink, but older
-    /// hegn versions used it as the default projects base. A file that still
-    /// says `guest_mount = "/workspace"` therefore means the old default, not
-    /// a request to mount projects below the symlink, and is rewritten to the
-    /// current default. An explicit `guest_projects_base = "/workspace"` is not
-    /// migrated and still fails validation.
+    /// Older hegn versions used `/workspace` as the default projects base. A
+    /// file that still says `guest_mount = "/workspace"` therefore means that
+    /// old default, not a deliberate base choice, and is rewritten to the
+    /// modern `/projects` base. Any other value, and an explicit
+    /// `guest_projects_base`, is kept exactly as written.
     fn parse_with_migration(path: &Path, raw: &str) -> Result<(Self, bool)> {
         let mut config: Self = toml::from_str(raw)
             .with_context(|| format!("failed to parse config {}", path.display()))?;
-        let migrated = config.guest_projects_base == crate::security::WORKSPACE_GUEST_PATH
+        let migrated = config.guest_projects_base == LEGACY_WORKSPACE_GUEST_BASE
             && deprecated_keys(raw).contains(&"guest_mount");
         if migrated {
             config.guest_projects_base = crate::security::DEFAULT_GUEST_PROJECTS_BASE.to_string();
@@ -597,8 +601,10 @@ guest_mount = "/legacy-workspace"
         let config = Config::load_from(&path).unwrap();
 
         assert_eq!(config.guest_projects_base, "/workspace");
-        let err = config.validate().unwrap_err().to_string();
-        assert!(err.contains("reserved"), "{err}");
+        assert!(
+            config.validate().is_ok(),
+            "/workspace is an ordinary guest path"
+        );
         assert!(deprecated_keys(&raw).is_empty());
     }
 
@@ -614,7 +620,7 @@ guest_mount = "/legacy-workspace"
     fn workspace_migration_warning_names_the_old_and_new_values() {
         assert_eq!(
             GUEST_MOUNT_MIGRATION_WARNING,
-            r#"warning: legacy guest_mount = "/workspace" is reserved for the primary /workspace symlink; using guest_projects_base = "/projects" instead. Set guest_projects_base explicitly to silence this warning."#
+            r#"warning: legacy guest_mount = "/workspace" was the old default; using the modern guest_projects_base = "/projects" instead. Set guest_projects_base explicitly to silence this warning."#
         );
     }
 

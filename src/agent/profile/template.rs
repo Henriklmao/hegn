@@ -110,7 +110,7 @@ pub(super) fn template(harness: Harness) -> String {
 #
 # Written by `hegn config init`. Edit freely; this file may contain API keys.
 # Host paths may start with `~`. Guest targets must be absolute and stay under
-# /root, /home, /etc, /usr/local, /opt or /workspace.
+# /root, /home, /etc, /usr/local, /opt or /projects.
 #
 # `hegn skills sync <vm>` copies host skill changes into the VM copy.
 # `hegn skills sync-back <vm>` copies guest changes back to the host.
