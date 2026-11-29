@@ -129,7 +129,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
         }
         VmCommands::Profiles => {
             let store = crate::agent::profile::ProfileStore::new(&config);
-            let entries = store.list_configs()?;
+            let (entries, ignored) = store.list_configs_with_warnings()?;
             let vms = registry.list().unwrap_or_default();
             let used_by = |slug: &str| -> Vec<String> {
                 vms.iter()
@@ -152,7 +152,13 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                         })
                     })
                     .collect();
-                println!("{}", serde_json::to_string_pretty(&rows)?);
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "configs": rows,
+                        "invalid": ignored,
+                    }))?
+                );
             } else {
                 println!(
                     "{:<16} {:<8} {:<6} {:<24} PATH",
@@ -172,6 +178,9 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                         },
                         entry.path.display()
                     );
+                }
+                for warning in &ignored {
+                    eprintln!("warning: {warning}");
                 }
             }
             Ok(0)

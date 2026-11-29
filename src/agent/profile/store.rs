@@ -156,7 +156,17 @@ impl ProfileStore {
     }
 
     /// Built-in configs plus user files, sorted by slug.
+    ///
+    /// Files that cannot be used are skipped silently; use
+    /// [`ProfileStore::list_configs_with_warnings`] to surface them.
     pub fn list_configs(&self) -> Result<Vec<ConfigEntry>> {
+        Ok(self.list_configs_with_warnings()?.0)
+    }
+
+    /// [`ProfileStore::list_configs`] plus one warning per ignored file, so
+    /// callers can report a broken config instead of dropping it silently.
+    pub fn list_configs_with_warnings(&self) -> Result<(Vec<ConfigEntry>, Vec<String>)> {
+        let mut ignored = Vec::new();
         let mut entries: Vec<ConfigEntry> = presets::PRESETS
             .iter()
             .map(|preset| {
@@ -179,6 +189,12 @@ impl ProfileStore {
                 let entry = entry.with_context(|| format!("failed to read {}", dir.display()))?;
                 let path = entry.path();
                 if !is_regular_file(&path) {
+                    if path.extension().is_some_and(|ext| ext == "toml") {
+                        ignored.push(format!(
+                            "ignoring profile config {}: not a regular file",
+                            path.display()
+                        ));
+                    }
                     continue;
                 }
                 let Some(slug) = path
@@ -188,7 +204,14 @@ impl ProfileStore {
                 else {
                     continue;
                 };
-                if !safe_profile_name(slug) || presets::find(slug).is_some() {
+                if !safe_profile_name(slug) {
+                    ignored.push(format!(
+                        "ignoring profile config {}: '{slug}' is not a valid config name",
+                        path.display()
+                    ));
+                    continue;
+                }
+                if presets::find(slug).is_some() {
                     continue;
                 }
                 user_only.push(ConfigEntry {
@@ -203,7 +226,7 @@ impl ProfileStore {
         }
         user_only.sort_by(|left, right| left.slug.cmp(&right.slug));
         entries.extend(user_only);
-        Ok(entries)
+        Ok((entries, ignored))
     }
 
     /// Load one named config: the built-in preset (if any) plus a user
@@ -766,6 +789,39 @@ mod tests {
             entries.last().map(|entry| entry.slug.as_str()),
             Some("zig"),
             "user-only configs are sorted after builtins"
+        );
+    }
+
+    #[test]
+    fn unusable_config_files_are_reported_instead_of_skipped_silently() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let store = ProfileStore::new(&config);
+        fs::create_dir_all(store.configs_dir()).unwrap();
+        fs::write(store.config_path("zig"), b"version = 1\n").unwrap();
+        fs::write(store.config_path("two words"), b"version = 1\n").unwrap();
+        fs::create_dir_all(store.config_path("subdir")).unwrap();
+        fs::write(store.configs_dir().join("notes.txt"), b"hi\n").unwrap();
+
+        let (entries, ignored) = store.list_configs_with_warnings().unwrap();
+        assert!(entries.iter().any(|entry| entry.slug == "zig"));
+        assert!(!entries.iter().any(|entry| entry.slug == "two words"));
+        assert_eq!(ignored.len(), 2, "{ignored:?}");
+        assert!(
+            ignored
+                .iter()
+                .any(|w| w.contains("two words.toml") && w.contains("not a valid config name")),
+            "{ignored:?}"
+        );
+        assert!(
+            ignored
+                .iter()
+                .any(|w| w.contains("subdir.toml") && w.contains("not a regular file")),
+            "{ignored:?}"
+        );
+        assert!(
+            !ignored.iter().any(|w| w.contains("notes.txt")),
+            "non-toml files are not configs: {ignored:?}"
         );
     }
 
