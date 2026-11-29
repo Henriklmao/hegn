@@ -118,14 +118,21 @@ impl ProfileStore {
 
     /// Load a profile. A missing file yields the harness defaults, so upgrades
     /// keep working before the user runs `hegn config init`.
+    ///
+    /// Symlinks are refused even when they dangle: a broken link must not
+    /// silently behave like "no profile".
     pub fn load(&self, harness: Harness) -> Result<Profile> {
         let path = self.path(harness);
-        if !path.exists() {
-            return Ok(Profile::for_harness(harness));
-        }
-        if let Ok(metadata) = fs::symlink_metadata(&path)
-            && metadata.file_type().is_symlink()
-        {
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Profile::for_harness(harness));
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+            }
+        };
+        if metadata.file_type().is_symlink() {
             bail!("refusing symlinked profile {}", path.display());
         }
         let raw = fs::read_to_string(&path)
@@ -574,6 +581,21 @@ mod tests {
             "{err}"
         );
         assert_eq!(fs::read(&target).unwrap(), b"version = 1\n");
+    }
+
+    #[test]
+    fn refuses_dangling_profile_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let store = ProfileStore::new(&config);
+        let link = store.path(Harness::Opencode);
+        std::os::unix::fs::symlink(dir.path().join("missing.toml"), &link).unwrap();
+
+        let err = store.load(Harness::Opencode).unwrap_err().to_string();
+        assert!(
+            err.contains("refusing symlinked profile"),
+            "a broken symlink must not read as 'no profile': {err}"
+        );
     }
 
     #[test]
