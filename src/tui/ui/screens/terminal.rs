@@ -118,7 +118,7 @@ pub(crate) fn render_terminal_pane(frame: &mut Frame, app: &App, area: Rect) {
         match app.terminal_mode {
             TerminalMode::Normal => " normal mode ".to_string(),
             TerminalMode::Insert => " insert · command (tirith-core) ".to_string(),
-            TerminalMode::Raw => " raw passthrough ".to_string(),
+            TerminalMode::Raw => " raw · inspected ".to_string(),
         },
         app.terminal_focus,
     );
@@ -135,7 +135,7 @@ pub(crate) fn render_terminal_pane(frame: &mut Frame, app: &App, area: Rect) {
     } else if app.terminal_mode == TerminalMode::Raw {
         frame.render_widget(
             Paragraph::new(Line::from(Span::styled(
-                "raw passthrough · Ctrl-B back",
+                "raw lines are inspected · Ctrl-B back",
                 Style::default().fg(YELLOW),
             ))),
             input_inner,

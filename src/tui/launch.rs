@@ -60,10 +60,13 @@ pub(super) fn launch_agent(
                     format!("returned from SSH session to {vm}"),
                     ToastLevel::Info,
                 ),
-                Err(err) => app.toast(
-                    format!("SSH launch in {vm} failed: {err:#}"),
-                    ToastLevel::Error,
-                ),
+                Err(err) => {
+                    app.vm.note = None;
+                    app.toast(
+                        format!("SSH launch in {vm} failed: {err:#}"),
+                        ToastLevel::Error,
+                    );
+                }
             }
         }
         LaunchAction::Spawn { program, args } => {
@@ -113,6 +116,11 @@ pub(super) fn attach_multiplexed(
     let target = registry.store().load(vm)?;
     let summary = registry.summary(target);
     let project = project.filter(|path| !path.as_os_str().is_empty());
+    if let Some(path) = project
+        && !path.exists()
+    {
+        anyhow::bail!("project {} no longer exists; reopen it", path.display());
+    }
     // The tab/window is named after the project, not the VM: one VM can host
     // several projects and several tabs can point at the same VM.
     let label_project = project
@@ -132,13 +140,14 @@ pub(super) fn attach_multiplexed(
     let action = launch::action(&spec, vm, &cwd, &hegn, project, Some(&label))?;
     match action {
         LaunchAction::Spawn { program, args } => {
-            let status = Command::new(&program)
+            let child = Command::new(&program)
                 .args(&args)
-                .status()
+                .spawn()
                 .with_context(|| format!("failed to run {program}"))?;
-            if !status.success() {
-                anyhow::bail!("{program} attach integration failed");
-            }
+            // Do not wait for the multiplexer client: the TUI keeps running
+            // while the new window owns the session. Dropping the handle leaves
+            // the detached process alive.
+            drop(child);
             Ok(format!("opened tmux window: {label}"))
         }
         LaunchAction::HerdrTab {
@@ -249,5 +258,25 @@ mod tests {
         let err = send_embedded_command(&mut app, "opencode").unwrap_err();
 
         assert!(err.to_string().contains("open the terminal"), "{err}");
+    }
+
+    #[test]
+    fn multiplexed_attach_refuses_a_vanished_project() {
+        let (_dir, mut app) = test_app();
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "rust",
+                Some(crate::config::Harness::Shell),
+            ))
+            .unwrap();
+        let vanished = app.config.projects_root.join("gone");
+
+        let err = attach_multiplexed(&mut app, "rust", Some(&vanished))
+            .expect_err("a vanished project must not be substituted");
+
+        let err = err.to_string();
+        assert!(err.contains("no longer exists; reopen it"), "{err}");
+        assert!(err.contains("gone"), "{err}");
     }
 }
