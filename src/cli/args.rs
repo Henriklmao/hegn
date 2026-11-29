@@ -367,7 +367,7 @@ pub enum VmCommands {
         #[arg(long)]
         yes: bool,
     },
-    /// Choose the member that /workspace points at.
+    /// Choose the VM's primary member.
     Primary { name: String, project: String },
     /// List a VM's project members and guest paths.
     Projects { name: String },

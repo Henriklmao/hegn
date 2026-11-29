@@ -332,8 +332,8 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             registry.store().save(&vm)?;
             if registry.manager(vm.clone())?.is_running() {
                 eprintln!(
-                    "warning: VM '{}' is running; run `hegn vm apply {}` before /workspace moves \
-                     to '{}'",
+                    "warning: VM '{}' is running; run `hegn vm apply {}` before the primary \
+                     member moves to '{}'",
                     vm.name, vm.name, entry.name
                 );
             }

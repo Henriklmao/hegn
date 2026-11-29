@@ -285,12 +285,12 @@ pub(crate) fn project_command(command: ProjectCommands, config: Config, json: bo
                             match &outcome.primary {
                                 Some(next) if running => println!(
                                     "  warning: '{}' was primary; run `hegn vm apply {}` so \
-                                     /workspace moves to '{}'",
+                                     the primary member moves to '{}'",
                                     outcome.project, outcome.vm, next
                                 ),
                                 Some(next) => println!(
-                                    "  warning: '{}' was primary; /workspace will point to '{}' \
-                                     on the next start",
+                                    "  warning: '{}' was primary; the primary member becomes \
+                                     '{}' on the next start",
                                     outcome.project, next
                                 ),
                                 None => println!(

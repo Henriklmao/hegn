@@ -163,7 +163,7 @@ pub(crate) fn attach(
         }
         (None, Some(vm)) => {
             let vm = registry.resolve(vm)?;
-            let guest = primary_guest_path(&config, &vm)?.or_else(|| Some("/workspace".into()));
+            let guest = primary_guest_path(&config, &vm)?;
             (vm, guest)
         }
         (None, None) => {
