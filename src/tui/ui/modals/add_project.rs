@@ -594,6 +594,7 @@ mod tests {
                     })
                     .collect(),
                 large_files: Vec::new(),
+                ..RepoReport::default()
             },
             scroll: 0,
         }));
@@ -629,6 +630,7 @@ mod tests {
                     detail: "Hook runs on git operations".into(),
                 }],
                 large_files: Vec::new(),
+                ..RepoReport::default()
             },
             scroll: 0,
         }));

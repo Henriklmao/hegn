@@ -3,7 +3,7 @@
 //! private project registry; a VM is never deleted from here.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -953,8 +953,133 @@ fn prompt_clone_choice() -> Result<CloneChoice> {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct CloneFindingJson<'a> {
+    severity: &'static str,
+    rule: &'a str,
+    title: &'a str,
+    detail: &'a str,
+}
+
+/// One stable payload for every `hegn project clone` outcome.
+///
+/// Scripts get the same keys whether the clone was kept, dropped or failed:
+/// `findings` and `large_files` are empty arrays and `vm`/`path`/`name`/`error`
+/// are `null` when the information does not exist.
+#[derive(Debug, Serialize)]
+struct CloneJson<'a> {
+    ok: bool,
+    error: Option<String>,
+    name: Option<&'a str>,
+    path: Option<&'a Path>,
+    vm: Option<String>,
+    kept: bool,
+    findings: Vec<CloneFindingJson<'a>>,
+    large_files: &'a [(PathBuf, u64)],
+    truncated: bool,
+    entries_scanned: usize,
+}
+
+impl<'a> CloneJson<'a> {
+    fn new(
+        name: Option<&'a str>,
+        path: Option<&'a Path>,
+        vm: Option<String>,
+        kept: bool,
+        report: Option<&'a RepoReport>,
+        error: Option<String>,
+    ) -> Self {
+        Self {
+            ok: error.is_none(),
+            error,
+            name,
+            path,
+            vm,
+            kept,
+            findings: report
+                .map(|report| {
+                    report
+                        .findings
+                        .iter()
+                        .map(|finding| CloneFindingJson {
+                            severity: finding.severity.label(),
+                            rule: finding.rule,
+                            title: &finding.title,
+                            detail: &finding.detail,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
+            large_files: report
+                .map(|report| report.large_files.as_slice())
+                .unwrap_or(&[]),
+            truncated: report.is_some_and(|report| report.truncated),
+            entries_scanned: report.map_or(0, |report| report.entries_scanned),
+        }
+    }
+}
+
+fn print_clone_json(payload: &CloneJson<'_>) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(payload)?);
+    Ok(())
+}
+
+/// Print a clone failure as JSON and return a non-zero exit code.
+///
+/// The process still fails, but stdout stays a single machine-readable object
+/// instead of a bare error line.
+fn clone_failure_json(
+    name: Option<&str>,
+    message: String,
+    report: Option<&RepoReport>,
+) -> Result<i32> {
+    print_clone_json(&CloneJson::new(
+        name,
+        None,
+        None,
+        false,
+        report,
+        Some(message),
+    ))?;
+    Ok(1)
+}
+
+/// Turn a clone result into a process result.
+///
+/// In JSON mode every failure becomes one JSON object on stdout plus exit code
+/// 1; in text mode the original error is returned unchanged.
+fn clone_command_result(result: Result<i32>, name: Option<&str>, json: bool) -> Result<i32> {
+    match result {
+        Ok(code) => Ok(code),
+        Err(err) if json => clone_failure_json(name, format!("{err:#}"), None),
+        Err(err) => Err(err),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clone_project_command(
+    config: &Config,
+    url: &str,
+    name: Option<&str>,
+    vm: Option<String>,
+    solo: bool,
+    strict: bool,
+    yes: bool,
+    json: bool,
+) -> Result<i32> {
+    // Best-effort label for failures that happen before a name is validated.
+    let name_hint = name
+        .map(str::to_string)
+        .or_else(|| project::derive_name(url));
+    clone_command_result(
+        run_clone_command(config, url, name, vm, solo, strict, yes, json),
+        name_hint.as_deref(),
+        json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_clone_command(
     config: &Config,
     url: &str,
     name: Option<&str>,
@@ -998,12 +1123,14 @@ fn clone_project_command(
     let report = &outcome.report;
     if strict && report.has_high_findings() {
         let _ = std::fs::remove_dir_all(&outcome.path);
-        bail!(
-            "clone deleted: strict mode aborts on high repository findings (see the report with \
-             a non-strict run)"
-        );
+        let message = "clone deleted: strict mode aborts on high repository findings (see the \
+                       report with a non-strict run)";
+        if json {
+            return clone_failure_json(Some(&name), message.to_string(), Some(report));
+        }
+        bail!("{message}");
     }
-    if !json && !report.findings.is_empty() {
+    if !json && (!report.findings.is_empty() || report.truncated) {
         print_clone_report(report);
     }
 
@@ -1027,14 +1154,14 @@ fn clone_project_command(
             format!("failed to delete rejected clone {}", outcome.path.display())
         })?;
         if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "name": name,
-                    "path": outcome.path,
-                    "kept": false,
-                }))?
-            );
+            print_clone_json(&CloneJson::new(
+                Some(&name),
+                Some(&outcome.path),
+                None,
+                false,
+                Some(report),
+                None,
+            ))?;
         } else {
             println!("Deleted clone {}.", outcome.path.display());
         }
@@ -1052,29 +1179,14 @@ fn clone_project_command(
         json,
     )?;
     if json {
-        let findings: Vec<serde_json::Value> = report
-            .findings
-            .iter()
-            .map(|finding| {
-                serde_json::json!({
-                    "severity": finding.severity.label(),
-                    "rule": finding.rule,
-                    "title": finding.title,
-                    "detail": finding.detail,
-                })
-            })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "name": entry.name,
-                "path": outcome.path,
-                "vm": selected.as_ref().map(|vm| vm.name.clone()),
-                "kept": true,
-                "findings": findings,
-                "large_files": report.large_files,
-            }))?
-        );
+        print_clone_json(&CloneJson::new(
+            Some(&entry.name),
+            Some(&outcome.path),
+            selected.as_ref().map(|vm| vm.name.clone()),
+            true,
+            Some(report),
+            None,
+        ))?;
     } else {
         println!("Cloned {} into {}", name, outcome.path.display());
         if let Some(vm) = &selected {
@@ -1089,29 +1201,32 @@ fn clone_project_command(
 fn print_clone_report(report: &RepoReport) {
     if report.findings.is_empty() {
         println!("Repository scan: no findings.");
-        return;
-    }
-    println!("Repository scan:");
-    for finding in &report.findings {
-        println!(
-            "  {:<8} {:<22} {}",
-            finding.severity.label(),
-            finding.rule,
-            finding.title
-        );
-        if !finding.detail.is_empty() {
-            println!("           {}", finding.detail);
-        }
-    }
-    if !report.large_files.is_empty() {
-        println!("  largest files:");
-        for (path, size) in &report.large_files {
+    } else {
+        println!("Repository scan:");
+        for finding in &report.findings {
             println!(
-                "    {} ({})",
-                path.display(),
-                crate::shared::text::human_bytes(*size)
+                "  {:<8} {:<22} {}",
+                finding.severity.label(),
+                finding.rule,
+                finding.title
             );
+            if !finding.detail.is_empty() {
+                println!("           {}", finding.detail);
+            }
         }
+        if !report.large_files.is_empty() {
+            println!("  largest files:");
+            for (path, size) in &report.large_files {
+                println!(
+                    "    {} ({})",
+                    path.display(),
+                    crate::shared::text::human_bytes(*size)
+                );
+            }
+        }
+    }
+    if let Some(warning) = report.truncation_warning() {
+        println!("warning: {warning}");
     }
 }
 
@@ -1120,9 +1235,9 @@ mod tests {
     use super::*;
     use crate::cli::test_support::config;
     use crate::cli::{Cli, Commands};
+    use crate::security::Severity;
     use chrono::Utc;
     use clap::Parser;
-    use std::path::PathBuf;
     use std::process::Command;
 
     fn entry(name: &str, path: &Path) -> ProjectEntry {
@@ -1384,6 +1499,132 @@ mod tests {
             assert_eq!(parse_clone_choice(input), Some(CloneChoice::Report));
         }
         assert_eq!(parse_clone_choice("maybe"), None);
+    }
+
+    fn clone_report() -> RepoReport {
+        RepoReport {
+            findings: vec![crate::project::ScanFinding {
+                severity: Severity::High,
+                rule: "git_hook",
+                title: ".git/hooks/post-checkout".into(),
+                detail: "runs on every git command".into(),
+            }],
+            large_files: vec![(PathBuf::from("/projects/demo/big.bin"), 1 << 30)],
+            entries_scanned: 42,
+            truncated: true,
+        }
+    }
+
+    #[test]
+    fn clone_json_payloads_share_one_schema_for_every_outcome() {
+        let report = clone_report();
+        let kept = CloneJson::new(
+            Some("demo"),
+            Some(Path::new("/projects/demo")),
+            Some("rust".into()),
+            true,
+            Some(&report),
+            None,
+        );
+        let dropped = CloneJson::new(
+            Some("demo"),
+            Some(Path::new("/projects/demo")),
+            None,
+            false,
+            Some(&report),
+            None,
+        );
+        let failed = CloneJson::new(
+            Some("demo"),
+            None,
+            None,
+            false,
+            None,
+            Some("git clone failed: nope".into()),
+        );
+
+        let expected = [
+            "entries_scanned",
+            "error",
+            "findings",
+            "kept",
+            "large_files",
+            "name",
+            "ok",
+            "path",
+            "truncated",
+            "vm",
+        ];
+        for payload in [&kept, &dropped, &failed] {
+            let value = serde_json::to_value(payload).unwrap();
+            let object = value.as_object().expect("a JSON object");
+            let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(keys, expected, "{value}");
+        }
+
+        let dropped = serde_json::to_value(&dropped).unwrap();
+        assert_eq!(dropped["ok"], true);
+        assert_eq!(dropped["kept"], false);
+        assert_eq!(dropped["vm"], serde_json::Value::Null);
+        assert_eq!(dropped["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(dropped["large_files"].as_array().unwrap().len(), 1);
+        assert_eq!(dropped["truncated"], true);
+        assert_eq!(dropped["entries_scanned"], 42);
+
+        let failed = serde_json::to_value(&failed).unwrap();
+        assert_eq!(failed["ok"], false);
+        assert_eq!(failed["kept"], false);
+        assert_eq!(failed["path"], serde_json::Value::Null);
+        assert!(failed["findings"].as_array().unwrap().is_empty());
+        assert!(failed["large_files"].as_array().unwrap().is_empty());
+        assert_eq!(failed["error"], "git clone failed: nope");
+    }
+
+    #[test]
+    fn clone_failures_are_json_and_non_zero_in_json_mode_but_plain_text_otherwise() {
+        let failure = || -> Result<i32> { Err(anyhow::anyhow!("clone refused: strict mode")) };
+
+        let code = clone_command_result(failure(), Some("demo"), true).unwrap();
+        assert_eq!(code, 1, "json mode must still exit non-zero");
+        let payload = CloneJson::new(
+            Some("demo"),
+            None,
+            None,
+            false,
+            None,
+            Some(format!("{:#}", failure().unwrap_err())),
+        );
+        assert!(!payload.ok);
+        assert!(serde_json::to_value(&payload).unwrap().is_object());
+
+        let err = clone_command_result(failure(), Some("demo"), false).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "clone refused: strict mode",
+            "text mode keeps the original wording"
+        );
+    }
+
+    #[test]
+    fn project_clone_reports_plan_failures_per_mode() {
+        let (_dir, config) = config();
+        // A pre-existing target makes `plan_clone` fail before any network use.
+        std::fs::create_dir_all(config.projects_root.join("demo")).unwrap();
+        let command = || ProjectCommands::Clone {
+            url: "https://example.com/demo.git".into(),
+            name: Some("demo".into()),
+            vm: None,
+            solo: false,
+            strict: false,
+            yes: true,
+        };
+
+        let code = project_command(command(), config.clone(), true).unwrap();
+        assert_eq!(code, 1, "json mode returns a failure exit code");
+
+        let err = project_command(command(), config, false).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
     }
 
     #[test]

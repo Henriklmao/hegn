@@ -26,11 +26,25 @@ pub struct RepoReport {
     pub findings: Vec<ScanFinding>,
     /// Files larger than 100 MiB, largest first (at most five).
     pub large_files: Vec<(PathBuf, u64)>,
+    /// Working-tree entries the walk visited, capped at [`MAX_ENTRIES`].
+    pub entries_scanned: usize,
+    /// True when the walk stopped at [`MAX_ENTRIES`]; the report is incomplete.
+    pub truncated: bool,
 }
 
 impl RepoReport {
     pub fn is_empty(&self) -> bool {
-        self.findings.is_empty() && self.large_files.is_empty()
+        self.findings.is_empty() && self.large_files.is_empty() && !self.truncated
+    }
+
+    /// The one-line warning shown to the user when the scan was cut short.
+    pub fn truncation_warning(&self) -> Option<String> {
+        self.truncated.then(|| {
+            format!(
+                "scan stopped after {} entries; the list is incomplete",
+                self.entries_scanned
+            )
+        })
     }
 
     pub fn highest_severity(&self) -> Option<Severity> {
@@ -50,12 +64,18 @@ const MAX_ENTRIES: usize = 100_000;
 
 /// Scan `path` without modifying it.
 pub fn scan_repo(path: &Path) -> RepoReport {
+    scan_repo_with_limit(path, MAX_ENTRIES)
+}
+
+/// [`scan_repo`] with an explicit working-tree entry budget, so tests can use a
+/// synthetic tree instead of creating 100 000 files.
+fn scan_repo_with_limit(path: &Path, max_entries: usize) -> RepoReport {
     let mut report = RepoReport::default();
     scan_hooks(path, &mut report);
     scan_git_config(path, &mut report);
     scan_gitattributes(path, &mut report);
     scan_lfsconfig(path, &mut report);
-    scan_worktree(path, &mut report);
+    scan_worktree(path, max_entries, &mut report);
     scan_docs(path, &mut report);
     report
         .findings
@@ -285,23 +305,25 @@ struct WorktreeScan {
     total_size: u64,
 }
 
-fn scan_worktree(repo: &Path, report: &mut RepoReport) {
+fn scan_worktree(repo: &Path, max_entries: usize, report: &mut RepoReport) {
     let root = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut scan = WorktreeScan {
         report: RepoReport::default(),
         total_size: 0,
     };
     let mut stack = vec![repo.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(directory) = stack.pop() {
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    'walk: while let Some(directory) = stack.pop() {
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
         for entry in entries.filter_map(Result::ok) {
-            visited += 1;
-            if visited > MAX_ENTRIES {
-                break;
+            if scanned >= max_entries {
+                truncated = true;
+                break 'walk;
             }
+            scanned += 1;
             let path = entry.path();
             let Ok(file_type) = entry.file_type() else {
                 continue;
@@ -334,10 +356,9 @@ fn scan_worktree(repo: &Path, report: &mut RepoReport) {
                 scan_vscode_tasks(&path, &mut scan.report);
             }
         }
-        if visited > MAX_ENTRIES {
-            break;
-        }
     }
+    report.entries_scanned = scanned;
+    report.truncated = truncated;
 
     scan.report
         .large_files
@@ -650,6 +671,35 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
             "# also keep me\n"
+        );
+    }
+
+    #[test]
+    fn hitting_the_entry_limit_is_reported_instead_of_silently_truncating() {
+        let repo = Repo::new();
+        for index in 0..10 {
+            repo.write(&format!("file-{index}.txt"), "x\n");
+        }
+
+        let limited = scan_repo_with_limit(repo.path(), 4);
+        assert!(limited.truncated, "the walk must report truncation");
+        assert_eq!(limited.entries_scanned, 4);
+        assert_eq!(
+            limited.truncation_warning().as_deref(),
+            Some("scan stopped after 4 entries; the list is incomplete")
+        );
+
+        let complete = scan_repo_with_limit(repo.path(), 10_000);
+        assert!(!complete.truncated, "a complete walk is not truncated");
+        assert!(complete.entries_scanned > 4, "{}", complete.entries_scanned);
+        assert_eq!(complete.truncation_warning(), None);
+        assert!(
+            !RepoReport {
+                truncated: true,
+                ..RepoReport::default()
+            }
+            .is_empty(),
+            "a truncated report is never 'empty'"
         );
     }
 }
