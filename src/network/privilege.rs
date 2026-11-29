@@ -46,22 +46,54 @@ fn helpers_from(pkexec: bool, sudo: bool) -> Vec<(&'static str, bool)> {
     helpers
 }
 
-/// Apply the guard, re-executing hegn through pkexec/sudo when the current
-/// process is not root. The caller is responsible for restoring any TUI
-/// terminal first so the privilege helper can prompt.
+/// Arguments for the re-executed privileged setup.
+fn escalation_args(exe: &std::path::Path, user: &str, persist: bool) -> Vec<OsString> {
+    let mut args = vec![
+        exe.to_path_buf().into_os_string(),
+        "network".into(),
+        "setup".into(),
+        "--user".into(),
+        user.into(),
+    ];
+    if persist {
+        args.push("--persist".into());
+    }
+    args
+}
+
+/// Apply the guard without installing the optional boot unit.
 pub fn setup_with_privilege(user: &str, endpoints: &[u16]) -> Result<()> {
+    setup_with_privilege_and_persist(user, endpoints, false)
+}
+
+/// Apply the guard, re-executing hegn through pkexec/sudo when the current
+/// process is not root. With `persist`, a root run also installs the systemd
+/// boot unit. The caller is responsible for restoring any TUI terminal first so
+/// the privilege helper can prompt.
+pub fn setup_with_privilege_and_persist(
+    user: &str,
+    endpoints: &[u16],
+    persist: bool,
+) -> Result<()> {
     if !safe_user(user) {
         bail!("invalid user name for TAP ownership: {user:?}");
     }
     if is_privileged() {
-        return setup(user, endpoints);
+        setup(user, endpoints)?;
+        if persist {
+            super::service::install(user).context(
+                "the network guard is active, but the boot service could not be installed",
+            )?;
+        }
+        return Ok(());
     }
     let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
     let helpers = privilege_helpers();
+    let persist_flag = if persist { " --persist" } else { "" };
     if helpers.is_empty() {
         bail!(
             "guarded networking needs root, but neither pkexec nor sudo is installed; run `sudo \
-             hegn network setup --user {user}` manually"
+             hegn network setup --user {user}{persist_flag}` manually"
         );
     }
     let mut failures = Vec::new();
@@ -75,11 +107,7 @@ pub fn setup_with_privilege(user: &str, endpoints: &[u16]) -> Result<()> {
         if prefix {
             args.push("--".into());
         }
-        args.push(exe.clone().into_os_string());
-        args.push("network".into());
-        args.push("setup".into());
-        args.push("--user".into());
-        args.push(user.into());
+        args.extend(escalation_args(&exe, user, persist));
         // The prompt happens inside the helper. Echo the exact command first
         // so the user can inspect what will run as root before approving it.
         eprintln!(
@@ -99,7 +127,7 @@ pub fn setup_with_privilege(user: &str, endpoints: &[u16]) -> Result<()> {
         }
     }
     bail!(
-        "{}; run `sudo hegn network setup --user {user}` manually",
+        "{}; run `sudo hegn network setup --user {user}{persist_flag}` manually",
         failures.join("; ")
     )
 }
@@ -296,11 +324,16 @@ pub fn teardown() -> Result<()> {
     if !is_privileged() {
         bail!("`hegn network teardown` must run as root");
     }
+    // Remove the boot unit as well, so a torn-down guard cannot be resurrected
+    // on the next boot. Keep going with the actual teardown even if systemd
+    // refuses: leaving the TAPs and nftables table in place is worse.
+    let service_removed = super::service::remove();
     let torn_down =
         run_script(&teardown_script()).context("failed to tear down the guarded network");
     // The marker goes last, even when the script failed: a missing marker fails
     // closed, while a stale one could vouch for devices that are already gone.
     clear_marker()?;
+    service_removed?;
     torn_down
 }
 
@@ -602,9 +635,35 @@ mod tests {
     #[test]
     fn setup_with_privilege_rejects_unsafe_users_before_escalating() {
         for user in ["root; reboot", "$(id)", "", "-rf"] {
-            let err = setup_with_privilege(user, &[]).unwrap_err();
+            let err = setup_with_privilege_and_persist(user, &[], false).unwrap_err();
             let message = format!("{err:#}");
             assert!(message.contains("invalid user name"), "{user:?}: {message}");
         }
+    }
+
+    #[test]
+    fn escalation_args_carry_the_persist_flag() {
+        let exe = std::path::Path::new("/usr/bin/hegn");
+        assert_eq!(
+            escalation_args(exe, "alice", false),
+            vec![
+                OsString::from("/usr/bin/hegn"),
+                OsString::from("network"),
+                OsString::from("setup"),
+                OsString::from("--user"),
+                OsString::from("alice"),
+            ]
+        );
+        assert_eq!(
+            escalation_args(exe, "alice", true),
+            vec![
+                OsString::from("/usr/bin/hegn"),
+                OsString::from("network"),
+                OsString::from("setup"),
+                OsString::from("--user"),
+                OsString::from("alice"),
+                OsString::from("--persist"),
+            ]
+        );
     }
 }
