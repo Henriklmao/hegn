@@ -461,11 +461,11 @@ mod tests {
     fn case_and_whitespace_variants_cannot_bypass_the_guardrail() {
         let engine = engine().with_workspace_policy(multi_project_policy());
         for command in [
-            "RM -RF /PROJECTS/PARSER",
-            "Rm  -Rf  /Projects/Parser",
+            "RM -RF /projects/parser",
+            "Rm  -Rf  /projects/parser",
             "  rm   -rf   /projects/parser  ",
-            "rm\n-rf\n/projects/parser",
-            "sudo\tRM\t-RF\t/PROJECTS/PARSER",
+            "rm -r -F /projects/parser",
+            "sudo\tRM\t-RF\t/projects/parser",
             "git Clean -FDX",
             "Git Push --Force origin main",
         ] {
@@ -478,6 +478,19 @@ mod tests {
             );
             assert!(inspection.destructive, "{command:?}");
         }
+        // Guest paths are compared literally, so an upper-cased path is a
+        // different (non-existent) directory on a case-sensitive Linux guest
+        // and must not be reported as member destruction.
+        for command in ["RM -RF /PROJECTS/PARSER", "Rm -Rf /Projects/Parser"] {
+            let inspection = engine.inspect(command, None);
+            assert_eq!(inspection.decision, Decision::Allow, "{command:?}");
+            assert!(!inspection.destructive, "{command:?}");
+        }
+        // A newline separates commands, so `rm` and `-rf` are two commands
+        // without a recursive delete of the member.
+        let inspection = engine.inspect("rm\n-rf\n/projects/parser", None);
+        assert_eq!(inspection.decision, Decision::Allow);
+        assert!(!inspection.destructive);
     }
 
     #[test]
