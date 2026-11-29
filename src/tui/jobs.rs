@@ -447,7 +447,7 @@ pub(super) fn spawn_unassign_project(
             let (note, level) = match result {
                 Ok(Some(outcome)) if outcome.was_primary => {
                     let next = match &outcome.primary {
-                        Some(next) => format!("; /workspace → {next}"),
+                        Some(next) => format!("; primary → {next}"),
                         None => "; no exported members remain".to_string(),
                     };
                     (
@@ -923,7 +923,7 @@ mod tests {
     }
 
     #[test]
-    fn detaching_the_primary_hands_workspace_to_the_next_exported_member() {
+    fn detaching_the_primary_hands_primary_to_the_next_exported_member() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         save_vm(&config, "rust", Some("alpha"));
