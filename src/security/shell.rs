@@ -218,10 +218,19 @@ impl Scanner {
         self.chars.get(self.pos + 1).copied()
     }
 
+    /// Move the cursor forward, never past the end of the input.
+    ///
+    /// Several steps look one character ahead (escapes, `$'…'`, `$(`, `${`),
+    /// so a trailing backslash or an unterminated opener would otherwise leave
+    /// `pos` outside `chars` and make the next slice panic.
+    fn advance(&mut self, count: usize) {
+        self.pos = (self.pos + count).min(self.chars.len());
+    }
+
     /// Split on unquoted `;`, `&&`, `||`, `|`, `&`, newline, `(` and `)`.
     fn separator(&mut self) {
         self.flush_segment();
-        self.pos += 1;
+        self.advance(1);
         self.segment_start = self.pos;
         self.word_start = true;
     }
@@ -240,10 +249,10 @@ impl Scanner {
     fn skip_comment(&mut self) {
         self.flush_segment();
         while self.pos < self.chars.len() && self.current() != '\n' {
-            self.pos += 1;
+            self.advance(1);
         }
         if self.pos < self.chars.len() {
-            self.pos += 1;
+            self.advance(1);
         }
         self.segment_start = self.pos;
         self.word_start = true;
@@ -252,17 +261,17 @@ impl Scanner {
     fn step_top_level(&mut self) {
         match self.current() {
             '\\' => {
-                self.pos += 2;
+                self.advance(2);
                 self.word_start = false;
             }
             '\'' => {
                 self.frames.push(Frame::Single);
-                self.pos += 1;
+                self.advance(1);
                 self.word_start = false;
             }
             '"' => {
                 self.frames.push(Frame::Double);
-                self.pos += 1;
+                self.advance(1);
                 self.word_start = false;
             }
             '$' => self.step_top_level_dollar(),
@@ -270,17 +279,17 @@ impl Scanner {
                 self.frames.push(Frame::Backtick {
                     body_start: self.pos + 1,
                 });
-                self.pos += 1;
+                self.advance(1);
                 self.word_start = false;
             }
             '#' if self.word_start => self.skip_comment(),
             ';' | '&' | '|' | '\n' | '(' | ')' => self.separator(),
             c if c.is_whitespace() => {
-                self.pos += 1;
+                self.advance(1);
                 self.word_start = true;
             }
             _ => {
-                self.pos += 1;
+                self.advance(1);
                 self.word_start = false;
             }
         }
@@ -290,34 +299,34 @@ impl Scanner {
         match self.peek() {
             Some('\'') => {
                 self.frames.push(Frame::AnsiC);
-                self.pos += 2;
+                self.advance(2);
             }
             Some('"') => {
                 self.frames.push(Frame::Double);
-                self.pos += 2;
+                self.advance(2);
             }
             Some('(') => {
                 self.frames.push(Frame::Paren {
                     depth: 1,
                     body_start: self.pos + 2,
                 });
-                self.pos += 2;
+                self.advance(2);
             }
             Some('{') => {
                 self.frames.push(Frame::Brace {
                     depth: 1,
                     body_start: self.pos + 2,
                 });
-                self.pos += 2;
+                self.advance(2);
             }
-            _ => self.pos += 1,
+            _ => self.advance(1),
         }
         self.word_start = false;
     }
 
     fn step_single(&mut self) {
         let c = self.current();
-        self.pos += 1;
+        self.advance(1);
         if c == '\'' {
             self.frames.pop();
         }
@@ -326,10 +335,10 @@ impl Scanner {
     fn step_ansi_c(&mut self) {
         let c = self.current();
         if c == '\\' {
-            self.pos += 2;
+            self.advance(2);
             return;
         }
-        self.pos += 1;
+        self.advance(1);
         if c == '\'' {
             self.frames.pop();
         }
@@ -338,120 +347,120 @@ impl Scanner {
     fn step_double(&mut self) {
         match self.current() {
             '"' => {
-                self.pos += 1;
+                self.advance(1);
                 self.frames.pop();
             }
-            '\\' => self.pos += 2,
+            '\\' => self.advance(2),
             '$' => match self.peek() {
                 Some('(') => {
                     self.frames.push(Frame::Paren {
                         depth: 1,
                         body_start: self.pos + 2,
                     });
-                    self.pos += 2;
+                    self.advance(2);
                 }
                 Some('{') => {
                     self.frames.push(Frame::Brace {
                         depth: 1,
                         body_start: self.pos + 2,
                     });
-                    self.pos += 2;
+                    self.advance(2);
                 }
-                _ => self.pos += 1,
+                _ => self.advance(1),
             },
             '`' => {
                 self.frames.push(Frame::Backtick {
                     body_start: self.pos + 1,
                 });
-                self.pos += 1;
+                self.advance(1);
             }
-            _ => self.pos += 1,
+            _ => self.advance(1),
         }
     }
 
     fn step_paren(&mut self, depth: usize, body_start: usize) {
         match self.current() {
-            '\\' => self.pos += 2,
+            '\\' => self.advance(2),
             '\'' => {
                 self.frames.push(Frame::Single);
-                self.pos += 1;
+                self.advance(1);
             }
             '"' => {
                 self.frames.push(Frame::Double);
-                self.pos += 1;
+                self.advance(1);
             }
             '`' => {
                 self.frames.push(Frame::Backtick {
                     body_start: self.pos + 1,
                 });
-                self.pos += 1;
+                self.advance(1);
             }
             '$' if self.peek() == Some('{') => {
                 self.frames.push(Frame::Brace {
                     depth: 1,
                     body_start: self.pos + 2,
                 });
-                self.pos += 2;
+                self.advance(2);
             }
             '$' if self.peek() == Some('\'') => {
                 self.frames.push(Frame::AnsiC);
-                self.pos += 2;
+                self.advance(2);
             }
             '(' => {
                 self.set_paren_depth(depth + 1);
-                self.pos += 1;
+                self.advance(1);
             }
             ')' if depth == 1 => self.close_paren(body_start),
             ')' => {
                 self.set_paren_depth(depth - 1);
-                self.pos += 1;
+                self.advance(1);
             }
-            _ => self.pos += 1,
+            _ => self.advance(1),
         }
     }
 
     fn step_brace(&mut self, depth: usize, body_start: usize) {
         match self.current() {
-            '\\' => self.pos += 2,
+            '\\' => self.advance(2),
             '\'' => {
                 self.frames.push(Frame::Single);
-                self.pos += 1;
+                self.advance(1);
             }
             '"' => {
                 self.frames.push(Frame::Double);
-                self.pos += 1;
+                self.advance(1);
             }
             '`' => {
                 self.frames.push(Frame::Backtick {
                     body_start: self.pos + 1,
                 });
-                self.pos += 1;
+                self.advance(1);
             }
             '$' if self.peek() == Some('(') => {
                 self.frames.push(Frame::Paren {
                     depth: 1,
                     body_start: self.pos + 2,
                 });
-                self.pos += 2;
+                self.advance(2);
             }
             '{' => {
                 self.set_brace_depth(depth + 1);
-                self.pos += 1;
+                self.advance(1);
             }
             '}' if depth == 1 => self.close_brace(body_start),
             '}' => {
                 self.set_brace_depth(depth - 1);
-                self.pos += 1;
+                self.advance(1);
             }
-            _ => self.pos += 1,
+            _ => self.advance(1),
         }
     }
 
     fn step_backtick(&mut self, body_start: usize) {
         match self.current() {
-            '\\' => self.pos += 2,
+            '\\' => self.advance(2),
             '`' => self.close_backtick(body_start),
-            _ => self.pos += 1,
+            _ => self.advance(1),
         }
     }
 
@@ -533,6 +542,41 @@ mod tests {
 
     fn payloads(input: &str) -> Vec<String> {
         scan(input).payloads
+    }
+
+    #[test]
+    fn truncated_escapes_and_unterminated_openers_never_panic() {
+        // Every step looks one character ahead; a trailing backslash or an
+        // unterminated opener must clamp instead of slicing past the input.
+        for input in [
+            "echo foo\\",
+            "\\",
+            "echo \\",
+            "echo 'foo",
+            "echo \"foo",
+            "echo $(foo",
+            "echo ${foo",
+            "echo `foo",
+            "echo $'foo",
+            "echo $\"foo",
+            "rm -rf /projects/parser\\",
+        ] {
+            let scan = scan(input);
+            assert!(
+                scan.segments.len() <= 2,
+                "{input:?} produced {} segments",
+                scan.segments.len()
+            );
+        }
+    }
+
+    #[test]
+    fn function_bodies_and_groups_are_kept_with_their_command() {
+        assert_eq!(
+            segments("f() { rm -rf /projects/parser; }"),
+            ["f", "{ rm -rf /projects/parser", "}"]
+        );
+        assert_eq!(segments("! rm -rf x"), ["! rm -rf x"]);
     }
 
     #[test]

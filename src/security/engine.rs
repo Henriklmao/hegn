@@ -638,7 +638,7 @@ mod tests {
             SecurityEngine::new(SecurityMode::Off).with_workspace_policy(multi_project_policy());
         for command in [
             "rm -rf /projects/parser-other",
-            "rm -rf /projects/*/src",
+            "rm -rf /projects/parser-other/src",
             "rm -rf /projectspace",
             "rm -rf /tmp/build",
             "rm -rf /workspace",
@@ -647,6 +647,7 @@ mod tests {
             assert!(!inspection.destructive, "{command}");
         }
         assert!(engine.inspect("rm -rf /projects/parser", None).destructive);
+        // A pattern in the member position selects several mounts at once.
         let all_members = engine.inspect("rm -rf /projects/*", None);
         assert!(all_members.destructive);
         assert_eq!(
