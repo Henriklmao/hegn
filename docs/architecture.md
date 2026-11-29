@@ -215,15 +215,15 @@ All state paths can be overridden in `config.toml` or by environment variables
 | `project/` | Discovery, create, import, git summaries, registry, deletion policy | The registry is private and authoritative; import only creates a symlink; dangerous targets rejected; direct picker entries are deleted only as direct children of `projects_root`, while registry-only External projects outside it require `--delete-files` and are re-validated as safe export sources first; import links are never followed |
 | `project/registry.rs` | Private `<state_dir>/projects.toml`: membership, read-only, kind, lineage, validation | `0600`, `O_NOFOLLOW`, atomic writes, `flock` for writers; unique names and canonical paths; no ancestor/descendant except a named nested worktree; `max_projects_per_vm`; worktrees inherit their parent's VM |
 | `project/workspace.rs` | Clone and worktree forks | Clone is default and lives at `<vms_dir>/<vm>/workspaces/<name>`; clone target verified as a real `.git` directory at the parent HEAD; worktree must be a real `git worktree` inside its writable parent; deletion uses `git worktree remove` or a checked managed path |
-| `security/` | `tirith-core` integration and hegn workspace rules | Empty commands allowed; off mode disables tirith but still detects and warns about destructive workspace operations; every exported member mount is a workspace root |
+| `security/` | `tirith-core` integration and hegn workspace rules | Empty commands allowed; off mode disables tirith but still detects and warns about destructive workspace operations; every exported member mount is a workspace root; a quote-aware scanner follows `$(…)`, backticks and `sh -c` payloads through known wrappers under a depth and size budget, and fails closed beyond it |
 | `network/` | Control and guarded data TAP pools, nftables rules, setup marker, privileged setup scripts, opt-in boot service | Root-only marker; anti-spoof; control TAP has no egress; private/IPv6/guest-to-host drop on data; HTTP(S)+public DNS allow-list on data; per-VM `/30` slice in each subnet; stale reservations reclaimed only when the owning VM is not running; opt-in loopback endpoints are DNATed per data TAP with `route_localnet` and cannot write; data TAP pool exempted from ufw/firewalld/iptables routed policies because netfilter applies every `forward` base chain; `--persist` installs a root-run systemd unit that reruns the same fail-closed setup at boot, while TAPs, rules and `/run` marker stay volatile |
 | `vm/hypervisor/` | Typed REST client over `/api/v1` and HTTP framing | Frames responses by `Content-Length`/chunked encoding, accepts bodyless `204`, bounded response sizes, pause/resume/info/snapshot only |
-| `vm/cloud_init/` | NoCloud seed generation, user-data rendering, sshd drop-in, identity and endpoint env | FAT volume labelled `CIDATA`; serial autologin for recovery; control/data netplan; public-key-only sshd; regenerated host keys; first-boot provisioner; no private keys in the seed; `0600` and `O_NOFOLLOW` |
+| `vm/cloud_init/` | NoCloud seed generation, user-data rendering, sshd drop-in, identity and endpoint env | FAT volume labelled `CIDATA`; serial autologin for recovery; control/data netplan; public-key-only sshd; regenerated host keys; one marked `/etc/fstab` block rewritten on every boot with stale members unmounted; mount failures loud and non-zero; first-boot provisioner; no private keys in the seed; `0600` and `O_NOFOLLOW` |
 | `vm/rootfs/` | Per-VM disk growth | Extends raw images sparsely and grows qcow2 virtual size in place; `qemu-img` fallback for unsupported layouts |
 | `vm/images/` | Upstream asset pins, streaming download, SHA-256 install/verify | HTTPS only, no credentials in the URL, HTTPS-to-HTTP redirects refused; checksum before rename; no overwrite without `--force` |
 | `agent/launch/` | Configurable agent launch commands and terminal integrations | Commands are validated and run in the guest over SSH for external integrations; the embedded terminal stays on the serial relay; `auto` prefers herdr, then tmux, then the current terminal; tmux/herdr run `hegn attach`, never a host agent |
 | `agent/profile/` | Per-harness profile templates, named toolchain configs, guest payload materialization, skill sync | Source/target/mode/env validation; harness + `vm.profiles` merge (packages union, env override, target conflicts warn); config files refreshed every start; skills seeded once into a private per-VM copy; a second sandboxed virtiofsd exports only that copy; sync-back copies regular files and skips symlinks/special files |
-| `agent/provision/` | Harness preset install plans, toolchain install stages and first-boot script | Preset packages are always unioned; package names validated; only static install commands; waits for DNS, retries apt, emits serial progress stages (including `toolchains`) and verifies the CLI before writing the markers |
+| `agent/provision/` | Harness preset install plans, toolchain install stages and first-boot script | Preset packages are always unioned; package names validated; only static install commands; waits for DNS, retries apt, emits serial progress stages (including `toolchains`) and verifies the CLI before writing the markers; the markers are versioned fingerprints over package list, config slugs and command bodies, so an edit re-provisions while a package-only change skips the toolchain stage |
 | `vm/virtiofs/` | virtiofsd argv/process construction | One daemon per exported member; shared directory canonicalized; always sandboxed; `--cache=never` by default; indexed sockets scoped to the VM run dir |
 | `vm/config/` | `vm.toml` model and `VmStore` | Version 2; unknown keys rejected; name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes; one config per `<vms_dir>/<name>` |
 | `vm/manager/` | VM lifecycle, registry, lock, boot plan, membership manifest, session record, snapshots | One lifecycle lock per VM; registry validation and member preflight before spawn; one `--fs` per exported member; always a control lease, data only with guarded networking; every error path kills all daemons; duplicate cross-VM export refused; explicit rootfs images unique |
@@ -296,7 +296,16 @@ All state paths can be overridden in `config.toml` or by environment variables
     on every boot), configures the control interface by MAC (static
     `10.214.0.<4i+2>/30`, no default route, no DNS), configures the data
     interface only when guarded, installs the public-key-only sshd drop-in and
-    authorizes the per-VM client key for `ssh_user`.
+    authorizes the per-VM client key for `ssh_user`. The member mounts live in
+    one marked `/etc/fstab` block (`# >>> hegn mounts` … `# <<< hegn mounts`)
+    that `hegn-mounts.service` rewrites from the current plan on every boot: an
+    unassigned member loses its row, a stale mount below the base is unmounted,
+    and the base plus every target is created before anything mounts. Mount and
+    `mkdir` failures are never silenced — each prints a `hegn:` line on stderr,
+    the remaining mounts still run, and the step exits non-zero so cloud-init and
+    systemd show the error. `/etc/profile.d/hegn-workspace.sh` enters the primary
+    member only when the shell is still in `$HOME` **and** that path is a real
+    mountpoint; otherwise it stays in `$HOME` and prints one hint.
 12. Spawn one sandboxed `virtiofsd` per exported member on its indexed socket
     (`virtiofs-<i>.sock`), plus the optional profile daemon, and wait for each
     socket.
@@ -325,8 +334,14 @@ remain available.
 
 1. Resolve a VM name (`--vm`), or a project name to its VM. A project also
    selects the guest working directory; with `--vm` alone the VM's primary
-   project is used, and without a primary the login shell stays in `$HOME`.
-   Read `session.json`; fail if missing.
+   project is used. A VM-level attach is read-only, so a member whose host
+   directory is gone does not fail it: each skipped member prints
+   `hegn: skipping member '<name>': host path <path> is gone`, the recorded
+   primary is used when it is present, and otherwise the first present member
+   is. A VM with no present member prints
+   `hegn: <vm> has no primary member; starting in $HOME` and the shell stays in
+   `$HOME`. `create`, `start` and `apply` remain strict. Read `session.json`;
+   fail if missing.
 2. Verify the recorded VMM pid is alive **and** still runs the configured
    Cloud Hypervisor binary (`/proc/<pid>/cmdline`).
 3. Choose the transport. SSH is the default; `--serial` selects the serial
@@ -341,8 +356,11 @@ remain available.
    `IdentitiesOnly=yes`, per-VM `known_hosts`, `StrictHostKeyChecking=accept-new`,
    public-key-only, `BatchMode=yes`, keepalives, no agent or TCP forwarding,
    `-t`). `--command` runs the command through SSH exec in the project's guest
-   directory instead of a login shell. Every invocation gets its own guest PTY,
-   so several sessions per VM run in parallel and resize independently. The
+   directory instead of a login shell. The `cd` is guarded: if the mount is
+   missing it prints one `hegn: <path> is not available` line and the command
+   (or the interactive shell) still runs from the current directory, so a
+   missing mount never kills the session. Every invocation gets its own guest
+   PTY, so several sessions per VM run in parallel and resize independently. The
    host sets the terminal title `hegn: <vm> · <project>` and restores it on exit.
    The remote exit status is propagated; SSH's own transport failure (255) is
    reported as a hegn error with a hint.
@@ -494,18 +512,25 @@ Security model:
 1. `plan_clone` derives the picker name from the last URL segment (dropping
    `.git`) and validates it with the same rules as `project create`. The target
    must not exist.
-2. `SecurityEngine::inspect("git clone -- <url> <target>")` runs first.
-   `Block` is a hard error. `Warn` carries the inspection to the caller: the CLI
-   prints the findings and continues unless `--strict`; the TUI shows the
-   existing security modal and only starts the job on an explicit `a`.
+2. `SecurityEngine::inspect("git clone -- <url> <target>")` runs first. The
+   engine sees the original URL, so a credential cannot hide a dangerous one;
+   the findings are redacted afterwards, so neither the printed report nor the
+   stored plan carries the secret. `Block` is a hard error. `Warn` carries the
+   inspection to the caller: the CLI prints the findings and continues unless
+   `--strict`; the TUI shows the existing security modal and only starts the job
+   on an explicit `a`.
 3. The clone runs as `git -c core.hooksPath=/dev/null -c core.fsmonitor=false
    -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false
    -c protocol.file.allow=never clone --no-recurse-submodules -- <url> <temp>`
    with `GIT_TERMINAL_PROMPT=0`, `GIT_LFS_SKIP_SMUDGE=1` and
    `GIT_OPTIONAL_LOCKS=0`. No repository hook, LFS smudge filter, fsmonitor or
    local-file transport is executed.
-4. `<temp>` is a sibling `.clone-<name>-<pid>` inside `projects_root`, so the
-   final `rename` to `<root>/<name>` is atomic on one filesystem. Every failure
+4. `<temp>` is a sibling `.clone-<name>-<random hex>` inside `projects_root`, so
+   the final `rename` to `<root>/<name>` is atomic on one filesystem. The suffix
+   comes from the kernel CSPRNG, the directory is created with mode `0700` and
+   create semantics (so a pre-existing entry, including a symlink, is never
+   reused), and the allocation retries on a collision. Another local process
+   therefore cannot predict the path or plant a link there. Every failure
    removes the temporary directory; an interrupted clone never appears as a
    project.
 5. `scan_repo` reads the finished repository without modifying it and reports
@@ -515,12 +540,18 @@ Security model:
    URLs, package install scripts (Medium), files over 100 MiB and a working tree
    over 1 GiB (Low), devcontainer/editor tasks and existing `AGENTS.md`/`README.md`
    (Info). Existing `AGENTS.md` and `README.md` files are never overwritten; a
-   clone creates neither.
+   clone creates neither. The working-tree walk stops at 100 000 entries and
+   then reports `truncated` plus the number of entries it visited: a partial
+   list is never presented as a complete one.
 6. The project is registered only after the report is accepted. The TUI report
    modal keeps on `Esc`/`Enter` (register, then optional assignment) and deletes
    only this fresh clone on `d`. `--strict` aborts and deletes on a security
    warning or High findings; `--yes` keeps non-interactively; the two flags
    conflict. Without a TTY the CLI keeps the clone and prints the report.
+   `--json` prints one object for every outcome — kept, deleted or failed — with
+   the keys `ok`, `error`, `name`, `path`, `vm`, `kept`, `findings`,
+   `large_files`, `truncated` and `entries_scanned`; a failure still exits
+   non-zero.
 
 The scan is heuristic: findings are hints, not a guarantee, which is why
 deletion is always an explicit action and never automatic.
@@ -556,9 +587,14 @@ deletion is always an explicit action and never automatic.
    retries `apt-get`, installs the selected toolchain configs (stage
    `toolchains`, after `packages`), and emits `hegn-progress:` JSON lines on the
    serial console. The TUI/`hegn open` tail the session log and render those
-   stages as a progress bar with a rough ETA. The package marker hashes the
-   sorted package list **and** config slugs, so changing `profiles` re-provisions
-   even when the apt set is unchanged.
+   stages as a progress bar with a rough ETA. The package marker holds a
+   fingerprint of everything the script depends on: the sorted package list,
+   config slugs, the toolchain and harness install command bodies, the harness
+   and node requirement, plus `PROVISION_STATE_VERSION`. Editing any of them
+   re-provisions. A second marker holds the toolchain fingerprint (config slugs
+   and toolchain commands) alone, so a package-only change skips the toolchain
+   stage with `hegn: toolchain configs unchanged` instead of downloading
+   rustup/uv/npm again.
 7. `hegn skills sync` merges new/changed host files into the existing skill
    copy. `hegn skills sync-back` walks the copy and writes changed/new regular
    files to the configured host source, refusing symlinks and special files; it
@@ -771,8 +807,10 @@ These are product requirements, not implementation details.
 - DNS is deliberately limited to public resolvers. DNS tunnelling to an
   attacker-controlled authoritative domain is still possible; a future
   resolver proxy should filter queries. TLS content is not inspected.
-- `tirith-core` inspects commands in the TUI; a determined user can use raw
-  mode, an SSH session or the serial console. This is visible, not hidden.
+- `tirith-core` inspects commands in the TUI; a determined user can use an SSH
+  session or the serial console. This is visible, not hidden. The TUI's raw
+  terminal mode is buffered and inspected like insert mode, so it is not a third
+  bypass.
 - Serial logs can contain terminal escape sequences. The default `logs show`
   path strips them; `--raw` can affect the terminal and is documented as such.
 - Imported symlinks are trusted only as far as the host user's filesystem
@@ -853,11 +891,16 @@ and `root_device`; the official qcow2 image uses `/dev/vda1`.
 - `src/tui/event_loop.rs` owns the terminal, the 50 ms tick, crossterm events
   and effects. `effects.rs`, `messages.rs` and `jobs.rs` define effects,
   messages and background work.
-- Effects that must release or block the terminal (editor, lazygit) or run
-  async work (snapshots, image downloads) are returned to the event loop.
-- Project scanning and image downloads run on named background threads and
-  report through an `mpsc` channel. The UI keeps ticking while a large image
-  downloads.
+- Effects that must release or block the terminal (editor, lazygit) are returned
+  to the event loop.
+- Project scanning, image downloads, VM start, SSH attach, snapshot restore,
+  clone and fork run on named background threads and report through an `mpsc`
+  channel. The UI keeps ticking while a large image downloads or a snapshot
+  restores.
+- Guest mount paths are resolved from the VM config and membership manifest
+  after a VM, assignment or project change and cached; the renderer and the
+  effect dispatcher read the cache and never build a boot plan, so the lookup
+  used while drawing never reads the disk.
 - The terminal guard restores raw mode, alternate screen, cursor and scroll
   region on normal exit and on panic unwinding.
 
@@ -959,8 +1002,26 @@ VM starts run on a named worker thread (`hegn-start-vm`) and report through the
 same channel as project scans. The UI therefore keeps drawing an animated
 `STARTING` spinner, the VM note and a toast immediately after Enter;
 `ensure_console`, all member `virtiofsd` processes, Cloud Hypervisor boot, and
-the optional session branch do not block the event loop. Snapshot restore is
-still on the runtime path and is the next candidate for the same treatment.
+the optional session branch do not block the event loop. Snapshot restore runs
+on its own worker (`hegn-restore-snapshot`) and reattaches the console when it
+finishes; a failed restore reports through a toast instead of freezing the UI.
+
+An SSH attach is generation-guarded. Only one attach worker runs at a time: a
+repeated `Enter`/`s` for the same VM shows `SSH attach to <vm> is already in
+progress…` instead of starting a second one, and a readiness result for a
+superseded request is dropped. If the user moves to another project or VM while
+sshd starts, the queued attach is dropped with `attach target changed` rather
+than attaching the old target.
+
+VM actions that cannot be scoped to a project — delete, VM settings, saving
+project settings with a launch, and launching a command — need the VM whose
+console is attached or the VM screen's open VM; deleting from the dashboard VM
+pane uses the selected row. The dashboard's filtered VM list is not treated as a
+selection, so a key never acts on the first VM in the list; the toast asks to
+select a VM instead. A tmux window is spawned without waiting for the
+multiplexer client, and a vanished project is refused instead of substituted.
+Clone completion only updates the add-project modal that started it: if another
+modal is open, the result is reported as a toast and nothing steals focus.
 
 ### 8.1 Theming
 
@@ -1362,7 +1423,7 @@ a second path to the host, the local network or the internet.
 still needs the root-owned network setup and marker version 3 for the control
 TAP. Each VM owns a private key and `known_hosts`, and `apply`/`rebuild` must
 rotate the guest host keys. Existing VMs need `hegn vm apply` before SSH attach
-and snapshots from before seed version 14 / the v3 fingerprint domain cold boot.
+and snapshots from before seed version 15 / the v3 fingerprint domain cold boot.
 SSH sessions bypass `tirith-core`, exactly like raw serial input, and the TUI
 keeps its embedded terminal on the serial relay rather than embedding a VT
 emulator.
@@ -1417,7 +1478,7 @@ src/
   project/       discovery, create, import, templates, git helpers
                  registry.rs private membership and validation
                  workspace.rs clone/worktree forks
-  security/      tirith-core + hegn workspace guardrails
+  security/      tirith-core + hegn workspace guardrails, quote-aware scanning
   network/       control + guarded TAP pools, nftables rules and reservations
   vm/            config/ vm.toml model and store
                  manager/ lifecycle, boot plan, membership, lock, session

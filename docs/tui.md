@@ -68,6 +68,10 @@ snapshot and the guest mount path.
 The action palette lists actions with their shortcuts. Its filter matches both
 the label and the shortcut text.
 
+The add-project modal (New, Link and Clone tabs) keeps its own dialog while a
+clone runs. If you open another dialog meanwhile, the finished clone is reported
+as a toast with its path instead of replacing the dialog you opened.
+
 ---
 
 ## Project screen
@@ -177,6 +181,13 @@ Creating a VM (`n` on the dashboard, or `n` outside the snapshots section here)
 opens a form for name, harness, vCPUs, memory and extra packages. Editing an
 existing VM uses `e`, which opens `vm.toml` in the settings editor.
 
+Keys that act on a VM that is not implied by an open project — delete, VM
+settings and launch — use the VM screen's open VM, or the VM whose console is
+attached. A VM that merely appears in the dashboard list is not treated as
+selected: those actions ask you to select a VM instead of acting on the first
+entry in the list. Stop and apply still act on the open project's VM or the
+selected dashboard row.
+
 Assigning a project opens a candidate list and a read-only toggle. The first
 project assigned to an empty VM applies automatically without a prompt, so the
 VM boots and its harness setup starts immediately. Later assignments ask whether
@@ -234,6 +245,10 @@ one-line toast, so the full recovery hint stays readable.
 | `n` | Create a snapshot |
 | `d` | Delete the selected snapshot |
 
+A restore runs in the background: a toast reports `restoring snapshot <name>…`,
+the console reattaches when it finishes, and a failure is reported as a toast
+instead of blocking the UI.
+
 More on snapshots in [Snapshots](snapshots.md).
 
 ---
@@ -244,13 +259,20 @@ The embedded terminal is a pane inside the project screen and stays on the
 **serial console**. It opens in **normal** mode. In normal mode, keys are hegn
 shortcuts and nothing reaches the guest. Press `i` or `a` to enter **insert**
 mode and type commands. `Esc` returns to normal mode, and then to the section
-headers. The pane stays open.
+headers. The pane stays open. Every mode buffers the line and checks it before
+it is sent; the legacy raw label uses the same inspected path, so there is no
+unchecked passthrough.
 
 The TUI does not embed SSH, tabs or a VT emulator. `Enter`/`s` open an
 external SSH session in the current terminal; each one gets its own guest PTY.
 The session starts in the selected member's guest directory and exports
 `HEGN_PROJECT`/`HEGN_WORKSPACE`; with no project selected it falls back to the
-VM primary, and a VM without a primary member stays in `$HOME`.
+VM primary, and a VM without a primary member stays in `$HOME`. A missing mount
+does not kill the session: the `cd` prints one warning and the shell or command
+continues from the current directory. Only one attach runs at a time: a second
+`Enter`/`s` for the same VM says the attach is already in progress, and a queued
+attach is dropped with `attach target changed` if you switch project or VM
+before sshd is ready.
 The serial pane is still there for boot, provisioning, recovery and checked
 input. If a running VM has no `guest_ip`/`ssh_user` in its session record, the
 TUI reports it and points at `hegn attach --vm <vm> --serial`.

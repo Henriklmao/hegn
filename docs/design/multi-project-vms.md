@@ -238,23 +238,32 @@ ordering. The profile share keeps `hegn-profile` at `/run/hegn/profile`.
 
 The VM's primary member is the default working directory for attaches. It is
 not a separate export: it is one of the member mounts below the project base.
+A VM-level attach is read-only, so a member whose host directory is gone is
+skipped with one warning instead of failing the command: the recorded primary
+wins while it is present, otherwise the first present member is used, and a VM
+with no present member starts in `$HOME`. Boot (`start`, `apply`, `create`)
+stays strict and refuses a missing member.
 
 ### 5.2 Cloud-init
 
-The seed renders one `mounts:` entry and one `runcmd` mount per member:
+hegn owns one marked block in the guest `/etc/fstab`, and
+`hegn-mounts.service` rewrites exactly that block from the current plan on every
+boot:
 
-```yaml
-mounts:
-  - [ 'hegn-prj-0', '/projects/parser', virtiofs, "defaults,nofail", "0", "0" ]
-  - [ 'hegn-prj-1', '/projects/cli',    virtiofs, "defaults,nofail,ro", "0", "0" ]
-
-runcmd:
-  - mkdir -p '/projects' || true
-  - mkdir -p '/projects/parser' || true
-  - mountpoint -q '/projects/parser' || mount -t virtiofs 'hegn-prj-0' '/projects/parser' || true
-  - mkdir -p '/projects/cli' || true
-  - mountpoint -q '/projects/cli' || mount -t virtiofs -o ro 'hegn-prj-1' '/projects/cli' || true
+```text
+# >>> hegn mounts
+hegn-prj-0 /projects/parser virtiofs defaults,nofail 0 0
+hegn-prj-1 /projects/cli virtiofs defaults,nofail,ro 0 0
+# <<< hegn mounts
 ```
+
+The script runs before provisioning and health. It unmounts virtiofs paths below
+the base that are no longer planned, removes their rows (including rows from an
+older seed), creates the base and every target with `mkdir -p`, then mounts each
+member that is not already a mountpoint. Nothing is silenced: a failed `mkdir`
+or `mount` prints a `hegn:` line on stderr naming the tag and target, the
+remaining mounts still run, and the step exits non-zero so cloud-init and
+systemd show the error.
 
 Health output gains a mount count, for example:
 
@@ -262,12 +271,14 @@ Health output gains a mount count, for example:
 hegn-health v3 apt=0 checked=... reason=ok provision=ok mounts=2/2
 ```
 
-A missing share makes `mounts` fail and the host's `hegn doctor` reports it.
-`/etc/gitconfig` gets a `safe.directory` entry for every member mount.
+A missing share therefore shows up both in the serial log and in the health
+line that the host's `hegn doctor` reads. `/etc/gitconfig` gets a
+`safe.directory` entry for every member mount.
 
 Attaches start in the selected project's mount. A login shell that starts in
-`$HOME` with no explicit directory enters the primary member; an explicit
-directory is never overridden. Other projects are reached with
+`$HOME` with no explicit directory enters the primary member, but only when that
+path is a real mountpoint; otherwise it stays in `$HOME` and prints one hint.
+An explicit directory is never overridden. Other projects are reached with
 `cd /projects/<slug>`.
 
 ### 5.3 Boot flow
@@ -581,10 +592,10 @@ The SSH attach release upgrades an existing v2 installation in place:
    reboot; omit it only if you prefer to run the setup manually.
 2. Install the host OpenSSH client (`ssh`, `ssh-keygen`); `hegn doctor` checks
    both.
-3. `hegn vm apply <vm>` regenerates the seed (version 14) and restarts the VM,
+3. `hegn vm apply <vm>` regenerates the seed (version 15) and restarts the VM,
    which re-runs cloud-init, configures sshd/control netplan and rotates the
    guest host keys.
-4. Snapshots from before seed version 14 or the v3 fingerprint domain are not
+4. Snapshots from before seed version 15 or the v3 fingerprint domain are not
    resumed; the next start cold boots.
 5. A VM whose `session.json` predates `guest_ip`/`ssh_user` refuses SSH attach;
    use `hegn attach --vm <vm> --serial` until `hegn vm apply` has refreshed it.
@@ -702,8 +713,10 @@ its own commit and review.
    `tmux` is optional persistence, not the transport.
 3. **Cwd injection (resolved).** Attaches start in the selected project's
    mount, and the login-shell fallback only enters the primary member when the
-   shell still sits in `$HOME`. `--command` runs through SSH exec with the
-   selected project's guest CWD. hegn does not type `cd` into a shared serial
-   shell.
+   shell still sits in `$HOME` and that path is a real mountpoint. A single
+   `cd` that fails warns and lets the command (or login shell) continue from the
+   current directory, and a gone host member is skipped with a warning instead
+   of failing the attach. `--command` runs through SSH exec with the selected
+   project's guest CWD. hegn does not type `cd` into a shared serial shell.
 4. **Tool reconciliation.** When should package changes be applied: manual in
    the guest, an explicit `vm rebuild`, or a guest-side manifest reconciler?

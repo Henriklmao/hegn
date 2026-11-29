@@ -253,7 +253,9 @@ RUSTC_WRAPPER = "sccache"
 ```
 
 `hegn vm profiles [--json]` lists built-ins, user files, paths and the VMs that
-use each slug. A user override is merged on top of the built-in; packages are
+use each slug. `--json` prints `{"configs": [...], "invalid": [...]}`, where
+`invalid` names config files that were skipped; text mode reports them as
+`warning:` lines. A user override is merged on top of the built-in; packages are
 unioned, environment keys override, and files/skills are appended. If a file or
 skill target already exists, the earlier source wins and the provision log
 records a warning instead of silently replacing the harness payload.
