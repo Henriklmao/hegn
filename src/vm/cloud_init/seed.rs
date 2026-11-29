@@ -443,11 +443,11 @@ mod tests {
         let (user_data, meta_data, network) = read_seed(&path);
         assert!(user_data.contains("autologin root"), "{user_data}");
         assert!(
-            user_data.contains("mount -t virtiofs 'hegn-prj-0' '/projects/parser'"),
+            user_data.contains("mount -t virtiofs hegn-prj-0 /projects/parser"),
             "{user_data}"
         );
         assert!(
-            user_data.contains("mount -t virtiofs -o ro 'hegn-prj-1' '/projects/cli'"),
+            user_data.contains("mount -t virtiofs -o ro hegn-prj-1 /projects/cli"),
             "{user_data}"
         );
         assert!(
@@ -580,14 +580,14 @@ mod tests {
             "{user_data}"
         );
         assert!(
-            user_data.contains("if mountpoint -q '/projects/parser' 2>/dev/null; then"),
+            user_data.contains("if mountpoint -q /projects/parser 2>/dev/null; then"),
             "{user_data}"
         );
         assert!(
             user_data.contains("hegn: /projects/parser is not mounted; staying in $HOME"),
             "{user_data}"
         );
-        assert!(user_data.contains("cd '/projects/parser'"), "{user_data}");
+        assert!(user_data.contains("cd /projects/parser"), "{user_data}");
         assert!(!user_data.contains("cd '/workspace'"), "{user_data}");
         assert_eq!(
             user_data.matches("/workspace").count(),
@@ -617,7 +617,7 @@ mod tests {
         let (user_data, _, _) = read_seed(&path);
         assert!(user_data.contains("mounts_total=2"), "{user_data}");
         assert!(
-            user_data.contains("for target in '/projects/parser' '/projects/cli'"),
+            user_data.contains("for target in /projects/parser /projects/cli"),
             "{user_data}"
         );
         assert!(
@@ -698,7 +698,7 @@ mod tests {
         .unwrap();
         let (user_data, _, _) = read_seed(&path);
         assert!(
-            user_data.contains("mount -t virtiofs 'hegn-profile' '/run/hegn/profile'"),
+            user_data.contains("mount -t virtiofs hegn-profile /run/hegn/profile"),
             "{user_data}"
         );
         assert!(
@@ -1354,9 +1354,7 @@ mod tests {
         .unwrap();
         let (user_data, _, _) = read_seed(&path);
         assert!(
-            user_data.contains(
-                "cat >> \"$fstab\" <<'HEGN_FSTAB' || report \"cannot append the hegn block"
-            ),
+            user_data.contains("cat >> \"$tmp\" <<'HEGN_FSTAB'"),
             "{user_data}"
         );
         assert!(
@@ -1368,7 +1366,7 @@ mod tests {
             "{user_data}"
         );
         assert!(
-            !user_data.contains("mkdir -p '/projects/parser' || true"),
+            !user_data.contains("mkdir -p -- /projects/parser || true"),
             "mount target creation must not be silenced: {user_data}"
         );
         assert!(

@@ -171,9 +171,16 @@ pub(super) fn user_data_with_id(
         .collect();
     let mount_targets = mounts
         .iter()
-        .map(|mount| format!("'{}'", mount.guest_path))
+        .map(|mount| shell_quote(&mount.guest_path))
         .collect::<Vec<_>>()
         .join(" ");
+    // The login snippet and the health script interpolate the primary member
+    // into shell, so it is quoted there like every other guest path; the hint
+    // is quoted as a whole so `$HOME` stays literal text.
+    let primary_shell = shell_quote(primary_guest);
+    let primary_missing = shell_quote(&format!(
+        "hegn: {primary_guest} is not mounted; staying in $HOME (run 'hegn vm status')"
+    ));
     // virtiofsd enforces read-only exports; marking the guest mount read-only
     // as well keeps write attempts failing with a clear error instead of the
     // daemon's permission error.
@@ -210,10 +217,10 @@ write_files:
       # always wins. The file keeps its old name so a re-seed overwrites the
       # previous snippet in place.
       if [ "$PWD" = "$HOME" ]; then
-        if mountpoint -q '{primary_guest}' 2>/dev/null; then
-          cd '{primary_guest}'
+        if mountpoint -q {primary_shell} 2>/dev/null; then
+          cd {primary_shell}
         else
-          echo "hegn: {primary_guest} is not mounted; staying in $HOME (run 'hegn vm status')" >&2
+          echo {primary_missing} >&2
         fi
       fi
 {endpoint_file}{profile_file}  - path: /etc/ssh/sshd_config.d/60-hegn.conf
@@ -441,17 +448,48 @@ const FSTAB_END: &str = "# <<< hegn mounts";
 /// Lines outside the block are printed verbatim. The only exception is a
 /// virtiofs row whose mountpoint is below the base but no longer planned; an
 /// unassigned member must lose its row even when it came from an older seed.
-const FSTAB_PURGE_AWK: &str = r#"BEGIN {
+///
+/// The program buffers the file first so a malformed fstab is refused instead
+/// of silently swallowing everything after a stray marker: an unterminated or
+/// unmatched marker exits non-zero and the caller leaves the file untouched.
+/// Markers are compared with trailing whitespace and carriage returns removed,
+/// so an editor that re-saves the block still replaces it instead of appending
+/// a second copy on every boot.
+const FSTAB_PURGE_AWK: &str = r#"function trim(line) {
+    sub(/[ \t\r]+$/, "", line)
+    return line
+}
+{ lines[NR] = $0 }
+END {
     count = split(planned, keep, " ")
     for (i = 1; i <= count; i++) planned_path[keep[i]] = 1
+    depth = 0
+    for (n = 1; n <= NR; n++) {
+        marker = trim(lines[n])
+        if (marker == begin) {
+            depth++
+        } else if (marker == end) {
+            if (depth == 0) {
+                print "hegn: stray fstab block end marker" > "/dev/stderr"
+                exit 3
+            }
+            depth--
+        }
+    }
+    if (depth != 0) {
+        print "hegn: unterminated fstab block marker" > "/dev/stderr"
+        exit 3
+    }
     inblock = 0
-}
-$0 == begin { inblock = 1; next }
-$0 == end { inblock = 0; next }
-inblock { next }
-{
-    if ($1 !~ /^#/ && $3 == "virtiofs" && index($2, prefix) == 1 && !($2 in planned_path)) next
-    print
+    for (n = 1; n <= NR; n++) {
+        marker = trim(lines[n])
+        if (marker == begin) { inblock = 1; continue }
+        if (marker == end) { inblock = 0; continue }
+        if (inblock) continue
+        line = lines[n]
+        if (line !~ /^[ \t]*#/ && split(line, field) >= 3 && field[3] == "virtiofs" && index(field[2], prefix) == 1 && !(field[2] in planned_path)) continue
+        print line
+    }
 }"#;
 
 /// awk program that lists virtiofs mountpoints below the base.
@@ -503,26 +541,32 @@ fn mount_script(mounts: &[MountSpec], base: &str, profile: bool) -> String {
     } else {
         planned_patterns
     };
-    let planned = mounts
-        .iter()
-        .map(|mount| mount.guest_path.as_str())
-        .collect::<Vec<_>>()
-        .join(" ");
+    let planned = shell_quote(
+        &mounts
+            .iter()
+            .map(|mount| mount.guest_path.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
     let block = fstab_block(mounts);
     let base_dir = shell_quote(base);
     let mkdir_targets = mounts
         .iter()
         .map(|mount| {
             format!(
-                "mkdir -p '{}' || report \"cannot create mount target '{}' for tag '{}' (status $?)\"\n",
-                mount.guest_path, mount.guest_path, mount.tag
+                "mkdir -p -- {} || report cannot create mount target {} for tag {} \"(status $?)\"\n",
+                shell_quote(&mount.guest_path),
+                shell_quote(&mount.guest_path),
+                shell_quote(&mount.tag)
             )
         })
         .collect::<String>();
     let profile_mkdir = if profile {
         format!(
-            "mkdir -p '{}' || report \"cannot create mount target '{}' for tag '{}' (status $?)\"\n",
-            PROFILE_GUEST_MOUNT, PROFILE_GUEST_MOUNT, PROFILE_SHARE_TAG
+            "mkdir -p -- {} || report cannot create mount target {} for tag {} \"(status $?)\"\n",
+            shell_quote(PROFILE_GUEST_MOUNT),
+            shell_quote(PROFILE_GUEST_MOUNT),
+            shell_quote(PROFILE_SHARE_TAG)
         )
     } else {
         String::new()
@@ -532,20 +576,24 @@ fn mount_script(mounts: &[MountSpec], base: &str, profile: bool) -> String {
         .map(|mount| {
             let flag = if mount.read_only { "-o ro " } else { "" };
             format!(
-                "if ! mountpoint -q '{}'; then\n\
-                 \x20 mount -t virtiofs {flag}'{}' '{}' || report \"mount tag '{}' at '{}' failed (status $?)\"\n\
+                "if ! mountpoint -q {}; then\n\
+                 \x20 mount -t virtiofs {flag}{} {} || report mount tag {} at {} failed \"(status $?)\"\n\
                  fi\n",
-                mount.guest_path, mount.tag, mount.guest_path, mount.tag, mount.guest_path
+                shell_quote(&mount.guest_path),
+                shell_quote(&mount.tag),
+                shell_quote(&mount.guest_path),
+                shell_quote(&mount.tag),
+                shell_quote(&mount.guest_path),
             )
         })
         .collect::<String>();
     let profile_mount = if profile {
+        let target = shell_quote(PROFILE_GUEST_MOUNT);
+        let tag = shell_quote(PROFILE_SHARE_TAG);
         format!(
-            "if ! mountpoint -q '{target}'; then\n\
-             \x20 mount -t virtiofs '{tag}' '{target}' || report \"mount tag '{tag}' at '{target}' failed (status $?)\"\n\
-             fi\n",
-            target = PROFILE_GUEST_MOUNT,
-            tag = PROFILE_SHARE_TAG
+            "if ! mountpoint -q {target}; then\n\
+             \x20 mount -t virtiofs {tag} {target} || report mount tag {tag} at {target} failed \"(status $?)\"\n\
+             fi\n"
         )
     } else {
         String::new()
@@ -556,11 +604,11 @@ fn mount_script(mounts: &[MountSpec], base: &str, profile: bool) -> String {
 # projects. Every failure is reported on stderr; one failed mount never stops
 # the remaining mounts or unrelated boot work.
 set -u
-base='{base_dir}'
+base={base_dir}
 fstab=/etc/fstab
-begin='{FSTAB_BEGIN}'
-end='{FSTAB_END}'
-planned='{planned}'
+begin={begin}
+end={end}
+planned={planned}
 failed=0
 report() {{
   echo "hegn: $*" >&2
@@ -572,38 +620,56 @@ is_planned() {{
   esac
   return 1
 }}
-# Unmount virtiofs paths below the base that are no longer planned. Best
-# effort: a busy stale mount stays, but its fstab row is still removed below.
+# Unmount virtiofs paths below the base that are no longer planned. A busy
+# mount is detached lazily; when even that fails the stale mount stays and the
+# unit fails, so a revoked member can never disappear from the fstab while its
+# files stay reachable quietly.
 if [ -r /proc/self/mounts ]; then
   while IFS= read -r target; do
     [ -n "$target" ] || continue
     if is_planned "$target"; then
       continue
     fi
-    if ! umount "$target" 2>/dev/null; then
-      echo "hegn: could not unmount stale $target" >&2
+    if ! umount -- "$target" 2>/dev/null; then
+      if umount -l -- "$target" 2>/dev/null; then
+        echo "hegn: lazily detached stale $target" >&2
+      else
+        report could not unmount stale "$target"
+      fi
     fi
   done < <(awk -v prefix="$base/" '{VIRTIOFS_BELOW_AWK}' /proc/self/mounts)
 fi
-# Rewrite exactly the hegn block plus stale rows below the base. Lines outside
-# the block are copied verbatim, except entries of unplanned members.
-tmp=$(mktemp) || report "cannot create a temporary fstab file"
-if [ -n "$tmp" ]; then
+# Rebuild the whole fstab next to it and rename it into place, so an
+# interrupted boot never leaves a truncated /etc/fstab. The awk program
+# refuses a malformed hegn block instead of dropping the rest of the file;
+# when it does, $fstab is left untouched and the unit fails.
+tmp=$(mktemp -p /etc .hegn-fstab.XXXXXX) || tmp=
+if [ -z "$tmp" ]; then
+  report cannot create a temporary fstab file
+else
   if awk -v begin="$begin" -v end="$end" -v prefix="$base/" -v planned="$planned" '{FSTAB_PURGE_AWK}' "$fstab" > "$tmp"; then
-    cat "$tmp" > "$fstab" || report "cannot update $fstab (status $?)"
-  else
-    report "cannot rewrite $fstab (status $?)"
-  fi
-  rm -f "$tmp"
-fi
-cat >> "$fstab" <<'HEGN_FSTAB' || report "cannot append the hegn block to $fstab (status $?)"
+    cat >> "$tmp" <<'HEGN_FSTAB'
 {block}HEGN_FSTAB
+    if chmod 0644 "$tmp" 2>/dev/null && mv -f -- "$tmp" "$fstab"; then
+      tmp=
+    else
+      report cannot replace the fstab "(status $?)"
+    fi
+  else
+    report cannot rewrite the fstab "(status $?)"
+  fi
+  if [ -n "$tmp" ]; then
+    rm -f -- "$tmp"
+  fi
+fi
 # Create the base and every target before anything mounts into it.
-mkdir -p "$base" || report "cannot create project base $base (status $?)"
+mkdir -p -- "$base" || report cannot create project base "$base" "(status $?)"
 {mkdir_targets}{profile_mkdir}# Mount every planned member; a failure is reported and the remaining
 # mounts still run. The step exits non-zero when anything failed.
 {mount_steps}{profile_mount}exit "$failed"
-"#
+"#,
+        begin = shell_quote(FSTAB_BEGIN),
+        end = shell_quote(FSTAB_END),
     )
 }
 
@@ -680,18 +746,20 @@ mod tests {
             "every member needs a marked fstab row: {data}"
         );
         assert!(
-            data.contains("mkdir -p '/projects/parser' || report \"cannot create mount target"),
+            data.contains(
+                "mkdir -p -- /projects/parser || report cannot create mount target /projects/parser"
+            ),
             "mkdir must quote the mount and report failures: {data}"
         );
         assert!(
             data.contains(
-                "mount -t virtiofs 'hegn-prj-0' '/projects/parser' || report \"mount tag"
+                "mount -t virtiofs hegn-prj-0 /projects/parser || report mount tag hegn-prj-0 at /projects/parser"
             ),
             "mount must quote both values and report failures: {data}"
         );
         assert!(
             data.contains(
-                "mount -t virtiofs -o ro 'hegn-prj-1' '/projects/cli' || report \"mount tag"
+                "mount -t virtiofs -o ro hegn-prj-1 /projects/cli || report mount tag hegn-prj-1 at /projects/cli"
             ),
             "{data}"
         );
@@ -806,13 +874,13 @@ mod tests {
         );
         assert!(
             writable.contains(
-                "mount -t virtiofs 'hegn-prj-0' '/projects/parser' || report \"mount tag"
+                "mount -t virtiofs hegn-prj-0 /projects/parser || report mount tag hegn-prj-0 at /projects/parser"
             ),
             "{writable}"
         );
         assert!(
             writable.contains(
-                "mount -t virtiofs -o ro 'hegn-prj-1' '/projects/cli' || report \"mount tag"
+                "mount -t virtiofs -o ro hegn-prj-1 /projects/cli || report mount tag hegn-prj-1 at /projects/cli"
             ),
             "{writable}"
         );
@@ -869,12 +937,12 @@ mod tests {
         );
         assert!(
             data.contains(
-                "mount -t virtiofs 'hegn-profile' '/run/hegn/profile' || report \"mount tag"
+                "mount -t virtiofs hegn-profile /run/hegn/profile || report mount tag hegn-profile at /run/hegn/profile"
             ),
             "{data}"
         );
         assert!(
-            data.contains("mkdir -p '/run/hegn/profile' || report \"cannot create mount target"),
+            data.contains("mkdir -p -- /run/hegn/profile || report cannot create mount target /run/hegn/profile"),
             "{data}"
         );
         assert!(
@@ -898,18 +966,21 @@ mod tests {
             data.contains("  - path: /etc/profile.d/hegn-workspace.sh\n    permissions: '0644'\n"),
             "{data}"
         );
-        let expected = concat!(
+        let guard = concat!(
             "      if [ \"$PWD\" = \"$HOME\" ]; then\n",
-            "        if mountpoint -q '/projects/parser' 2>/dev/null; then\n",
-            "          cd '/projects/parser'\n",
+            "        if mountpoint -q /projects/parser 2>/dev/null; then\n",
+            "          cd /projects/parser\n",
             "        else\n",
-            "          echo \"hegn: /projects/parser is not mounted; staying in $HOME (run 'hegn vm status')\" >&2\n",
-            "        fi\n",
-            "      fi\n",
         );
         assert!(
-            data.contains(expected),
+            data.contains(guard),
             "the fallback must only fire from $HOME and only into a mountpoint: {data}"
+        );
+        assert!(
+            data.contains(
+                "          echo 'hegn: /projects/parser is not mounted; staying in $HOME"
+            ),
+            "a missing mount must be reported instead of silently staying put: {data}"
         );
         assert!(!data.contains("cd '/workspace'"), "{data}");
     }
@@ -1033,7 +1104,7 @@ mod tests {
         assert!(data.contains("exit \"$failed\""), "{data}");
         for tag in ["hegn-prj-0", "hegn-prj-1"] {
             assert!(
-                data.contains(&format!("mount tag '{tag}' at")),
+                data.contains(&format!("mount tag {tag} at")),
                 "a mount failure must name the tag {tag}: {data}"
             );
         }
@@ -1046,7 +1117,7 @@ mod tests {
             }
         }
         assert!(
-            !data.contains("mkdir -p '/projects/parser' || true"),
+            !data.contains("mkdir -p -- /projects/parser || true"),
             "{data}"
         );
     }
@@ -1110,13 +1181,13 @@ mod tests {
             &identity(),
         );
         let base = data
-            .find("mkdir -p \"$base\"")
+            .find("mkdir -p -- \"$base\"")
             .expect("the base must be created by the mount script");
         let first_target = data
-            .find("mkdir -p '/projects/parser'")
+            .find("mkdir -p -- /projects/parser")
             .expect("targets are created before mounting");
         let first_mount = data
-            .find("mount -t virtiofs 'hegn-prj-0'")
+            .find("mount -t virtiofs hegn-prj-0 /projects/parser")
             .expect("the first member is mounted");
         assert!(
             base < first_target && first_target < first_mount,
@@ -1135,16 +1206,122 @@ mod tests {
             false,
             &identity(),
         );
-        let umount = data.find("umount \"$target\"").expect("stale unmount");
+        let umount = data.find("umount -- \"$target\"").expect("stale unmount");
         let scan = data
             .find("/proc/self/mounts")
             .expect("the script scans the live mounts");
         let rewrite = data
-            .find("cat >> \"$fstab\"")
+            .find("cat >> \"$tmp\"")
             .expect("the block is rewritten every boot");
         assert!(scan < umount && umount < rewrite, "{data}");
         assert!(data.contains("is_planned \"$target\""), "{data}");
         assert!(data.contains("could not unmount stale"), "{data}");
+        assert!(
+            data.contains("umount -l -- \"$target\""),
+            "a busy stale mount must be detached lazily before the unit fails: {data}"
+        );
+        assert!(
+            data.contains("mktemp -p /etc .hegn-fstab.XXXXXX"),
+            "the rewrite needs a temporary file on the same filesystem: {data}"
+        );
+        assert!(
+            data.contains("mv -f -- \"$tmp\" \"$fstab\""),
+            "the fstab must be replaced by rename, never truncated in place: {data}"
+        );
+        assert!(
+            !data.contains("cat \"$tmp\" > \"$fstab\""),
+            "an in-place truncation can leave an empty /etc/fstab: {data}"
+        );
+    }
+
+    #[test]
+    fn a_malformed_hegn_block_is_refused_instead_of_eating_the_file() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let run = |input: &str| {
+            let mut child = Command::new("awk")
+                .args([
+                    "-v",
+                    "begin=# >>> hegn mounts",
+                    "-v",
+                    "end=# <<< hegn mounts",
+                    "-v",
+                    "prefix=/projects/",
+                    "-v",
+                    "planned=/projects/parser",
+                    FSTAB_PURGE_AWK,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("awk is required for the fstab rewrite");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        };
+
+        for input in [
+            "UUID=1234 / ext4 defaults 0 1\n# >>> hegn mounts\nhegn-prj-0 /projects/parser virtiofs defaults 0 0\n",
+            "UUID=1234 / ext4 defaults 0 1\n# <<< hegn mounts\n",
+        ] {
+            let output = run(input);
+            assert!(
+                !output.status.success(),
+                "a malformed block must fail the rewrite: {input}"
+            );
+            assert!(
+                output.stdout.is_empty(),
+                "nothing may be printed when the block is malformed: {input}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_whitespace_in_a_marker_still_replaces_the_block() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let input = "UUID=1234 / ext4 defaults 0 1\n# >>> hegn mounts  \nhegn-prj-0 /projects/parser virtiofs defaults,nofail 0 0\n# <<< hegn mounts\r\n";
+        let mut child = Command::new("awk")
+            .args([
+                "-v",
+                "begin=# >>> hegn mounts",
+                "-v",
+                "end=# <<< hegn mounts",
+                "-v",
+                "prefix=/projects/",
+                "-v",
+                "planned=/projects/parser",
+                FSTAB_PURGE_AWK,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("awk is required for the fstab rewrite");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "UUID=1234 / ext4 defaults 0 1\n",
+            "a re-saved marker must not append a second block"
+        );
     }
 
     #[test]
@@ -1159,13 +1336,11 @@ mod tests {
             &identity(),
         );
         assert!(
-            data.contains("if mountpoint -q '/projects/parser' 2>/dev/null; then"),
+            data.contains("if mountpoint -q /projects/parser 2>/dev/null; then"),
             "{data}"
         );
         assert!(
-            data.contains(
-                "echo \"hegn: /projects/parser is not mounted; staying in $HOME (run 'hegn vm status')\" >&2"
-            ),
+            data.contains("echo 'hegn: /projects/parser is not mounted; staying in $HOME"),
             "a missing mount needs exactly one hint line: {data}"
         );
     }
@@ -1201,7 +1376,7 @@ mod tests {
                 );
                 assert!(!data.contains("ln -sfn"), "{data}");
                 assert!(
-                    data.contains(&format!("if mountpoint -q '{primary}' 2>/dev/null; then")),
+                    data.contains(&format!("if mountpoint -q {primary} 2>/dev/null; then")),
                     "the fallback must target the primary member only when it is a mountpoint: {data}"
                 );
                 assert!(
