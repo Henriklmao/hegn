@@ -50,22 +50,6 @@ impl App {
             .unwrap_or_default()
     }
 
-    /// Suspend the TUI and open the VM in an external SSH session.
-    ///
-    /// The embedded console stays on the serial relay; the external session is
-    /// a separate SSH connection over the control TAP.
-    pub(super) fn attach_console_external(&mut self) -> Vec<Effect> {
-        let vm = self
-            .active_vm_name()
-            .or_else(|| self.session.as_ref().map(|s| s.vm_name().to_string()));
-        let Some(vm) = vm else {
-            self.toast("no VM selected", ToastLevel::Warn);
-            return Vec::new();
-        };
-        let project = self.attach_project_path();
-        vec![Effect::AttachConsole { vm, project }]
-    }
-
     /// Attach the VM of the open project or the VM screen.
     pub(super) fn attach_active_vm(&mut self) -> Vec<Effect> {
         if self.screen == Screen::Vm {
@@ -104,11 +88,107 @@ impl App {
 
     /// Queue the external SSH attach; the worker starts the VM and waits for
     /// sshd before the event loop suspends the TUI.
+    ///
+    /// A repeated request for the same VM is ignored until the worker reports
+    /// Ready or Failed, so a double Enter cannot spawn two SSH workers.
     pub(super) fn request_ssh_attach(&mut self, vm: String) -> Vec<Effect> {
+        if let Some(in_flight) = &self.ssh_attach_in_flight
+            && in_flight.vm == vm
+        {
+            self.toast(
+                format!("SSH attach to {vm} is already in progress…"),
+                ToastLevel::Info,
+            );
+            return Vec::new();
+        }
         self.pending_launch = None;
-        self.vm.note = Some(format!("preparing SSH attach to {vm}"));
+        self.pending_attach = None;
+        self.ssh_attach_sequence = self.ssh_attach_sequence.wrapping_add(1);
+        let request = self.ssh_attach_sequence;
         let project = self.attach_project_path();
-        vec![Effect::AttachSsh { vm, project }]
+        self.ssh_attach_in_flight = Some(SshAttachRequest {
+            vm: vm.clone(),
+            project: project.clone(),
+            request,
+        });
+        self.vm.note = Some(format!("preparing SSH attach to {vm}"));
+        vec![Effect::AttachSsh {
+            vm,
+            project,
+            request,
+        }]
+    }
+
+    /// VM and project an attach started right now would target.
+    pub(super) fn ssh_attach_target(&self) -> Option<(String, Option<PathBuf>)> {
+        let vm = self
+            .active_vm_name()
+            .or_else(|| self.session.as_ref().map(|s| s.vm_name().to_string()))?;
+        Some((vm, self.attach_project_path()))
+    }
+
+    /// Accept the matching SSH-ready result and queue the attach.
+    ///
+    /// Returns false for a stale worker: a superseded request must not
+    /// overwrite a newer one.
+    pub(crate) fn handle_ssh_ready(
+        &mut self,
+        request: u64,
+        vm: String,
+        project: Option<PathBuf>,
+    ) -> bool {
+        let matches = self
+            .ssh_attach_in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.request == request && in_flight.vm == vm);
+        if !matches {
+            return false;
+        }
+        self.ssh_attach_in_flight = None;
+        self.vm.note = None;
+        self.pending_attach = Some(PendingAttach {
+            vm,
+            project,
+            request,
+        });
+        true
+    }
+
+    /// Accept the matching SSH failure and drop every pending attach.
+    pub(crate) fn handle_ssh_failed(&mut self, request: u64, vm: &str) -> bool {
+        let matches = self
+            .ssh_attach_in_flight
+            .as_ref()
+            .is_some_and(|in_flight| in_flight.request == request && in_flight.vm == vm);
+        if !matches {
+            return false;
+        }
+        self.ssh_attach_in_flight = None;
+        self.pending_attach = None;
+        self.vm.note = None;
+        true
+    }
+
+    /// Take a ready attach only while it still matches the current target.
+    ///
+    /// The user can switch screens or VMs while sshd is starting. Attaching a
+    /// stale VM/project would surprise them, so the queued request is dropped
+    /// with a short note instead.
+    pub(crate) fn take_pending_attach(&mut self) -> Option<PendingAttach> {
+        let attach = self.pending_attach.take()?;
+        let matches = self
+            .ssh_attach_target()
+            .is_some_and(|(vm, project)| vm == attach.vm && project == attach.project);
+        if matches {
+            return Some(attach);
+        }
+        self.vm.note =
+            Some("SSH attach target changed; press s to attach the current VM".to_string());
+        self.toast(
+            "attach target changed — not attaching the selected VM",
+            ToastLevel::Warn,
+        );
+        None
     }
 
     /// Project that an attach should start in.
@@ -394,8 +474,40 @@ mod tests {
         let effects = app.handle_action(ActionId::ToggleRaw);
         assert!(matches!(
             effects.as_slice(),
-            [Effect::AttachConsole { vm, .. }] if vm == "demo"
+            [Effect::AttachSsh { vm, .. }] if vm == "demo"
         ));
+    }
+
+    #[test]
+    fn repeated_ssh_attach_requests_are_suppressed_until_the_worker_reports() {
+        let (_dir, mut app) = test_app();
+
+        let first = app.request_ssh_attach("demo".into());
+        let request = match first.as_slice() {
+            [Effect::AttachSsh { vm, request, .. }] if vm == "demo" => *request,
+            other => panic!("expected AttachSsh, got {other:?}"),
+        };
+
+        let second = app.request_ssh_attach("demo".into());
+        assert!(
+            second.is_empty(),
+            "a double Enter must not spawn a second worker"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("already in progress"))
+        );
+
+        assert!(app.handle_ssh_ready(request, "demo".into(), None));
+        assert!(
+            app.vm.note.is_none(),
+            "a Ready result clears the preparing note"
+        );
+        assert!(
+            !app.request_ssh_attach("demo".into()).is_empty(),
+            "a Ready result releases the guard"
+        );
     }
 
     #[test]

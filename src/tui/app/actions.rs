@@ -217,7 +217,7 @@ impl App {
                 }
                 Vec::new()
             }
-            ActionId::ToggleRaw => self.attach_console_external(),
+            ActionId::ToggleRaw => self.attach_active_vm_ssh(),
             ActionId::InsertMode => {
                 if self.screen == Screen::Project {
                     let effects = self.open_terminal();

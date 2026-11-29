@@ -28,10 +28,12 @@ pub(super) enum ScanMessage {
     SshReady {
         vm: String,
         project: Option<PathBuf>,
+        request: u64,
     },
     SshFailed {
         vm: String,
         error: String,
+        request: u64,
     },
     VmsChanged {
         note: String,
@@ -64,6 +66,12 @@ pub(super) enum ScanMessage {
         report: project::RepoReport,
     },
     CloneFailed(String),
+    /// A snapshot restore finished; the reattached serial console follows.
+    SnapshotRestored {
+        console: Box<dyn TerminalConsole>,
+        snapshot: String,
+    },
+    SnapshotRestoreFailed(String),
     /// Byte progress for an in-flight image download.
     DownloadProgress(crate::vm::images::DownloadProgress),
     /// Live first-boot harness provisioning progress.
@@ -168,17 +176,26 @@ mod tests {
                 report: project::RepoReport::default(),
             },
             ScanMessage::CloneFailed("git clone failed".into()),
+            ScanMessage::SnapshotRestored {
+                console: Box::new(FakeConsole {
+                    project: PathBuf::from("/projects/demo"),
+                }),
+                snapshot: "before-upgrade".into(),
+            },
+            ScanMessage::SnapshotRestoreFailed("missing disk".into()),
             ScanMessage::Error("scan failed".into()),
             ScanMessage::SshReady {
                 vm: "rust".into(),
                 project: None,
+                request: 1,
             },
             ScanMessage::SshFailed {
                 vm: "rust".into(),
                 error: "sshd did not start".into(),
+                request: 1,
             },
         ];
-        assert_eq!(messages.len(), 18);
+        assert_eq!(messages.len(), 20);
 
         if let ScanMessage::Started {
             console,
@@ -212,9 +229,11 @@ mod tests {
             matches!(&messages[12], ScanMessage::ProvisionFailed(_)),
             matches!(&messages[13], ScanMessage::CloneReady { .. }),
             matches!(&messages[14], ScanMessage::CloneFailed(_)),
-            matches!(&messages[15], ScanMessage::Error(_)),
-            matches!(&messages[16], ScanMessage::SshReady { .. }),
-            matches!(&messages[17], ScanMessage::SshFailed { .. }),
+            matches!(&messages[15], ScanMessage::SnapshotRestored { .. }),
+            matches!(&messages[16], ScanMessage::SnapshotRestoreFailed(_)),
+            matches!(&messages[17], ScanMessage::Error(_)),
+            matches!(&messages[18], ScanMessage::SshReady { .. }),
+            matches!(&messages[19], ScanMessage::SshFailed { .. }),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }

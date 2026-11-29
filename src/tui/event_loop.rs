@@ -20,7 +20,7 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::diagnostics::doctor::DoctorReport;
 use crate::tui::App;
-use crate::tui::app::{Effect, PendingAttach, ToastLevel};
+use crate::tui::app::{Effect, ToastLevel};
 use crate::tui::effects::handle_effects;
 use crate::tui::jobs::spawn_apply_vm;
 use crate::tui::messages::ScanMessage;
@@ -97,7 +97,7 @@ pub(super) fn run_loop(
             );
             spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
         }
-        if let Some(attach) = app.pending_attach.take() {
+        if let Some(attach) = app.take_pending_attach() {
             handle_effects(
                 terminal,
                 app,
@@ -139,6 +139,7 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                 let vm = console.vm_name().to_string();
                 let project = console.project().to_path_buf();
                 app.attach_console(console);
+                app.refresh_guest_paths();
                 app.queue_auto_launch(&vm, harness, &project, started);
                 match branch {
                     Some(Ok(branch)) => {
@@ -151,22 +152,32 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                 }
             }
             Ok(ScanMessage::StartFailed(err)) => app.fail_start(err),
-            Ok(ScanMessage::SshReady { vm, project }) => {
+            Ok(ScanMessage::SshReady {
+                vm,
+                project,
+                request,
+            }) => {
                 app.refresh_vms();
-                app.pending_attach = Some(PendingAttach { vm, project });
+                if app.handle_ssh_ready(request, vm, project) {
+                    app.refresh_guest_paths();
+                }
             }
-            Ok(ScanMessage::SshFailed { vm, error }) => {
+            Ok(ScanMessage::SshFailed { vm, error, request }) => {
                 app.refresh_vms();
-                let message = format!("SSH attach to {vm} failed: {error}");
-                app.toast(message.clone(), ToastLevel::Error);
-                app.show_error("SSH attach failed", message);
+                if app.handle_ssh_failed(request, &vm) {
+                    let message = format!("SSH attach to {vm} failed: {error}");
+                    app.toast(message.clone(), ToastLevel::Error);
+                    app.show_error("SSH attach failed", message);
+                }
             }
             Ok(ScanMessage::VmsChanged { note, level }) => {
                 app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, level);
             }
             Ok(ScanMessage::ProjectAssigned { vm, note, first }) => {
                 app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
                 if first {
                     app.pending_apply.remove(&vm);
@@ -178,6 +189,7 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
             Ok(ScanMessage::VmApplied { vm, note }) => {
                 app.pending_apply.remove(&vm);
                 app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
             }
             Ok(ScanMessage::VmStopped { vm, note }) => {
@@ -187,7 +199,18 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                 }
                 app.clear_provision();
                 app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
+            }
+            Ok(ScanMessage::SnapshotRestored { console, snapshot }) => {
+                app.attach_console(console);
+                app.refresh_snapshots();
+                app.refresh_guest_paths();
+                app.toast(format!("restored {snapshot}"), ToastLevel::Info);
+            }
+            Ok(ScanMessage::SnapshotRestoreFailed(err)) => {
+                app.refresh_snapshots();
+                app.toast(format!("restore failed: {err}"), ToastLevel::Error);
             }
             Ok(ScanMessage::Error(err)) => {
                 if app.loading {
@@ -226,9 +249,9 @@ pub(super) fn should_show_doctor(report: &DoctorReport) -> bool {
 mod tests {
     use super::*;
     use crate::config::Harness;
-    use crate::project::{GitSummary, Project};
+    use crate::project::{GitSummary, Project, ProjectEntry, ProjectKind, ProjectRegistry};
     use crate::session::console::TerminalConsole;
-    use crate::tui::app::{ConfirmAction, Modal, Screen, ToastLevel, VmUiState};
+    use crate::tui::app::{ActionId, ConfirmAction, Modal, Screen, ToastLevel, VmUiState};
     use crate::vm::images::DownloadProgress;
     use std::path::{Path, PathBuf};
 
@@ -291,6 +314,45 @@ mod tests {
             path: app.config.projects_root.join("demo"),
             git: GitSummary::default(),
             last_opened: None,
+        }
+    }
+
+    /// Register `name` under `projects_root` and assign it to VM `rust`.
+    fn assigned_project(app: &App, name: &str) -> PathBuf {
+        let path = app.config.projects_root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let mut registry = ProjectRegistry::load(&app.config.state_dir).unwrap();
+        registry
+            .upsert(ProjectEntry {
+                name: name.into(),
+                path: canonical.clone(),
+                vm: None,
+                read_only: false,
+                kind: ProjectKind::External,
+                parent: None,
+                managed: false,
+                hidden: false,
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        registry.assign(name, "rust", false).unwrap();
+        canonical
+    }
+
+    fn ssh_request(effects: &[Effect]) -> u64 {
+        match effects {
+            [
+                Effect::AttachSsh {
+                    vm,
+                    project: _,
+                    request,
+                },
+            ] => {
+                assert_eq!(vm, "rust");
+                *request
+            }
+            other => panic!("expected AttachSsh, got {other:?}"),
         }
     }
 
@@ -536,30 +598,44 @@ mod tests {
     fn drain_scan_queues_the_ssh_attach_only_after_readiness() {
         let (_dir, mut app) = test_app();
         let (tx, rx) = mpsc::channel();
+        let project = assigned_project(&app, "demo");
+        app.refresh_project_entries();
+        app.open_project = Some(project.clone());
+        app.screen = Screen::Project;
+        app.focus = crate::tui::app::Focus::Vm;
 
+        let request = ssh_request(&app.handle_action(ActionId::StartVm));
         tx.send(ScanMessage::SshReady {
             vm: "rust".into(),
-            project: Some(PathBuf::from("/projects/q3link")),
+            project: Some(project.clone()),
+            request,
         })
         .unwrap();
         drain_scan(&mut app, &rx);
-        assert_eq!(
-            app.pending_attach.as_ref().map(|attach| attach.vm.as_str()),
-            Some("rust")
-        );
-        assert_eq!(
-            app.pending_attach
-                .as_ref()
-                .and_then(|attach| attach.project.as_deref()),
-            Some(Path::new("/projects/q3link"))
+        let attach = app
+            .take_pending_attach()
+            .expect("a matching ready attach is queued");
+        assert_eq!(attach.vm, "rust");
+        assert_eq!(attach.project.as_deref(), Some(project.as_path()));
+        assert_eq!(attach.request, request);
+        assert!(
+            app.pending_attach.is_none(),
+            "consuming the attach clears the queue"
         );
 
+        let request = ssh_request(&app.handle_action(ActionId::StartVm));
         tx.send(ScanMessage::SshFailed {
             vm: "rust".into(),
             error: "sshd did not start".into(),
+            request,
         })
         .unwrap();
         drain_scan(&mut app, &rx);
+        assert!(
+            app.pending_attach.is_none(),
+            "a failure must clear the queued attach"
+        );
+        assert!(app.vm.note.is_none(), "a failure clears the preparing note");
         assert_eq!(
             toast(&app),
             (
@@ -574,6 +650,86 @@ mod tests {
             }
             other => panic!("expected the SSH error modal, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn drain_scan_ignores_a_superseded_ssh_result() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let project = assigned_project(&app, "demo");
+        app.refresh_project_entries();
+        app.open_project = Some(project.clone());
+        app.screen = Screen::Project;
+        app.focus = crate::tui::app::Focus::Vm;
+
+        let stale = ssh_request(&app.handle_action(ActionId::StartVm));
+        // Finish the first request, then start a newer one for the same target.
+        assert!(app.handle_ssh_failed(stale, "rust"));
+        let current = ssh_request(&app.handle_action(ActionId::StartVm));
+        assert_ne!(stale, current);
+
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(project.clone()),
+            request: stale,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        assert!(
+            app.pending_attach.is_none(),
+            "a stale worker must not queue an attach"
+        );
+
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(project),
+            request: current,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        assert_eq!(
+            app.pending_attach.as_ref().map(|attach| attach.request),
+            Some(current),
+            "the matching worker still queues its attach"
+        );
+    }
+
+    #[test]
+    fn a_queued_attach_is_dropped_when_the_target_changed() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let project = assigned_project(&app, "demo");
+        app.refresh_project_entries();
+        app.open_project = Some(project.clone());
+        app.screen = Screen::Project;
+        app.focus = crate::tui::app::Focus::Vm;
+
+        let request = ssh_request(&app.handle_action(ActionId::StartVm));
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(project),
+            request,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+
+        // The user moves to another project before the event loop attaches.
+        let other = assigned_project(&app, "other");
+        app.open_project = Some(other);
+        app.refresh_project_entries();
+
+        assert!(
+            app.take_pending_attach().is_none(),
+            "an attach for the old project must not run"
+        );
+        assert!(app.pending_attach.is_none());
+        assert!(
+            app.vm
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("target changed")),
+            "the drop is explained to the user"
+        );
     }
 
     #[test]
