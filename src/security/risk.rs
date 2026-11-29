@@ -369,6 +369,8 @@ mod tests {
             "rm -rf ~/projects",
             "rm -rf /*",
             "rm -rf /projects/parser/.",
+            "rm -rf /projects/parser/../*",
+            "rm -rf /projects/../projects",
         ] {
             assert!(
                 detect_workspace_risk_with_policy(command, &policy()).is_some(),
