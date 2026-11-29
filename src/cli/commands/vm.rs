@@ -738,6 +738,13 @@ pub(crate) fn guest_cwd_command(guest_path: &str, command: Option<&str>) -> Stri
 /// How long `hegn open`/`hegn vm shell` wait for a booted guest to accept SSH.
 pub(crate) const SSH_READY_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Directory a serial console starts in.
+///
+/// The guest login snippet enters the primary member, which is a project view
+/// meant for SSH logins. A serial console is the boot and recovery channel, so
+/// `attach --serial` types an explicit `cd` to the filesystem root here.
+pub(crate) const SERIAL_CONSOLE_CWD: &str = "/";
+
 /// Transport chosen by the `--serial` flag. SSH is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransportChoice {

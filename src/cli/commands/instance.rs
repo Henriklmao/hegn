@@ -18,9 +18,9 @@ use crate::vm::registry::VmRegistry;
 
 use super::config::run_editor;
 use super::vm::{
-    SSH_READY_TIMEOUT, TransportChoice, guest_cwd_command, guest_path_for, only_running_vm,
-    primary_guest_path, resolve_project_entry, run_ssh_session, running_session, ssh_ready_context,
-    ssh_session_command, ssh_target, vm_for_entry, wait_for_provision,
+    SERIAL_CONSOLE_CWD, SSH_READY_TIMEOUT, TransportChoice, guest_cwd_command, guest_path_for,
+    only_running_vm, primary_guest_path, resolve_project_entry, run_ssh_session, running_session,
+    ssh_ready_context, ssh_session_command, ssh_target, vm_for_entry, wait_for_provision,
 };
 use crate::cli::args::LegacyMappingCommands;
 
@@ -179,12 +179,12 @@ pub(crate) fn attach(
     }
     match transport {
         TransportChoice::Serial => {
+            // The guest login snippet enters the primary member, which is a
+            // project view. A serial console is the boot and recovery channel
+            // instead, so it lands at the filesystem root.
+            let typed = guest_cwd_command(SERIAL_CONSOLE_CWD, None);
             let console = manager.attach_console()?;
-            crate::session::console::run_interactive_with_command(
-                console,
-                !no_bar,
-                command.as_deref(),
-            )?;
+            crate::session::console::run_interactive_with_command(console, !no_bar, Some(&typed))?;
             Ok(0)
         }
         TransportChoice::Ssh => {
@@ -419,6 +419,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no running VM"), "{err}");
+    }
+
+    #[test]
+    fn serial_attach_lands_at_the_filesystem_root() {
+        assert_eq!(guest_cwd_command(SERIAL_CONSOLE_CWD, None), "cd /");
     }
 
     #[test]
