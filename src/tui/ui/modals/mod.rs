@@ -132,9 +132,9 @@ mod tests {
 
         let engine = SecurityEngine::default();
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/demo".into(),
             project: PathBuf::from("/projects/demo"),
-            inspection: engine.inspect("rm -rf /workspace", None),
+            inspection: engine.inspect("rm -rf /projects/demo", None),
             error: None,
             scroll: 0,
         }));

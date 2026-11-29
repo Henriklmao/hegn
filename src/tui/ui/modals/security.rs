@@ -124,7 +124,7 @@ pub(crate) fn render_security(
 
 #[cfg(test)]
 mod tests {
-    use crate::security::{Decision, Finding, Inspection, SecurityEngine, Severity};
+    use crate::security::{Decision, Finding, Inspection, Severity};
     use crate::tui::app::{Modal, SecurityPrompt};
     use crate::tui::ui::test_support::*;
     use std::path::PathBuf;
@@ -132,18 +132,28 @@ mod tests {
     #[test]
     fn security_modal_renders_findings() {
         let (_dir, mut app) = app();
-        let engine = SecurityEngine::default();
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/parser".into(),
             project: PathBuf::from("/projects/demo"),
-            inspection: engine.inspect("rm -rf /workspace", None),
+            inspection: Inspection {
+                decision: Decision::Block,
+                findings: vec![Finding {
+                    rule: "workspace_destructive".into(),
+                    severity: Severity::High,
+                    title: "recursive delete of the workspace".into(),
+                    description: "Deleting a workspace project destroys every uncommitted change."
+                        .into(),
+                }],
+                destructive: true,
+                suggest_checkpoint: true,
+            },
             error: None,
             scroll: 0,
         }));
         let (text, _) = render(&app);
         assert!(text.contains("security alert"));
         assert!(text.contains("BLOCKED"));
-        assert!(text.contains("rm -rf /workspace"));
+        assert!(text.contains("rm -rf /projects/parser"));
         assert!(text.contains("workspace"));
     }
 

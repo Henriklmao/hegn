@@ -524,7 +524,7 @@ mod tests {
         let log = ConsoleLog::default();
         app.attach_console(log.console("/projects/demo"));
         app.terminal_mode = TerminalMode::Insert;
-        app.input = "rm -rf /workspace".into();
+        app.input = "rm -rf /projects/parser".into();
 
         app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
 
@@ -556,15 +556,26 @@ mod tests {
     #[test]
     fn destructive_submit_opens_security_modal() {
         let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "rust",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        assign_fake_project(&mut app, &project, "rust");
+        app.attached_vm = Some("rust".into());
         app.screen = Screen::Project;
         app.handle_key(key(KeyCode::Char('a')));
-        for c in "rm -rf /workspace".chars() {
+        for c in "rm -rf /projects/demo".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
         app.handle_key(key(KeyCode::Enter));
         match &app.modal {
             Some(Modal::Security(prompt)) => {
-                assert_eq!(prompt.command, "rm -rf /workspace");
+                assert_eq!(prompt.command, "rm -rf /projects/demo");
                 assert!(prompt.inspection.destructive);
             }
             other => panic!("expected security modal, got {other:?}"),
