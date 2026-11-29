@@ -163,16 +163,7 @@ impl Config {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("failed to read config {}", path.display()))?;
             let (config, migrated) = Self::parse_with_migration(&path, &raw)?;
-            for key in deprecated_keys(&raw) {
-                if migrated && key == "guest_mount" {
-                    continue;
-                }
-                let replacement = self::deprecated::replacement(key);
-                eprintln!("warning: config key `{key}` is deprecated; use `{replacement}` instead");
-            }
-            if migrated {
-                eprintln!("{GUEST_MOUNT_MIGRATION_WARNING}");
-            }
+            Self::warn_deprecated_keys(&raw, migrated);
             config
         } else {
             Self::default()
@@ -183,14 +174,30 @@ impl Config {
     }
 
     /// Parse a configuration file without applying environment overrides.
+    ///
+    /// Like [`Self::load`], a migrated `guest_mount` and other deprecated keys
+    /// are reported on stderr.
     pub fn load_from(path: &Path) -> Result<Self> {
         let raw = fs::read_to_string(path)
             .with_context(|| format!("failed to read config {}", path.display()))?;
-        Self::parse_at(path, &raw)
+        let (config, migrated) = Self::parse_with_migration(path, &raw)?;
+        Self::warn_deprecated_keys(&raw, migrated);
+        Ok(config)
     }
 
-    fn parse_at(path: &Path, raw: &str) -> Result<Self> {
-        Ok(Self::parse_with_migration(path, raw)?.0)
+    /// Report deprecated keys once per load, skipping the migrated
+    /// `guest_mount` because the migration warning covers it.
+    fn warn_deprecated_keys(raw: &str, migrated: bool) {
+        for key in deprecated_keys(raw) {
+            if migrated && key == "guest_mount" {
+                continue;
+            }
+            let replacement = self::deprecated::replacement(key);
+            eprintln!("warning: config key `{key}` is deprecated; use `{replacement}` instead");
+        }
+        if migrated {
+            eprintln!("{GUEST_MOUNT_MIGRATION_WARNING}");
+        }
     }
 
     /// Parse `raw` and migrate the legacy `guest_mount = "/workspace"` value.
