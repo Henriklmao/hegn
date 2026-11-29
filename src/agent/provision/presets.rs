@@ -12,6 +12,19 @@ use crate::agent::profile::ProfileStore;
 use crate::config::{Config, Harness, presets, safe_package_name};
 use crate::vm::config::VmConfig;
 
+/// Version of the fingerprint input and of the guest marker layout.
+///
+/// The digests below are stored inside the guest, so changing what the
+/// generated script depends on would otherwise leave existing VMs silently on a
+/// stale package set or toolchain. Bump this constant whenever the hashed input
+/// or the meaning of a marker changes: the new digest then makes every existing
+/// VM re-run the provisioner exactly once.
+pub const PROVISION_STATE_VERSION: u32 = 2;
+
+/// Domain separator, so a provisioning digest cannot collide with a hash from
+/// another part of hegn.
+const FINGERPRINT_DOMAIN: &str = "hegn-provision-state";
+
 /// Stages emitted by the guest provisioner, in execution order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
@@ -152,30 +165,83 @@ impl ProvisionPlan {
         "/var/lib/hegn/provisioned"
     }
 
-    /// Marker for the exact package set, so adding a profile package later
-    /// installs it without re-running the harness installer.
+    /// Marker for the exact provision fingerprint, so adding a profile package
+    /// later installs it without re-running the harness installer.
     pub fn package_marker() -> &'static str {
         "/var/lib/hegn/provisioned-packages"
     }
 
-    /// Marker for the effective toolchain config list.
+    /// Marker for [`ProvisionPlan::profile_hash`], the toolchain stage.
+    ///
+    /// The guest compares this digest before running the toolchain commands: a
+    /// package-only change leaves the toolchains provably unchanged, so the
+    /// guest prints `hegn: toolchain configs unchanged` instead of downloading
+    /// rustup/uv/npm again. The marker is written again after every toolchain
+    /// run so it always describes the installed state.
     pub fn profile_marker() -> &'static str {
         "/var/lib/hegn/provisioned-profiles"
     }
 
-    /// Stable digest of the apt package list and the config slugs.
+    /// Fingerprint of everything the generated script depends on.
+    ///
+    /// This is the value stored in [`Self::package_marker`]. It covers the apt
+    /// package set, the profile slugs, the toolchain and harness command bodies
+    /// plus [`PROVISION_STATE_VERSION`], so any upgrade that would generate a
+    /// different script also re-runs the provisioner.
     pub fn package_hash(&self) -> String {
-        use sha2::{Digest, Sha256};
         let mut packages = self.packages.clone();
         packages.sort();
         let mut profiles = self.profiles.clone();
         profiles.sort();
-        let mut hasher = Sha256::new();
-        hasher.update(packages.join("\n").as_bytes());
-        hasher.update(b"\0");
-        hasher.update(profiles.join("\n").as_bytes());
-        hex::encode(&hasher.finalize()[..8])
+        fingerprint(&[
+            ("packages", &packages),
+            ("profiles", &profiles),
+            ("toolchain-commands", &self.toolchain_commands),
+            ("harness-commands", &self.commands),
+            ("harness", &[self.harness.slug().to_string()]),
+            ("needs-node", &[self.needs_node.to_string()]),
+        ])
     }
+
+    /// Fingerprint of the toolchain stage alone, stored in
+    /// [`Self::profile_marker`].
+    ///
+    /// It deliberately excludes the apt package list: a package-only change
+    /// must not re-download the toolchains, while a changed profile slug or
+    /// toolchain command body must.
+    pub fn profile_hash(&self) -> String {
+        let mut profiles = self.profiles.clone();
+        profiles.sort();
+        fingerprint(&[
+            ("profiles", &profiles),
+            ("toolchain-commands", &self.toolchain_commands),
+        ])
+    }
+}
+
+/// Hash named input sections into a short, stable digest.
+///
+/// Every label and every value is terminated by a NUL byte, which validated
+/// package names and profile slugs can never contain, so no two distinct inputs
+/// can produce the same byte stream.
+fn fingerprint(sections: &[(&str, &[String])]) -> String {
+    fingerprint_with_version(PROVISION_STATE_VERSION, sections)
+}
+
+fn fingerprint_with_version(version: u32, sections: &[(&str, &[String])]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(FINGERPRINT_DOMAIN.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(version.to_string().as_bytes());
+    hasher.update(b"\0");
+    for (label, values) in sections {
+        hasher.update(label.as_bytes());
+        hasher.update(b"=");
+        hasher.update(values.join("\0").as_bytes());
+        hasher.update(b"\0");
+    }
+    hex::encode(&hasher.finalize()[..8])
 }
 
 fn harness_packages(harness: Harness) -> Vec<String> {
@@ -304,6 +370,69 @@ mod tests {
             a.package_hash(),
             reordered.package_hash(),
             "the package set is hashed independent of its order"
+        );
+    }
+
+    #[test]
+    fn profile_slugs_are_hashed_independent_of_their_order() {
+        let mut a = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        a.profiles = vec!["rust".into(), "python".into()];
+        let mut b = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        b.profiles = vec!["python".into(), "rust".into()];
+        assert_eq!(a.package_hash(), b.package_hash());
+        assert_eq!(a.profile_hash(), b.profile_hash());
+    }
+
+    #[test]
+    fn toolchain_command_bodies_change_both_fingerprints() {
+        let mut plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        plan.profiles = vec!["rust".into()];
+        plan.toolchain_commands = vec!["echo old-toolchain".into()];
+        let package_hash = plan.package_hash();
+        let profile_hash = plan.profile_hash();
+
+        // Same slug, same package set, only the command body changed. Reusing
+        // the old fingerprint would leave the guest on the old toolchain.
+        plan.toolchain_commands = vec!["echo new-toolchain".into()];
+        assert_ne!(package_hash, plan.package_hash());
+        assert_ne!(profile_hash, plan.profile_hash());
+    }
+
+    #[test]
+    fn harness_command_bodies_change_the_provision_fingerprint() {
+        let mut plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        plan.commands = vec!["npm install -g opencode-ai@1.0.0".into()];
+        let before = plan.package_hash();
+        plan.commands = vec!["npm install -g opencode-ai@2.0.0".into()];
+        assert_ne!(before, plan.package_hash());
+    }
+
+    #[test]
+    fn package_only_changes_keep_the_profile_hash() {
+        let base = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let extra = ProvisionPlan::new(Harness::Opencode, &["tmux".into()]).unwrap();
+        assert_ne!(base.package_hash(), extra.package_hash());
+        assert_eq!(
+            base.profile_hash(),
+            extra.profile_hash(),
+            "the toolchain stage is unchanged when only the packages changed"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let rust = ProvisionPlan::for_vm(&config, &vm(&["rust"])).unwrap();
+        let rust_python = ProvisionPlan::for_vm(&config, &vm(&["rust", "python"])).unwrap();
+        assert_ne!(rust.profile_hash(), rust_python.profile_hash());
+    }
+
+    #[test]
+    fn a_state_version_bump_invalidates_every_fingerprint() {
+        let packages = vec!["git".to_string()];
+        let sections: &[(&str, &[String])] = &[("packages", &packages)];
+        assert_ne!(
+            fingerprint_with_version(PROVISION_STATE_VERSION, sections),
+            fingerprint_with_version(PROVISION_STATE_VERSION - 1, sections),
+            "bumping PROVISION_STATE_VERSION must change every digest so existing VMs re-provision"
         );
     }
 
