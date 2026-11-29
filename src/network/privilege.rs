@@ -47,14 +47,26 @@ fn helpers_from(pkexec: bool, sudo: bool) -> Vec<(&'static str, bool)> {
 }
 
 /// Arguments for the re-executed privileged setup.
-fn escalation_args(exe: &std::path::Path, user: &str, persist: bool) -> Vec<OsString> {
-    let mut args = vec![
-        exe.to_path_buf().into_os_string(),
-        "network".into(),
-        "setup".into(),
-        "--user".into(),
-        user.into(),
-    ];
+///
+/// `config` pins the configuration this process loaded, so the root run cannot
+/// silently fall back to the root account's config (sudo resets `HOME`).
+fn escalation_args(
+    exe: &std::path::Path,
+    user: &str,
+    persist: bool,
+    config: Option<&std::path::Path>,
+) -> Vec<OsString> {
+    let mut args = vec![exe.to_path_buf().into_os_string()];
+    if let Some(config) = config {
+        args.push("--config".into());
+        args.push(config.to_path_buf().into_os_string());
+    }
+    args.extend([
+        OsString::from("network"),
+        OsString::from("setup"),
+        OsString::from("--user"),
+        OsString::from(user),
+    ]);
     if persist {
         args.push("--persist".into());
     }
@@ -88,12 +100,18 @@ pub fn setup_with_privilege_and_persist(
         return Ok(());
     }
     let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let config = Config::config_path();
+    let config = config.is_file().then_some(config);
+    let config_flag = config
+        .as_ref()
+        .map(|path| format!(" --config {}", path.display()))
+        .unwrap_or_default();
     let helpers = privilege_helpers();
     let persist_flag = if persist { " --persist" } else { "" };
     if helpers.is_empty() {
         bail!(
             "guarded networking needs root, but neither pkexec nor sudo is installed; run `sudo \
-             hegn network setup --user {user}{persist_flag}` manually"
+             hegn{config_flag} network setup --user {user}{persist_flag}` manually"
         );
     }
     let mut failures = Vec::new();
@@ -107,7 +125,7 @@ pub fn setup_with_privilege_and_persist(
         if prefix {
             args.push("--".into());
         }
-        args.extend(escalation_args(&exe, user, persist));
+        args.extend(escalation_args(&exe, user, persist, config.as_deref()));
         // The prompt happens inside the helper. Echo the exact command first
         // so the user can inspect what will run as root before approving it.
         eprintln!(
@@ -127,7 +145,7 @@ pub fn setup_with_privilege_and_persist(
         }
     }
     bail!(
-        "{}; run `sudo hegn network setup --user {user}{persist_flag}` manually",
+        "{}; run `sudo hegn{config_flag} network setup --user {user}{persist_flag}` manually",
         failures.join("; ")
     )
 }
@@ -642,10 +660,10 @@ mod tests {
     }
 
     #[test]
-    fn escalation_args_carry_the_persist_flag() {
+    fn escalation_args_carry_the_persist_flag_and_the_loaded_config() {
         let exe = std::path::Path::new("/usr/bin/hegn");
         assert_eq!(
-            escalation_args(exe, "alice", false),
+            escalation_args(exe, "alice", false, None),
             vec![
                 OsString::from("/usr/bin/hegn"),
                 OsString::from("network"),
@@ -655,9 +673,27 @@ mod tests {
             ]
         );
         assert_eq!(
-            escalation_args(exe, "alice", true),
+            escalation_args(exe, "alice", true, None),
             vec![
                 OsString::from("/usr/bin/hegn"),
+                OsString::from("network"),
+                OsString::from("setup"),
+                OsString::from("--user"),
+                OsString::from("alice"),
+                OsString::from("--persist"),
+            ]
+        );
+        assert_eq!(
+            escalation_args(
+                exe,
+                "alice",
+                true,
+                Some(std::path::Path::new("/home/alice/.config/hegn/config.toml"))
+            ),
+            vec![
+                OsString::from("/usr/bin/hegn"),
+                OsString::from("--config"),
+                OsString::from("/home/alice/.config/hegn/config.toml"),
                 OsString::from("network"),
                 OsString::from("setup"),
                 OsString::from("--user"),
