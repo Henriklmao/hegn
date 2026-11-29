@@ -27,8 +27,9 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Increment when the seed's user-data changes so existing VMs re-run
 /// cloud-init on their next boot. Version 13 added the per-VM SSH user, the
-/// authorized key, host-key rotation and the guest identity files.
-pub const SEED_VERSION: u32 = 13;
+/// authorized key, host-key rotation and the guest identity files. Version 14
+/// dropped the `/workspace` symlink and changed the login-shell fallback.
+pub const SEED_VERSION: u32 = 14;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -448,8 +449,16 @@ mod tests {
             "{user_data}"
         );
         assert!(
-            user_data.contains("ln -sfn '/projects/parser' '/workspace'"),
-            "{user_data}"
+            user_data.contains("  - if [ -L /workspace ]; then rm -f /workspace; fi\n"),
+            "the legacy symlink cleanup must be in runcmd: {user_data}"
+        );
+        assert!(
+            !user_data.contains("ln -sfn"),
+            "the seed must not create a /workspace symlink: {user_data}"
+        );
+        assert!(
+            !user_data.contains("      directory = /workspace\n"),
+            "safe.directory must not list /workspace: {user_data}"
         );
         assert!(
             user_data.contains("directory = /projects/parser"),
@@ -459,7 +468,6 @@ mod tests {
             user_data.contains("directory = /projects/cli"),
             "{user_data}"
         );
-        assert!(user_data.contains("directory = /workspace"), "{user_data}");
         assert!(user_data.contains("hegn-health v3"), "{user_data}");
         assert!(
             user_data.contains("mounts=$mounts_ok/$mounts_total"),
@@ -547,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn login_shell_starts_in_the_primary_workspace() {
+    fn login_shell_enters_the_primary_project_only_from_home() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
@@ -569,7 +577,17 @@ mod tests {
             user_data.contains("  - path: /etc/profile.d/hegn-workspace.sh"),
             "{user_data}"
         );
-        assert!(user_data.contains("cd '/workspace'"), "{user_data}");
+        assert!(
+            user_data.contains("if [ \"$PWD\" = \"$HOME\" ] && [ -d '/projects/parser' ]; then"),
+            "{user_data}"
+        );
+        assert!(user_data.contains("cd '/projects/parser'"), "{user_data}");
+        assert!(!user_data.contains("cd '/workspace'"), "{user_data}");
+        assert_eq!(
+            user_data.matches("/workspace").count(),
+            2,
+            "only the guarded cleanup line may mention /workspace: {user_data}"
+        );
     }
 
     #[test]
@@ -860,7 +878,7 @@ mod tests {
                 "{bad:?}"
             );
         }
-        for bad in ["/work space", "/workspace;reboot", "/workspace/../etc"] {
+        for bad in ["/work space", "/data;reboot", "/data/../etc"] {
             let mounts = vec![MountSpec {
                 tag: "hegn-prj-0".into(),
                 guest_path: bad.into(),
@@ -981,7 +999,7 @@ mod tests {
 
     #[test]
     fn safe_mounts_reject_metacharacters_and_relative_paths() {
-        for good in ["/workspace", "/home/user/.config", "/a", "/opt/x-y_z"] {
+        for good in ["/data", "/home/user/.config", "/a", "/opt/x-y_z"] {
             assert!(safe_mount(good), "{good:?} must be a safe mount");
         }
         for bad in [
@@ -989,11 +1007,11 @@ mod tests {
             "/",
             "/..",
             "/.",
-            "/workspace/",
-            "/workspace//etc",
-            "/workspace/..",
-            "/workspace/../etc",
-            "/workspace/.",
+            "/data/",
+            "/data//etc",
+            "/data/..",
+            "/data/../etc",
+            "/data/.",
             "relative/path",
             "~/.config",
             "/work space",
