@@ -272,7 +272,93 @@ impl BootPlan {
     }
 }
 
+/// Guest path a read-only attach enters, plus the members it had to skip.
+///
+/// `attach` only types a `cd` into an already running guest: it never builds a
+/// device tree, so a member whose host directory disappeared must not fail the
+/// command the way it fails a boot. [`BootPlan::build`] stays strict for
+/// create, start and apply.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachMembership {
+    /// Guest path of the recorded primary when its host path exists, else the
+    /// first present member. `None` when no exported member is present.
+    pub guest_path: Option<String>,
+    /// Members dropped because their host path no longer exists, in boot order.
+    pub skipped: Vec<SkippedMember>,
+}
+
+/// One member skipped by the lenient attach resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedMember {
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl SkippedMember {
+    /// The single stderr line `attach` prints for this member.
+    pub fn warning(&self) -> String {
+        format!(
+            "hegn: skipping member '{}': host path {} is gone",
+            self.name,
+            self.path.display()
+        )
+    }
+}
+
+/// Resolve the member a read-only attach should enter, tolerating gone paths.
+///
+/// Slugs are still assigned over the full exported membership (missing members
+/// included) so a present member keeps the guest path it was actually mounted
+/// at even when a sibling vanished. The recorded primary wins while it is
+/// present; otherwise the first present member in boot order is used.
+pub fn attach_membership(
+    config: &Config,
+    vm: &VmConfig,
+    registry: &ProjectRegistry,
+) -> Result<AttachMembership> {
+    let mut members = registry.exported_members(&vm.name);
+    members.sort_by(|a, b| a.path.cmp(&b.path));
+    let slugs = unique_slugs(members.iter().map(|entry| entry.name.as_str()));
+    let mut skipped = Vec::new();
+    let mut present: Vec<(&str, String)> = Vec::new();
+    for (entry, slug) in members.iter().zip(slugs) {
+        if !entry.path.is_dir() {
+            skipped.push(SkippedMember {
+                name: entry.name.clone(),
+                path: entry.path.clone(),
+            });
+            continue;
+        }
+        let guest_path = format!("{}/{slug}", config.guest_projects_base);
+        if !cloud_init::safe_mount(&guest_path) {
+            bail!(
+                "unsafe guest mount path for project '{}': {guest_path}",
+                entry.name
+            );
+        }
+        present.push((entry.name.as_str(), guest_path));
+    }
+    let guest_path = vm
+        .primary
+        .as_deref()
+        .and_then(|name| present.iter().find(|(member, _)| *member == name))
+        .or_else(|| present.first())
+        .map(|(_, guest_path)| guest_path.clone());
+    Ok(AttachMembership {
+        guest_path,
+        skipped,
+    })
+}
+
 impl VmManager {
+    /// Resolve the guest path a read-only attach should enter.
+    ///
+    /// See [`attach_membership`]: missing host paths are skipped instead of
+    /// failing the command.
+    pub fn attach_membership(&self) -> Result<AttachMembership> {
+        attach_membership(&self.config, &self.vm, &self.registry)
+    }
+
     /// Derive the guest workspace roots for this VM.
     ///
     /// Prefers the membership record written by the running boot, because that
@@ -559,6 +645,127 @@ mod tests {
             BootPlan::build(&config, &vm, &store, &registry, &paths).unwrap_err()
         );
         assert!(err.contains("does not exist"), "{err}");
+    }
+
+    #[test]
+    fn attach_uses_the_recorded_primary_while_it_is_present() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = vm_store(&config, "rust");
+        let registry = registry_with(
+            &config,
+            &[
+                ("alpha", "projects/a"),
+                ("beta", "projects/b"),
+                ("gamma", "projects/c"),
+            ],
+        );
+        let mut vm = store.load("rust").unwrap();
+        vm.primary = Some("beta".into());
+
+        let membership = attach_membership(&config, &vm, &registry).unwrap();
+        assert_eq!(membership.guest_path.as_deref(), Some("/projects/beta"));
+        assert!(membership.skipped.is_empty());
+    }
+
+    #[test]
+    fn attach_skips_a_gone_primary_and_falls_back_to_a_present_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = vm_store(&config, "rust");
+        let registry = registry_with(
+            &config,
+            &[
+                ("alpha", "projects/a"),
+                ("beta", "projects/b"),
+                ("gamma", "projects/c"),
+            ],
+        );
+        let mut vm = store.load("rust").unwrap();
+        vm.primary = Some("beta".into());
+        fs::remove_dir_all(config.projects_root.join("projects/b")).unwrap();
+
+        let membership = attach_membership(&config, &vm, &registry).unwrap();
+        assert_eq!(membership.guest_path.as_deref(), Some("/projects/alpha"));
+        assert_eq!(membership.skipped.len(), 1);
+        assert_eq!(membership.skipped[0].name, "beta");
+        assert_eq!(
+            membership.skipped[0].warning(),
+            format!(
+                "hegn: skipping member 'beta': host path {} is gone",
+                config.projects_root.join("projects/b").display()
+            )
+        );
+    }
+
+    #[test]
+    fn attach_without_any_present_member_has_no_guest_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = vm_store(&config, "rust");
+        let registry = registry_with(
+            &config,
+            &[
+                ("alpha", "projects/a"),
+                ("beta", "projects/b"),
+                ("gamma", "projects/c"),
+            ],
+        );
+        let mut vm = store.load("rust").unwrap();
+        vm.primary = Some("beta".into());
+        for relative in ["projects/a", "projects/b", "projects/c"] {
+            fs::remove_dir_all(config.projects_root.join(relative)).unwrap();
+        }
+
+        let membership = attach_membership(&config, &vm, &registry).unwrap();
+        assert_eq!(membership.guest_path, None);
+        assert_eq!(
+            membership
+                .skipped
+                .iter()
+                .map(|member| member.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["alpha", "beta", "gamma"]
+        );
+        assert!(
+            membership
+                .skipped
+                .iter()
+                .all(|member| member.warning().starts_with("hegn: skipping member '"))
+        );
+    }
+
+    #[test]
+    fn the_strict_plan_still_rejects_a_gone_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let store = vm_store(&config, "rust");
+        let registry = registry_with(
+            &config,
+            &[
+                ("alpha", "projects/a"),
+                ("beta", "projects/b"),
+                ("gamma", "projects/c"),
+            ],
+        );
+        let mut vm = store.load("rust").unwrap();
+        vm.primary = Some("beta".into());
+        fs::remove_dir_all(config.projects_root.join("projects/b")).unwrap();
+
+        let paths = VmPaths::from_vm(&config, &vm);
+        let err = format!(
+            "{:#}",
+            BootPlan::build(&config, &vm, &store, &registry, &paths).unwrap_err()
+        );
+        assert!(err.contains("'beta'"), "{err}");
+        assert!(err.contains("does not exist"), "{err}");
+        // The lenient attach resolution still reaches the same VM.
+        assert!(
+            attach_membership(&config, &vm, &registry)
+                .unwrap()
+                .guest_path
+                .is_some()
+        );
     }
 
     #[test]
