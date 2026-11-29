@@ -84,14 +84,15 @@ guarded data network. The first-boot provisioner waits for DNS and retries
 
 ## One-time setup
 
-The network needs root rights once:
+The network needs root rights. Run the setup once with `--persist` so it is also
+reapplied on every boot:
 
 ```bash
-sudo hegn network setup --user "$USER"   # 16 data + 16 control TAPs, nftables, marker
-hegn network status                      # marker, taps and reservations
-hegn network setup --dry-run --user "$USER"  # inspect the exact script first
-sudo hegn network reload                 # rules only; TAPs stay up
-sudo hegn network teardown               # remove both TAP families and the rules
+sudo hegn network setup --user "$USER" --persist  # TAPs, nftables, marker, boot unit
+hegn network status                               # marker, taps, reservations, boot unit
+hegn network setup --dry-run --user "$USER"       # inspect the exact script first
+sudo hegn network reload                          # rules only; TAPs stay up
+sudo hegn network teardown                        # remove TAPs, rules, marker and boot unit
 ```
 
 The setup creates both TAP families: `hegn0`–`hegn15` for guarded data and
@@ -100,12 +101,36 @@ version 3**. Re-run the setup after upgrading from a version with an older
 marker; an old receipt cannot vouch for the control TAPs or the new nftables
 rules.
 
+`--persist` additionally writes and enables
+`/etc/systemd/system/hegn-network.service`. The unit is a root-run, one-shot
+service in `multi-user.target` that repeats the same setup at boot, so the TAPs,
+nftables table and marker are recreated without a password prompt. Nothing is
+made persistent: `/run` is volatile, TAP devices disappear on reboot and hegn
+never saves nftables rules. The unit simply runs the fail-closed setup again.
+
+The unit pins the hegn executable and, when it exists, the config file that the
+installing `hegn` process loaded. Pass the same `--config` (or set `HEGN_CONFIG`)
+that you use for normal runs. If the executable moves, or you change the config
+path, rerun `sudo hegn network setup --user "$USER" --persist` to refresh the
+unit. Check it with:
+
+```bash
+systemctl status hegn-network.service
+journalctl -u hegn-network.service   # errors from the last boot
+```
+
+`hegn network status` prints a `boot service` line and warns when the guard is
+ready but would not survive a reboot. Adding persistence later does not require
+tearing the guard down; run the setup again with `--persist`.
+
 `network = "off"` needs this setup too, because every VM still gets a control
 TAP for SSH. A host without the marker cannot start any VM.
 
 `hegn doctor --fix` runs the setup for you and asks for `pkexec` when it is
 installed, otherwise `sudo`. It prints the exact command before the password
-prompt, so you can read it first.
+prompt, so you can read it first. The doctor and TUI setup also install the boot
+service when they configure the network. `hegn network teardown` disables and
+removes the unit first, so a torn-down guard is not resurrected at boot.
 
 `hegn vm start` is fail-closed. It refuses to boot unless
 `/run/hegn/network.json` exists, was written by root and carries the current
@@ -217,7 +242,7 @@ chain, so the host firewall drops traffic that hegn had already allowed.
 Run the setup again. It is safe to repeat:
 
 ```bash
-sudo hegn network setup --user "$USER"
+sudo hegn network setup --user "$USER" --persist
 hegn doctor            # network guard + guest health from the newest serial logs
 ```
 
@@ -238,7 +263,7 @@ The kernel log shows which rule dropped a packet:
    control TAPs and the control nftables rules. Fix what it names.
 2. `hegn network status` shows the setup marker and the data TAPs; a root-run
    `hegn doctor` checks the control TAPs. If the marker is older than version 3,
-   run `sudo hegn network setup --user "$USER"`.
+   run `sudo hegn network setup --user "$USER" --persist`.
 3. `Connection refused` usually means the VM was booted before SSH support or
    sshd is not ready. Wait for the boot/provisioning to finish, or run
    `hegn vm apply <vm>` and start the VM again. The VM keeps running.

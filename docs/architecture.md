@@ -216,7 +216,7 @@ All state paths can be overridden in `config.toml` or by environment variables
 | `project/registry.rs` | Private `<state_dir>/projects.toml`: membership, read-only, kind, lineage, validation | `0600`, `O_NOFOLLOW`, atomic writes, `flock` for writers; unique names and canonical paths; no ancestor/descendant except a named nested worktree; `max_projects_per_vm`; worktrees inherit their parent's VM |
 | `project/workspace.rs` | Clone and worktree forks | Clone is default and lives at `<vms_dir>/<vm>/workspaces/<name>`; clone target verified as a real `.git` directory at the parent HEAD; worktree must be a real `git worktree` inside its writable parent; deletion uses `git worktree remove` or a checked managed path |
 | `security/` | `tirith-core` integration and hegn workspace rules | Empty commands allowed; off mode disables tirith but still detects and warns about destructive workspace operations; every `/projects/*` root and `/workspace` is a workspace root |
-| `network/` | Control and guarded data TAP pools, nftables rules, setup marker, privileged setup scripts | Root-only marker; anti-spoof; control TAP has no egress; private/IPv6/guest-to-host drop on data; HTTP(S)+public DNS allow-list on data; per-VM `/30` slice in each subnet; stale reservations reclaimed only when the owning VM is not running; opt-in loopback endpoints are DNATed per data TAP with `route_localnet` and cannot write; data TAP pool exempted from ufw/firewalld/iptables routed policies because netfilter applies every `forward` base chain |
+| `network/` | Control and guarded data TAP pools, nftables rules, setup marker, privileged setup scripts, opt-in boot service | Root-only marker; anti-spoof; control TAP has no egress; private/IPv6/guest-to-host drop on data; HTTP(S)+public DNS allow-list on data; per-VM `/30` slice in each subnet; stale reservations reclaimed only when the owning VM is not running; opt-in loopback endpoints are DNATed per data TAP with `route_localnet` and cannot write; data TAP pool exempted from ufw/firewalld/iptables routed policies because netfilter applies every `forward` base chain; `--persist` installs a root-run systemd unit that reruns the same fail-closed setup at boot, while TAPs, rules and `/run` marker stay volatile |
 | `vm/hypervisor/` | Typed REST client over `/api/v1` and HTTP framing | Frames responses by `Content-Length`/chunked encoding, accepts bodyless `204`, bounded response sizes, pause/resume/info/snapshot only |
 | `vm/cloud_init/` | NoCloud seed generation, user-data rendering, sshd drop-in, identity and endpoint env | FAT volume labelled `CIDATA`; serial autologin for recovery; control/data netplan; public-key-only sshd; regenerated host keys; first-boot provisioner; no private keys in the seed; `0600` and `O_NOFOLLOW` |
 | `vm/rootfs/` | Per-VM disk growth | Extends raw images sparsely and grows qcow2 virtual size in place; `qemu-img` fallback for unsupported layouts |
@@ -228,7 +228,7 @@ All state paths can be overridden in `config.toml` or by environment variables
 | `vm/config/` | `vm.toml` model and `VmStore` | Version 2; unknown keys rejected; name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes; one config per `<vms_dir>/<name>` |
 | `vm/manager/` | VM lifecycle, registry, lock, boot plan, membership manifest, session record, snapshots | One lifecycle lock per VM; registry validation and member preflight before spawn; one `--fs` per exported member; always a control lease, data only with guarded networking; every error path kills all daemons; duplicate cross-VM export refused; explicit rootfs images unique |
 | `session/snapshot/` | Snapshot metadata, v3 boot fingerprint, restore selection | Sanitized names; private dirs/files; atomic metadata writes; legacy snapshots visible but never restored, auto-selected or pruned; manual restore refuses a fingerprint mismatch |
-| `diagnostics/doctor/` | Shared host checks and automatic setup planning for CLI and TUI | Required vs optional checks; covers `ssh`/`ssh-keygen`, marker version 3, control TAPs, nft control rules and per-running-VM `guest_ip`/`ssh_user`/key; `SetupActions` covers directories, default config, profile templates, pinned images, permission repair and the control/guarded network; `hegn doctor --fix` and the TUI `s` action are idempotent |
+| `diagnostics/doctor/` | Shared host checks and automatic setup planning for CLI and TUI | Required vs optional checks; covers `ssh`/`ssh-keygen`, marker version 3, control TAPs, nft control rules, boot-service state and per-running-VM `guest_ip`/`ssh_user`/key; `SetupActions` covers directories, default config, profile templates, pinned images, permission repair and the control/guarded network; `hegn doctor --fix` and the TUI `s` action are idempotent and install the boot unit when they configure the network |
 | `diagnostics/benchmark/` | Measured host cost: process RSS, disk usage, snapshot estimate; boots a VM only when asked | Refuses to delete anything outside its own `hegn-benchmark-*` projects; sparse-aware accounting; JSON output |
 | `session/ssh/` | Per-VM OpenSSH identity, `known_hosts`, fixed client argv, readiness probe and terminal title | Key `0600` in a `0700` directory; `-F /dev/null` and explicit options; public-key only; no agent/TCP forwarding; hard error instead of serial fallback |
 | `session/console/` | Serial transport over the relay socket, tmux-style attach, status bar | Embedded TUI view and `--serial`; never pretends a VM exists; verifies VMM and relay; bar content sanitized; `--no-bar` for full-screen guests |
@@ -621,7 +621,10 @@ confirmation and then runs
 `Effect::SetupEnvironment`: repair permission leftovers, create directories,
 write the default config, download/verify images, and call the
 control/guarded network setup through `pkexec` (preferred when installed) or
-`sudo` with the terminal temporarily restored for the password prompt. Permission
+`sudo` with the terminal temporarily restored for the password prompt. That
+setup also installs and enables `hegn-network.service` so the volatile guard is
+recreated at boot; the unit pins the executable and the loaded config.
+Permission
 repair widens a same-owner mode in place; root-owned (`uid 0`) trees are chowned
 to `SUDO_UID`/`SUDO_GID` with one `chown -R -h -P --preserve-root` and the same
 fixed-path escalation, so planted symlinks cannot redirect the privileged write.
@@ -749,6 +752,13 @@ These are product requirements, not implementation details.
   rules are absent or partially flushed. `hegn network reload` rewrites only the
   table (including `route_localnet` and the endpoint DNAT set) when the endpoint
   list changes, leaving TAPs and host-firewall exemptions untouched.
+- The optional boot service does not persist the guard. `--persist` generates a
+  root-owned `/etc/systemd/system/hegn-network.service` that reruns the same
+  fail-closed setup at boot; TAPs, nftables rules and the `/run` marker remain
+  volatile. Installation is root-only and refuses an executable (or ancestor
+  directory) that is not root-owned or is group/world-writable. Teardown
+  disables and removes the unit, so it cannot resurrect a guard that was
+  deliberately torn down.
 - Apart from established replies to host-initiated SSH connections on the
   control TAP, the only guest-to-host exception is the configured
   `local_endpoints` list: those TCP ports are DNATed from the VM's own **data**

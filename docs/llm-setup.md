@@ -231,7 +231,8 @@ exempted from an active ufw/firewalld/iptables routed policy, which would
 otherwise drop the traffic hegn allows. The setup marker is version 3.
 
 The normal path is the automatic doctor setup, which also creates directories,
-writes the default config and downloads the pinned images:
+writes the default config, downloads the pinned images and installs the boot
+service:
 
 ```bash
 hegn doctor --fix
@@ -239,11 +240,17 @@ hegn network status
 ```
 
 `--fix` performs only hegn-owned steps and prompts through `pkexec` (preferred
-when installed) or `sudo` for the network. The explicit equivalent remains:
+when installed) or `sudo` for the network. The explicit equivalent, including
+persistence across reboots, is:
 
 ```bash
-sudo hegn network setup --user "$USER"
+sudo hegn network setup --user "$USER" --persist
 ```
+
+`--persist` generates and enables `hegn-network.service`, which reruns the same
+setup at boot. Without it the TAPs, nftables rules and `/run` marker disappear on
+reboot and a manual setup is needed. `hegn network status` shows the boot-service
+state; `sudo hegn network teardown` removes it again.
 
 **Gate:** `hegn network status` reports `guard: ready` and lists `hegn0` as
 `up`; a root-run `hegn doctor` verifies marker version 3, the control TAPs and

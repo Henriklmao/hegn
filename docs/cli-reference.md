@@ -86,13 +86,17 @@ Run `hegn <command> --help` for the full options of each command.
   images download [--force]        Fetch missing pinned kernel/rootfs images
           [--allow-unverified]
   images status | verify           Show or re-hash the configured images
-  network status | setup [--user U] [--dry-run] | reload [--dry-run] | teardown
+  network status | setup [--user U] [--dry-run] [--persist] | reload [--dry-run] | teardown
   doctor [--fix]                   Check host prerequisites; repair missing setup and root-owned state (exit 1 if required checks fail)
   benchmark [PROJECT] [--clean]    Measure host cost; boots a VM on demand
 ```
 
 Notes:
 
+- `network setup --persist` also installs and enables
+  `hegn-network.service`, which reapplies the volatile TAP/nftables/marker setup
+  at boot. `network status` reports the boot service; `network teardown` removes
+  it. See [Networking](networking.md#one-time-setup).
 - `project create` and `project import` without `--vm` ask whether to create a
   one-member VM named after the project. `--solo` does that without a prompt;
   non-interactive use requires `--vm` or `--solo`.
