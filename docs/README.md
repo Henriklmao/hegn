@@ -41,8 +41,8 @@ the short version.
   filesystem. The hypervisor runs with seccomp and Landlock. See
   [Security](security.md).
 - **One export per project:** a sandboxed `virtiofsd` shares each project
-  separately. Projects are mounted at `/projects/<slug>`; `/workspace` is a
-  guest-side symlink to the VM's primary project. Never export a parent
+  separately. Projects are mounted at `/projects/<slug>`; the VM's primary
+  member is the default working directory for attaches. Never export a parent
   directory to get more projects.
 - **Membership is private:** assignments, read-only flags and fork lineage live
   in `<state_dir>/projects.toml`, outside every exported directory. A repo-local
@@ -68,8 +68,8 @@ the short version.
 - **Guarded network:** the data TAP reaches only the public web and DNS. See
   [Networking](networking.md).
 - **Command guardrails:** checks for homoglyphs, secret exfiltration, encoded
-  payloads and destructive operations. Every `/projects/*` root and `/workspace`
-  is treated as workspace. See [Security](security.md#command-guardrails).
+  payloads and destructive operations. Every project mount is treated as a
+  workspace root. See [Security](security.md#command-guardrails).
 - **Project picker:** fuzzy filter, git status and VM badges, session history,
   and one-key launch into `$EDITOR` or `lazygit`. See [TUI guide](tui.md).
 - **Project import and scaffolding:** import existing repositories by symlink, or

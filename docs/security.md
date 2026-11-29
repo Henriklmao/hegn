@@ -63,9 +63,10 @@ it protects against, and what it does not protect against.
    the unit. Details in [Networking](networking.md).
 6. **Command interception.** In the project terminal, input is collected into a
    command line. Before any bytes reach the guest serial port, the line is checked
-   by `tirith-core` and by hegn's own workspace guardrails. Every `/projects/*`
-   mount and `/workspace` is treated as a workspace root, so `rm -rf
-   /projects/parser` is guarded exactly like `rm -rf /workspace`.
+   by `tirith-core` and by hegn's own workspace guardrails. Every exported member
+   mount is treated as a workspace root, so `rm -rf /projects/parser` is guarded.
+   A policy with no members guards no guest path; read-only members are still
+   readable.
 7. **Policy.** The `security` setting decides what happens with findings:
    - `enforce` blocks high and critical findings and asks about medium ones,
    - `warn` reports everything,
@@ -134,10 +135,9 @@ Consequences:
 - **Project deletion never deletes a VM.** Removing a project removes its
   registry entry and unassigns it; its VM and sibling projects stay. A VM is
   deleted only by `hegn vm delete`, with its own confirmation.
-- **`/workspace` is a validated symlink** to a mounted primary project, created
-  inside the guest. It cannot point at the host or outside the configured project
-  base (default `/projects`). `/workspace` and paths under it are reserved and
-  cannot be the project base.
+- **The primary member is a mounted project.** It is the default working
+  directory for attaches, not a separate export or symlink. It is always one of
+  the member mounts below the configured project base (default `/projects`).
 
 ---
 

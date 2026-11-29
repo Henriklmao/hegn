@@ -97,7 +97,7 @@ adding a worktree does not invalidate a snapshot.
   `seed_generation` (advanced by `hegn vm apply`),
 - `ssh_user` and a SHA-256 hash of the VM's client public key, because the
   seed authorizes exactly that account and key,
-- the `primary` project that drives `/workspace`.
+- the `primary` member that sets the default attach directory.
 
 The fingerprint domain is `hegn-snapshot-boot-v3`. The `network_mode` input is
 what distinguishes `network = "off"` (control TAP only) from `guarded`

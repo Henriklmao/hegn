@@ -70,7 +70,7 @@ target = "/root/.agents/skills"
 ```
 
 Both `source` paths and guest `target` paths are validated. Guest targets must be
-under `/root`, `/home`, `/etc`, `/usr/local`, `/opt` or `/workspace`.
+under `/root`, `/home`, `/etc`, `/usr/local`, `/opt` or `/projects/`.
 
 A missing source is reported in the VM's `run/hegn.log`. It does not block
 the start. A default skill directory that does not exist is skipped silently.

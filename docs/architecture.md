@@ -50,7 +50,7 @@ filesystem. A VM hosts one or more projects, each exported by its own sandboxed
 │    │     ├── cloud_hypervisor.rs ── REST over unix socket                 │
 │    │     ├── virtiofs.rs    ── one sandboxed daemon per exported project   │
 │    │     ├── relay.rs       ── detached serial relay + persistent log     │
-│    │     ├── cloud_init.rs  ── NoCloud seed with N mounts + /workspace     │
+│    │     ├── cloud_init.rs  ── NoCloud seed with N project mounts          │
 │    │     ├── profile.rs     ── profiles + copied skill bundles            │
 │    │     ├── project/workspace ── clones and nested worktrees             │
 │    │     ├── ssh/           ── per-VM key, known_hosts, OpenSSH client     │
@@ -69,9 +69,9 @@ filesystem. A VM hosts one or more projects, each exported by its own sandboxed
 └────────────────────────────────────────────────────────────────────────────┘
 ```
 
-The guest sees one mount per exported project below `/projects`, a guest-side
-`/workspace` symlink to the VM's primary project, and an optional share
-containing only the VM's private profile/skill copy. The host sees control
+The guest sees one mount per exported project below `/projects`, one of which
+is the VM's primary member, and an optional share containing only the VM's
+private profile/skill copy. The host sees control
 sockets, logs and metadata. Every VM gets a control TAP (`hegnc<i>`) from
 `hegn network setup`; SSH terminates there and the link has no default route,
 DNS, forwarding or masquerade, so management traffic cannot leave the host. With
@@ -215,7 +215,7 @@ All state paths can be overridden in `config.toml` or by environment variables
 | `project/` | Discovery, create, import, git summaries, registry, deletion policy | The registry is private and authoritative; import only creates a symlink; dangerous targets rejected; direct picker entries are deleted only as direct children of `projects_root`, while registry-only External projects outside it require `--delete-files` and are re-validated as safe export sources first; import links are never followed |
 | `project/registry.rs` | Private `<state_dir>/projects.toml`: membership, read-only, kind, lineage, validation | `0600`, `O_NOFOLLOW`, atomic writes, `flock` for writers; unique names and canonical paths; no ancestor/descendant except a named nested worktree; `max_projects_per_vm`; worktrees inherit their parent's VM |
 | `project/workspace.rs` | Clone and worktree forks | Clone is default and lives at `<vms_dir>/<vm>/workspaces/<name>`; clone target verified as a real `.git` directory at the parent HEAD; worktree must be a real `git worktree` inside its writable parent; deletion uses `git worktree remove` or a checked managed path |
-| `security/` | `tirith-core` integration and hegn workspace rules | Empty commands allowed; off mode disables tirith but still detects and warns about destructive workspace operations; every `/projects/*` root and `/workspace` is a workspace root |
+| `security/` | `tirith-core` integration and hegn workspace rules | Empty commands allowed; off mode disables tirith but still detects and warns about destructive workspace operations; every exported member mount is a workspace root |
 | `network/` | Control and guarded data TAP pools, nftables rules, setup marker, privileged setup scripts, opt-in boot service | Root-only marker; anti-spoof; control TAP has no egress; private/IPv6/guest-to-host drop on data; HTTP(S)+public DNS allow-list on data; per-VM `/30` slice in each subnet; stale reservations reclaimed only when the owning VM is not running; opt-in loopback endpoints are DNATed per data TAP with `route_localnet` and cannot write; data TAP pool exempted from ufw/firewalld/iptables routed policies because netfilter applies every `forward` base chain; `--persist` installs a root-run systemd unit that reruns the same fail-closed setup at boot, while TAPs, rules and `/run` marker stay volatile |
 | `vm/hypervisor/` | Typed REST client over `/api/v1` and HTTP framing | Frames responses by `Content-Length`/chunked encoding, accepts bodyless `204`, bounded response sizes, pause/resume/info/snapshot only |
 | `vm/cloud_init/` | NoCloud seed generation, user-data rendering, sshd drop-in, identity and endpoint env | FAT volume labelled `CIDATA`; serial autologin for recovery; control/data netplan; public-key-only sshd; regenerated host keys; first-boot provisioner; no private keys in the seed; `0600` and `O_NOFOLLOW` |
@@ -290,8 +290,8 @@ All state paths can be overridden in `config.toml` or by environment variables
     is persisted so later boots and snapshot restores keep both devices.
 11. Write the NoCloud seed when `cloud_init = true`. It enables serial autologin
     for recovery, renders one mount per exported project below
-    `guest_projects_base` (`/projects` by default), links `/workspace` to the
-    primary project, mounts the profile copy at `/run/hegn/profile`, installs
+    `guest_projects_base` (`/projects` by default), mounts the profile copy at
+    `/run/hegn/profile`, installs
     the harness preset through a oneshot service (which re-applies the profile
     on every boot), configures the control interface by MAC (static
     `10.214.0.<4i+2>/30`, no default route, no DNS), configures the data
@@ -325,8 +325,8 @@ remain available.
 
 1. Resolve a VM name (`--vm`), or a project name to its VM. A project also
    selects the guest working directory; with `--vm` alone the VM's primary
-   project is used, falling back to `/workspace`. Read `session.json`; fail if
-   missing.
+   project is used, and without a primary the login shell stays in `$HOME`.
+   Read `session.json`; fail if missing.
 2. Verify the recorded VMM pid is alive **and** still runs the configured
    Cloud Hypervisor binary (`/proc/<pid>/cmdline`).
 3. Choose the transport. SSH is the default; `--serial` selects the serial
@@ -1090,9 +1090,9 @@ needs to recover or audit has a CLI form.
   and `git worktree list` checks, and deletion boundaries.
 - Membership tests cover deterministic ordering, slug dedupe, fingerprint
   stability and sensitivity, and cross-VM duplicate export refusal.
-- Cloud-init tests cover N mounts, per-member read-only, the `/workspace`
-  symlink, injection-safe names, the control-only netplan, the sshd drop-in,
-  authorized-key path, root login under hardening and host-key regeneration.
+- Cloud-init tests cover N mounts, per-member read-only, injection-safe names,
+  the control-only netplan, the sshd drop-in, authorized-key path, root login
+  under hardening and host-key regeneration.
 - SSH tests cover the exact OpenSSH argv, key permissions, a missing binary,
   a missing guest IP, the readiness probe and exit-status propagation.
 - Snapshot tests cover mismatch skipping, manual refusal, legacy handling and
@@ -1251,9 +1251,9 @@ does not use it, gets a real PTY and never needs a reserved row.
 ### ADR-006: Multiple projects per VM
 
 **Decision:** a VM hosts many projects. Each project is exported by its own
-sandboxed `virtiofsd` and mounted at `/projects/<slug>`; `/workspace` is a
-guest-side symlink to the VM's primary project. Membership changes require a
-restart.
+sandboxed `virtiofsd` and mounted at `/projects/<slug>`; one member is the
+VM's primary and is the default working directory for attaches. Membership
+changes require a restart.
 
 **Why:** toolchains, the harness install and manual package installs are
 expensive to duplicate per project. Multiplicity must not be bought by
@@ -1263,7 +1263,7 @@ every sibling project and lose per-project read-only mode.
 **Consequence:** a VM can run N `virtiofsd` processes (bounded by
 `max_projects_per_vm`). Cloud-init renders N mounts, the VMM gets N `--fs`
 devices, snapshots must re-spawn all recorded daemons, and guardrails treat
-every `/projects/*` root as workspace. Projects in one VM share a guest user
+every member mount as a workspace root. Projects in one VM share a guest user
 and can read each other's files: the VM, not the project, becomes the trust
 boundary. Read-only mode prevents writes, not reads. See
 [`design/multi-project-vms.md`](design/multi-project-vms.md).

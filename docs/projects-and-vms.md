@@ -123,9 +123,9 @@ hegn project unassign ~/code/cli
 - The first project assigned to an empty VM becomes `primary` automatically. In
   the TUI that first assignment also applies the VM immediately, so it boots and
   starts harness provisioning; later assignments ask before applying.
-- `hegn vm primary dev parser` chooses which project `/workspace` points at.
-  The change takes effect on the next start; a running VM warns until
-  `hegn vm apply`.
+- `hegn vm primary dev parser` chooses the VM's primary member (the default
+  attach directory). The change takes effect on the next start; a running VM
+  warns until `hegn vm apply`.
 - Worktrees inherit their parent's VM and cannot be assigned or unassigned
   independently.
 - Deleting a VM detaches all of its assigned projects in one step. The TUI asks
@@ -191,17 +191,16 @@ sorted by canonical host path, so the device order is stable across boots.
 Inside the guest:
 
 ```text
-/projects/parser   -> host ~/code/parser
+/projects/parser   -> host ~/code/parser   (the VM's primary member)
 /projects/cli      -> host ~/code/cli
-/workspace         -> symlink to /projects/parser   (the VM's primary project)
 /run/hegn/profile  -> the VM's copied harness profile
 ```
 
-`/workspace` is a guest-side symlink created at boot. It is not a separate
-export and cannot point outside the configured project base (default
-`/projects`). A custom base changes the mount paths; `/workspace` points at the
-primary project below it. `/workspace` and paths under it are reserved and
-cannot be the project base. The login shell starts there when it exists.
+Every project is a separate mount below `guest_projects_base` (default
+`/projects`); there is no shared workspace symlink. A custom base changes the
+mount paths. The VM's primary member is the default working directory for
+attaches, so a login shell that starts in `$HOME` with no explicit directory
+enters it, while an explicit project directory is never overridden.
 
 Starting any member starts the whole VM. `hegn attach` opens SSH over the VM's
 control TAP by default; every session gets its own guest PTY, so several agents
@@ -282,9 +281,9 @@ Managed clones use `hegn project delete <name>` without a file-policy flag: the
 managed directory is removed after confirmation. `--keep-files` is refused for
 clones. Worktrees use `git worktree remove` and keep the parent.
 
-If a deleted project was primary, hegn moves `/workspace` to the next exported
-member (canonical-path order) or leaves the VM without a primary. A running VM
-needs `hegn vm apply` for the new symlink.
+If a deleted project was primary, hegn makes the next exported member
+(canonical-path order) primary or leaves the VM without a primary. A running VM
+needs `hegn vm apply` for the change.
 
 ---
 

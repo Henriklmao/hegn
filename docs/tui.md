@@ -157,7 +157,7 @@ four numbered sections:
 | `Enter` (tools) | Attach the VM over SSH, starting it if needed |
 | `s` | Attach the VM over SSH, starting it if needed |
 | `S` / `A` | Stop / apply (restart) the VM |
-| `p` | Make the selected project the primary (`/workspace`) |
+| `p` | Make the selected project the primary (default attach directory) |
 | `a` | Assign an unassigned project to this VM |
 | `f` | Fork the selected project into a clone or worktree |
 | `d` (projects) | Detach the selected project; the VM and other members stay |

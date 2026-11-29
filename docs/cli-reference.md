@@ -62,7 +62,7 @@ Run `hegn <command> --help` for the full options of each command.
   vm restart NAME                  Stop if running, then start
   vm apply NAME                    Restart to apply config or membership changes
   vm rebuild NAME [--yes]          Delete the private rootfs; next start copies fresh
-  vm primary NAME PROJECT          Choose the member that /workspace points at
+  vm primary NAME PROJECT          Choose the default member for attaches
   vm projects NAME                 List members, read-only flags and guest paths
   vm shell NAME [--project PROJECT] [--serial]
                                    Open a shell/harness over SSH (or serial)

@@ -382,8 +382,8 @@ allow, `1` block, `2` warn.
 | `~/.local/share/hegn/vms/<vm>/` | `vm.toml`, run directory, private rootfs and managed workspaces |
 | `~/Projects/hegn/` | default `projects_root` (picker entries and import symlinks) |
 
-Each project is mounted at `/projects/<slug>`; `/workspace` is a symlink to the
-VM's primary project. The guest uses a persistent rootfs shared by the VM's
-projects. With the default `network = "guarded"`, the guest has a TAP device whose
-host-side rules permit only public HTTP(S) and public DNS; the host LAN, IPv6 and
-all guest-to-host traffic are dropped.
+Each project is mounted at `/projects/<slug>`; the VM's primary member is the
+default working directory for attaches. The guest uses a persistent rootfs
+shared by the VM's projects. With the default `network = "guarded"`, the guest
+has a TAP device whose host-side rules permit only public HTTP(S) and public
+DNS; the host LAN, IPv6 and all guest-to-host traffic are dropped.
