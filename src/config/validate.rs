@@ -78,22 +78,6 @@ impl Config {
         if self.guest_projects_base == "/" {
             bail!("guest_projects_base must not be the filesystem root");
         }
-        // `/workspace` is the primary-project symlink created in every guest.
-        // Mounting member projects at or below it would shadow or collide with
-        // that symlink, so the directory is reserved.
-        let workspace = crate::security::WORKSPACE_GUEST_PATH;
-        if self.guest_projects_base == workspace
-            || self
-                .guest_projects_base
-                .strip_prefix(workspace)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            bail!(
-                "guest_projects_base {} is reserved for the primary /workspace symlink; \
-                 use /projects or another guest path",
-                self.guest_projects_base
-            );
-        }
         if !self.root_device.starts_with("/dev/")
             || !self.root_device.bytes().all(|byte| {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-')
@@ -276,16 +260,15 @@ mod tests {
     }
 
     #[test]
-    fn guest_projects_base_reserves_the_workspace_symlink() {
+    fn guest_projects_base_accepts_ordinary_guest_paths() {
         let mut config = Config::default();
+        // `/workspace` carries no special meaning anymore; a base that still
+        // names it is just an unusual value and must keep working.
         for base in ["/workspace", "/workspace/foo", "/workspace/foo/bar"] {
             config.guest_projects_base = base.into();
-            let err = config.validate().unwrap_err().to_string();
-            assert!(err.contains("reserved"), "{base}: {err}");
-            assert!(err.contains("/workspace"), "{base}: {err}");
-            assert!(err.contains("primary"), "{base}: {err}");
+            assert!(config.validate().is_ok(), "{base} must remain valid");
         }
-        // safe_mount rejects a trailing slash before the reserved check runs.
+        // safe_mount rejects a trailing slash.
         config.guest_projects_base = "/workspace/".into();
         assert!(config.validate().is_err());
 
