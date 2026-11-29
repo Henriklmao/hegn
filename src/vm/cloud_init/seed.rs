@@ -27,9 +27,11 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Increment when the seed's user-data changes so existing VMs re-run
 /// cloud-init on their next boot. Version 13 added the per-VM SSH user, the
-/// authorized key, host-key rotation and the guest identity files. Version 14
-/// dropped the `/workspace` symlink and changed the login-shell fallback.
-pub const SEED_VERSION: u32 = 14;
+/// authorized key, host-key rotation and the guest identity files. The
+/// previous version dropped the `/workspace` symlink and changed the
+/// login-shell fallback. Version 15 owns a marked block in `/etc/fstab`,
+/// unmounts stale members and fails loudly on mount errors.
+pub const SEED_VERSION: u32 = 15;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -578,7 +580,11 @@ mod tests {
             "{user_data}"
         );
         assert!(
-            user_data.contains("if [ \"$PWD\" = \"$HOME\" ] && [ -d '/projects/parser' ]; then"),
+            user_data.contains("if mountpoint -q '/projects/parser' 2>/dev/null; then"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("hegn: /projects/parser is not mounted; staying in $HOME"),
             "{user_data}"
         );
         assert!(user_data.contains("cd '/projects/parser'"), "{user_data}");
@@ -692,7 +698,7 @@ mod tests {
         .unwrap();
         let (user_data, _, _) = read_seed(&path);
         assert!(
-            user_data.contains("'hegn-profile', '/run/hegn/profile'"),
+            user_data.contains("mount -t virtiofs 'hegn-profile' '/run/hegn/profile'"),
             "{user_data}"
         );
         assert!(
@@ -1309,6 +1315,71 @@ mod tests {
             );
             assert!(!path.exists(), "no seed may be written for {key:?}");
         }
+    }
+
+    #[test]
+    fn seed_version_is_fifteen_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 15);
+        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let id = instance_id(
+            &mounts(),
+            "/projects/parser",
+            &plan,
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        );
+        assert!(id.starts_with("hegn-demo-v15-"), "{id}");
+    }
+
+    #[test]
+    fn the_written_seed_owns_the_fstab_block_and_has_no_workspace_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud-init.img");
+        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        write_seed(
+            &path,
+            &mounts(),
+            "/projects/parser",
+            "hegn-demo",
+            &plan,
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        )
+        .unwrap();
+        let (user_data, _, _) = read_seed(&path);
+        assert!(
+            user_data.contains(
+                "cat >> \"$fstab\" <<'HEGN_FSTAB' || report \"cannot append the hegn block"
+            ),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("# >>> hegn mounts\n      hegn-prj-0 /projects/parser virtiofs"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("      # <<< hegn mounts\n"),
+            "{user_data}"
+        );
+        assert!(
+            !user_data.contains("mkdir -p '/projects/parser' || true"),
+            "mount target creation must not be silenced: {user_data}"
+        );
+        assert!(
+            !user_data.contains("ln -sfn"),
+            "no /workspace symlink may be created: {user_data}"
+        );
+        assert_eq!(
+            user_data.matches("/workspace").count(),
+            2,
+            "only the guarded cleanup line may mention /workspace: {user_data}"
+        );
     }
 
     #[test]
