@@ -381,6 +381,7 @@ impl App {
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        let truncation = report.truncation_warning();
         let owns_modal = matches!(
             &self.modal,
             Some(Modal::AddProject(form)) if form.busy.as_deref() == Some("clone")
@@ -388,13 +389,22 @@ impl App {
         if !owns_modal {
             // The user opened another modal while the clone ran; never replace
             // it. Keep the result discoverable instead of stealing focus.
-            self.toast(
-                format!(
+            let message = match &truncation {
+                Some(warning) => format!(
+                    "clone {name} is ready at {}; {warning}; press c to add it",
+                    path.display()
+                ),
+                None => format!(
                     "clone {name} is ready at {}; press c to add it",
                     path.display()
                 ),
-                ToastLevel::Info,
-            );
+            };
+            let level = if truncation.is_some() {
+                ToastLevel::Warn
+            } else {
+                ToastLevel::Info
+            };
+            self.toast(message, level);
             return;
         }
         let vm = tracked
@@ -403,6 +413,11 @@ impl App {
                 Some(Modal::AddProject(form)) => form.vm.clone(),
                 _ => None,
             });
+        // An incomplete scan is never silently reassuring: the toast stays
+        // visible even if the report modal is dismissed or loses focus.
+        if let Some(warning) = truncation {
+            self.toast(format!("clone {name}: {warning}"), ToastLevel::Warn);
+        }
         self.modal = Some(Modal::CloneReport(CloneReportModal {
             name,
             path,
@@ -667,6 +682,37 @@ mod tests {
             app.toast
                 .as_ref()
                 .is_some_and(|toast| toast.text.contains("clone failed"))
+        );
+    }
+
+    #[test]
+    fn truncated_clone_report_raises_a_warning_toast() {
+        let (_dir, mut app) = test_app();
+        let path = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&path).unwrap();
+
+        app.modal = Some(Modal::AddProject(clone_form()));
+        app.clone_modal = Some(clone_form());
+        app.finish_clone(
+            path,
+            project::RepoReport {
+                truncated: true,
+                entries_scanned: 100_000,
+                ..project::RepoReport::default()
+            },
+        );
+        assert!(
+            matches!(app.modal, Some(Modal::CloneReport(_))),
+            "the report modal still opens"
+        );
+        let toast = app.toast.as_ref().expect("a truncated scan raises a toast");
+        assert_eq!(toast.level, ToastLevel::Warn);
+        assert!(
+            toast
+                .text
+                .contains("scan stopped after 100000 entries; the list is incomplete"),
+            "{}",
+            toast.text
         );
     }
 
