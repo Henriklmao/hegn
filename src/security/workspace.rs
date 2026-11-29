@@ -190,10 +190,11 @@ impl GuestWorkspacePolicy {
     /// True when `path` is inside a member mounted read-only.
     ///
     /// Read-only protects writes, not reads: the path is still contained by
-    /// [`Self::contains`].
+    /// [`Self::contains`]. `..` segments are resolved first, so
+    /// `/projects/cli/../cli` counts as the read-only member it names.
     pub fn is_read_only_root(&self, path: &str) -> bool {
-        normalize_guest_path(path)
-            .and_then(|normalized| self.matching_root(&normalized))
+        resolve_guest_path(path)
+            .and_then(|resolved| self.matching_root(&resolved))
             .is_some_and(|root| root.read_only)
     }
 
@@ -205,6 +206,9 @@ impl GuestWorkspacePolicy {
     /// - top-level globs (`/projects/*`, `/projects/**`, with optional
     ///   trailing slash)
     ///
+    /// `..` segments are resolved first, so `/projects/parser/../*` and
+    /// `/projects/../projects` are recognised as aggregate targets too.
+    ///
     /// It is intentionally *not* ordinary containment: the bare base is not a
     /// workspace root, `/projects/parser-other` does not match the `parser`
     /// member, and lookalikes such as `/projectspace` or `/projects-other`
@@ -214,13 +218,13 @@ impl GuestWorkspacePolicy {
         if !self.has_members() {
             return false;
         }
-        let Some(normalized) = normalize_guest_path(path) else {
+        let Some(resolved) = resolve_guest_path(path) else {
             return false;
         };
-        if normalized == self.base {
+        if resolved == self.base {
             return true;
         }
-        normalized
+        resolved
             .strip_prefix(&self.base)
             .and_then(|rest| rest.strip_prefix('/'))
             .is_some_and(|rest| rest == "*" || rest == "**")
@@ -457,6 +461,10 @@ mod tests {
         assert!(policy.contains("/projects/cli/.env"));
         assert!(policy.is_read_only_root("/projects/cli"));
         assert!(policy.is_read_only_root("/projects/cli/src"));
+        assert!(
+            policy.is_read_only_root("/projects/cli/../cli"),
+            "an unresolved .. must not evade the read-only member"
+        );
         assert!(!policy.is_read_only_root("/projects/parser"));
         assert!(!policy.is_read_only_root("/etc/shadow"));
     }
@@ -473,6 +481,10 @@ mod tests {
             "/projects/*/",
             "/projects/**/",
             "/projects/./*",
+            "/projects/parser/../*",
+            "/projects/../projects",
+            "/projects/cli/..",
+            "/projects/*/..",
         ] {
             assert!(
                 policy.covers_all_members(path),
