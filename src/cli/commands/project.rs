@@ -3,7 +3,7 @@
 //! private project registry; a VM is never deleted from here.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
@@ -965,7 +965,9 @@ struct CloneFindingJson<'a> {
 ///
 /// Scripts get the same keys whether the clone was kept, dropped or failed:
 /// `findings` and `large_files` are empty arrays and `vm`/`path`/`name`/`error`
-/// are `null` when the information does not exist.
+/// are `null` when the information does not exist. Paths inside `large_files`
+/// (and any path quoted by a finding's `detail`) are repository-relative, so
+/// the payload never discloses a host path such as `/home/<user>/…`.
 #[derive(Debug, Serialize)]
 struct CloneJson<'a> {
     ok: bool,
@@ -975,7 +977,7 @@ struct CloneJson<'a> {
     vm: Option<String>,
     kept: bool,
     findings: Vec<CloneFindingJson<'a>>,
-    large_files: &'a [(PathBuf, u64)],
+    large_files: Vec<(String, u64)>,
     truncated: bool,
     entries_scanned: usize,
 }
@@ -1011,12 +1013,33 @@ impl<'a> CloneJson<'a> {
                 })
                 .unwrap_or_default(),
             large_files: report
-                .map(|report| report.large_files.as_slice())
-                .unwrap_or(&[]),
+                .map(|report| {
+                    report
+                        .large_files
+                        .iter()
+                        .map(|(file, size)| (relative_json_path(file, path), *size))
+                        .collect()
+                })
+                .unwrap_or_default(),
             truncated: report.is_some_and(|report| report.truncated),
             entries_scanned: report.map_or(0, |report| report.entries_scanned),
         }
     }
+}
+
+/// Render a scanned path relative to the repository root for the JSON payload.
+///
+/// The payload is machine-readable and must not disclose host paths such as
+/// `/home/<user>/…`; without a usable root the bare file name is enough.
+fn relative_json_path(file: &Path, root: Option<&Path>) -> String {
+    if let Some(root) = root
+        && let Ok(relative) = file.strip_prefix(root)
+    {
+        return relative.display().to_string();
+    }
+    file.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file.display().to_string())
 }
 
 fn print_clone_json(payload: &CloneJson<'_>) -> Result<()> {
@@ -1054,6 +1077,55 @@ fn clone_command_result(result: Result<i32>, name: Option<&str>, json: bool) -> 
         Err(err) if json => clone_failure_json(name, format!("{err:#}"), None),
         Err(err) => Err(err),
     }
+}
+
+/// Remove a clone tree only after proving it is a real directory directly below
+/// `root`.
+///
+/// `remove_dir_all` itself follows nothing, but a symlinked or displaced clone
+/// path must never be deleted, so the parent and the entry metadata are checked
+/// first (the same guard the TUI applies in `tui::app::add_project`).
+fn remove_clone_dir(path: &Path, root: &Path) -> Result<()> {
+    if path.parent() != Some(root) {
+        bail!(
+            "refusing to delete {}: it is not a direct child of {}",
+            path.display(),
+            root.display()
+        );
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("refusing to delete symlinked clone path {}", path.display());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            bail!("clone path {} is not a directory", path.display());
+        }
+        Ok(_) => {}
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", path.display()));
+        }
+    }
+    std::fs::remove_dir_all(path)
+        .with_context(|| format!("failed to delete clone {}", path.display()))
+}
+
+/// Why strict mode must reject a clone after the scan, if it must.
+///
+/// High findings are dangerous, and a truncated scan cannot prove the
+/// repository is safe, so both fail closed.
+fn strict_rejection(report: &RepoReport) -> Option<String> {
+    if report.truncated {
+        return Some(format!(
+            "clone deleted: strict mode aborts because the scan stopped after {} entries; \
+             cannot prove the repository is safe",
+            report.entries_scanned
+        ));
+    }
+    report.has_high_findings().then(|| {
+        "clone deleted: strict mode aborts on high repository findings (see the report with a \
+         non-strict run)"
+            .to_string()
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1121,12 +1193,10 @@ fn run_clone_command(
 
     let outcome = project::execute_clone(&plan)?;
     let report = &outcome.report;
-    if strict && report.has_high_findings() {
-        let _ = std::fs::remove_dir_all(&outcome.path);
-        let message = "clone deleted: strict mode aborts on high repository findings (see the \
-                       report with a non-strict run)";
+    if strict && let Some(message) = strict_rejection(report) {
+        remove_clone_dir(&outcome.path, &config.projects_root)?;
         if json {
-            return clone_failure_json(Some(&name), message.to_string(), Some(report));
+            return clone_failure_json(Some(&name), message, Some(report));
         }
         bail!("{message}");
     }
@@ -1150,9 +1220,7 @@ fn run_clone_command(
         }
     }
     if !keep {
-        std::fs::remove_dir_all(&outcome.path).with_context(|| {
-            format!("failed to delete rejected clone {}", outcome.path.display())
-        })?;
+        remove_clone_dir(&outcome.path, &config.projects_root)?;
         if json {
             print_clone_json(&CloneJson::new(
                 Some(&name),
@@ -1238,6 +1306,7 @@ mod tests {
     use crate::security::Severity;
     use chrono::Utc;
     use clap::Parser;
+    use std::path::PathBuf;
     use std::process::Command;
 
     fn entry(name: &str, path: &Path) -> ProjectEntry {
@@ -1509,7 +1578,7 @@ mod tests {
                 title: ".git/hooks/post-checkout".into(),
                 detail: "runs on every git command".into(),
             }],
-            large_files: vec![(PathBuf::from("/projects/demo/big.bin"), 1 << 30)],
+            large_files: vec![(PathBuf::from("/home/user/projects/demo/big.bin"), 1 << 30)],
             entries_scanned: 42,
             truncated: true,
         }
@@ -1520,7 +1589,7 @@ mod tests {
         let report = clone_report();
         let kept = CloneJson::new(
             Some("demo"),
-            Some(Path::new("/projects/demo")),
+            Some(Path::new("/home/user/projects/demo")),
             Some("rust".into()),
             true,
             Some(&report),
@@ -1528,7 +1597,7 @@ mod tests {
         );
         let dropped = CloneJson::new(
             Some("demo"),
-            Some(Path::new("/projects/demo")),
+            Some(Path::new("/home/user/projects/demo")),
             None,
             false,
             Some(&report),
@@ -1571,6 +1640,27 @@ mod tests {
         assert_eq!(dropped["large_files"].as_array().unwrap().len(), 1);
         assert_eq!(dropped["truncated"], true);
         assert_eq!(dropped["entries_scanned"], 42);
+        assert_eq!(dropped["large_files"][0][0], "big.bin");
+        assert_eq!(dropped["large_files"][0][1], 1 << 30);
+        assert!(
+            !dropped["large_files"].to_string().contains("/home/"),
+            "large_files must stay repository-relative: {}",
+            dropped["large_files"]
+        );
+
+        // A payload without a repository root still never quotes a host path.
+        let without_root = CloneJson::new(
+            Some("demo"),
+            None,
+            None,
+            false,
+            Some(&report),
+            Some("clone deleted".into()),
+        );
+        assert_eq!(
+            serde_json::to_value(&without_root).unwrap()["large_files"][0][0],
+            "big.bin"
+        );
 
         let failed = serde_json::to_value(&failed).unwrap();
         assert_eq!(failed["ok"], false);
@@ -1579,6 +1669,59 @@ mod tests {
         assert!(failed["findings"].as_array().unwrap().is_empty());
         assert!(failed["large_files"].as_array().unwrap().is_empty());
         assert_eq!(failed["error"], "git clone failed: nope");
+    }
+
+    #[test]
+    fn strict_mode_fails_closed_on_a_truncated_scan() {
+        let truncated = RepoReport {
+            truncated: true,
+            entries_scanned: 100_000,
+            ..RepoReport::default()
+        };
+        let message = strict_rejection(&truncated).expect("a truncated scan must reject");
+        assert!(
+            message.contains("scan stopped after 100000 entries"),
+            "{message}"
+        );
+        assert!(
+            message.contains("cannot prove the repository is safe"),
+            "{message}"
+        );
+
+        assert!(strict_rejection(&clone_report()).is_some());
+        assert_eq!(strict_rejection(&RepoReport::default()), None);
+    }
+
+    #[test]
+    fn clone_deletion_refuses_symlinks_and_paths_outside_the_root() {
+        let (dir, config) = config();
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep-me"), b"keep").unwrap();
+        let link = config.projects_root.join("linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = remove_clone_dir(&link, &config.projects_root)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"), "{err}");
+        assert!(
+            outside.join("keep-me").is_file(),
+            "a symlinked clone must never be followed"
+        );
+
+        let nested = config.projects_root.join("nested/demo");
+        std::fs::create_dir_all(&nested).unwrap();
+        let err = remove_clone_dir(&nested, &config.projects_root)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("direct child"), "{err}");
+
+        let real = config.projects_root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("file"), b"x").unwrap();
+        remove_clone_dir(&real, &config.projects_root).unwrap();
+        assert!(!real.exists());
     }
 
     #[test]
