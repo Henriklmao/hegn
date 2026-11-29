@@ -207,7 +207,7 @@ pub struct SnapshotBoot {
     /// Whether the profile/skill share was part of the device tree.
     #[serde(default)]
     pub profile_share: bool,
-    /// Picker name of the project `/workspace` pointed at.
+    /// Picker name of the VM's primary member.
     #[serde(default)]
     pub primary: Option<String>,
 }
@@ -280,8 +280,8 @@ pub fn compute_fingerprint(membership: &[SnapshotMember], boot: &SnapshotBoot) -
             "absent"
         },
     );
-    // `/workspace` is a boot-time symlink to the primary member, so a primary
-    // change alters the guest layout even when the device tree is identical.
+    // The primary member decides the login shell's working directory, so a
+    // primary change alters the guest layout even when the device tree matches.
     hash_field(
         &mut hasher,
         "primary",

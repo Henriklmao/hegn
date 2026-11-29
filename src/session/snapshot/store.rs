@@ -296,7 +296,7 @@ mod tests {
     fn recorded_membership() -> Vec<SnapshotMember> {
         vec![SnapshotMember {
             name: "demo".into(),
-            path: PathBuf::from("/workspace/demo"),
+            path: PathBuf::from("/projects/demo"),
             tag: "hegn-prj-0".into(),
             guest_path: "/projects/demo".into(),
             read_only: false,
@@ -330,7 +330,7 @@ mod tests {
             vm_state: "Paused".into(),
             dir: paths.final_dir.clone(),
             vm: Some("demo".into()),
-            project: Some(PathBuf::from("/workspace/demo")),
+            project: Some(PathBuf::from("/projects/demo")),
             size_bytes: 0,
             note: None,
             version: SNAPSHOT_VERSION,
