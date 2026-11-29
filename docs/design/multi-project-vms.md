@@ -580,8 +580,10 @@ No automatic migration.
 
 The SSH attach release upgrades an existing v2 installation in place:
 
-1. Run `sudo hegn network setup --user "$USER"` again; the marker moves to
-   version 3 and the control TAP family is created.
+1. Run `sudo hegn network setup --user "$USER" --persist` again; the marker
+   moves to version 3 and the control TAP family is created. `--persist` also
+   installs the boot service, which reapplies the volatile guard after every
+   reboot; omit it only if you prefer to run the setup manually.
 2. Install the host OpenSSH client (`ssh`, `ssh-keygen`); `hegn doctor` checks
    both.
 3. `hegn vm apply <vm>` regenerates the seed (version 13) and restarts the VM,
