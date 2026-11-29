@@ -623,6 +623,9 @@ pub enum NetworkCommands {
         /// Print the script instead of applying it (does not require root).
         #[arg(long)]
         dry_run: bool,
+        /// Install and enable a systemd unit that reapplies the guard on boot.
+        #[arg(long)]
+        persist: bool,
     },
     /// Reinstall the nftables rules and endpoint DNAT without touching the TAP
     /// pool (requires root).
@@ -1151,13 +1154,32 @@ mod tests {
             .unwrap();
         match cli.command {
             Some(Commands::Network {
-                command: NetworkCommands::Setup { user, dry_run },
+                command:
+                    NetworkCommands::Setup {
+                        user,
+                        dry_run,
+                        persist,
+                    },
             }) => {
                 assert_eq!(user.as_deref(), Some("alice"));
                 assert!(dry_run);
+                assert!(!persist);
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        let cli = Cli::try_parse_from(["hegn", "network", "setup", "--user", "alice", "--persist"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Network {
+                command: NetworkCommands::Setup {
+                    persist: true,
+                    dry_run: false,
+                    ..
+                }
+            })
+        ));
 
         let cli = Cli::try_parse_from(["hegn", "benchmark", "--clean"]).unwrap();
         assert!(matches!(
