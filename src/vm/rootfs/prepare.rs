@@ -29,9 +29,7 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     if vm.rootfs_image.is_some() {
         bail!("VM rootfs_image {} does not exist", dest.display());
     }
-    if !crate::vm::images::is_regular_file(&config.rootfs_image) {
-        bail!("base rootfs {} is missing", config.rootfs_image.display());
-    }
+    let source_path = canonical_rootfs_image(&config.rootfs_image)?;
     crate::shared::fs::create_private_dir(dest.parent().unwrap_or(&dest))?;
     let tmp = dest.with_file_name(format!(".rootfs.part-{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
@@ -39,7 +37,7 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
         let mut source = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(&config.rootfs_image)
+            .open(&source_path)
             .with_context(|| format!("failed to open {}", config.rootfs_image.display()))?;
         let mut target = fs::OpenOptions::new()
             .create_new(true)
@@ -68,6 +66,22 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     result?;
     grow_rootfs(config, &dest)?;
     Ok(dest)
+}
+
+/// Resolve the configured base image to a canonical regular file.
+///
+/// The configured path may be a symlink to a versioned image, but the target
+/// must be a regular file. Callers open the returned path with `O_NOFOLLOW`,
+/// so the final component cannot be swapped for a symlink after validation.
+/// Errors name the configured path, not the resolved target.
+fn canonical_rootfs_image(configured: &Path) -> Result<PathBuf> {
+    let canonical = configured
+        .canonicalize()
+        .with_context(|| format!("base rootfs {} is missing", configured.display()))?;
+    if !crate::vm::images::is_regular_file(&canonical) {
+        bail!("base rootfs {} is not a regular file", configured.display());
+    }
+    Ok(canonical)
 }
 
 /// Copy `source` to `target`, preserving sparse holes via `SEEK_DATA`/`SEEK_HOLE`
@@ -207,6 +221,47 @@ mod tests {
 
         let err = prepare_rootfs(&cfg, &vm("demo")).unwrap_err().to_string();
         assert!(err.contains("base rootfs"), "{err}");
+        assert!(!vm("demo").rootfs_path(&cfg).exists());
+    }
+
+    #[test]
+    fn prepare_rootfs_follows_a_symlinked_base_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.cloud_init = false;
+        let real = dir.path().join("base-v1.qcow2");
+        fs::write(&real, b"base-bytes").unwrap();
+        let link = dir.path().join("base.qcow2");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        cfg.rootfs_image = link.clone();
+
+        let rootfs = prepare_rootfs(&cfg, &vm("demo")).unwrap();
+        assert!(rootfs.starts_with(cfg.vms_dir.join("demo")));
+        assert_eq!(fs::read(&rootfs).unwrap(), b"base-bytes");
+        assert_eq!(fs::read(&real).unwrap(), b"base-bytes");
+    }
+
+    #[test]
+    fn prepare_rootfs_rejects_dangling_and_directory_base_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.cloud_init = false;
+
+        let dangling = dir.path().join("dangling.qcow2");
+        std::os::unix::fs::symlink(dir.path().join("missing.qcow2"), &dangling).unwrap();
+        cfg.rootfs_image = dangling;
+        let err = prepare_rootfs(&cfg, &vm("demo")).unwrap_err().to_string();
+        assert!(err.contains("base rootfs"), "{err}");
+        assert!(err.contains("dangling.qcow2"), "{err}");
+
+        let target = dir.path().join("images");
+        fs::create_dir(&target).unwrap();
+        let directory_link = dir.path().join("directory.qcow2");
+        std::os::unix::fs::symlink(&target, &directory_link).unwrap();
+        cfg.rootfs_image = directory_link;
+        let err = prepare_rootfs(&cfg, &vm("demo")).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(err.contains("directory.qcow2"), "{err}");
         assert!(!vm("demo").rootfs_path(&cfg).exists());
     }
 
