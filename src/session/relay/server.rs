@@ -313,23 +313,27 @@ fn queue_client_output(
     flush_client_outbound(stream, outbound)
 }
 
-fn flush_client_outbound(stream: &mut UnixStream, outbound: &mut Vec<u8>) -> std::io::Result<()> {
-    while !outbound.is_empty() {
-        match stream.write(outbound) {
+fn flush_client_outbound<W: Write>(stream: &mut W, outbound: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut written = 0;
+    while written < outbound.len() {
+        match stream.write(&outbound[written..]) {
             Ok(0) => {
+                outbound.drain(..written);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::WriteZero,
                     "client socket closed",
                 ));
             }
-            Ok(n) => {
-                outbound.drain(..n);
-            }
+            Ok(n) => written += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(err) => return Err(err),
+            Err(err) => {
+                outbound.drain(..written);
+                return Err(err);
+            }
         }
     }
+    outbound.drain(..written);
     Ok(())
 }
 
@@ -574,5 +578,102 @@ mod tests {
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"boot complete\n");
+    }
+
+    #[test]
+    fn flush_client_outbound_drains_partial_writes() {
+        struct Chunked {
+            written: Vec<u8>,
+            chunk: usize,
+        }
+
+        impl Write for Chunked {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.chunk);
+                self.written.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Chunked {
+            written: Vec::new(),
+            chunk: 3,
+        };
+        let mut outbound = b"abcdefghij".to_vec();
+        flush_client_outbound(&mut writer, &mut outbound).unwrap();
+        assert!(outbound.is_empty(), "a drained buffer keeps no bytes");
+        assert_eq!(writer.written, b"abcdefghij");
+    }
+
+    #[test]
+    fn flush_client_outbound_keeps_the_unwritten_tail() {
+        struct Blocked {
+            written: Vec<u8>,
+            limit: usize,
+        }
+
+        impl Write for Blocked {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written.len() == self.limit {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                let n = buf.len().min(self.limit - self.written.len());
+                self.written.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Blocked {
+            written: Vec::new(),
+            limit: 4,
+        };
+        let mut outbound = b"abcdefghij".to_vec();
+        flush_client_outbound(&mut writer, &mut outbound).unwrap();
+        assert_eq!(writer.written, b"abcd");
+        assert_eq!(
+            outbound, b"efghij",
+            "only the bytes written so far are drained"
+        );
+    }
+
+    #[test]
+    fn flush_client_outbound_keeps_the_tail_after_write_zero() {
+        struct Closed {
+            written: Vec<u8>,
+            limit: usize,
+        }
+
+        impl Write for Closed {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written.len() == self.limit {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.limit - self.written.len());
+                self.written.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Closed {
+            written: Vec::new(),
+            limit: 4,
+        };
+        let mut outbound = b"abcdefghij".to_vec();
+        let err = flush_client_outbound(&mut writer, &mut outbound).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(writer.written, b"abcd");
+        assert_eq!(outbound, b"efghij");
     }
 }
