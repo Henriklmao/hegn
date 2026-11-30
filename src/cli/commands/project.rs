@@ -52,7 +52,7 @@ pub(crate) fn project_command(command: ProjectCommands, config: Config, json: bo
             // Harness, packages and provisioning are VM settings now. Project
             // metadata stays presentation-only and is only written when the
             // user changes launch/integration/auto_start explicitly.
-            let entry = register_project(&config, &name, &path, None)?;
+            let entry = register_project(&config, name.trim(), &path, None)?;
             let selected = select_vm_for_new_project(
                 &config,
                 &entry,
@@ -1205,7 +1205,11 @@ fn run_clone_command(
     }
 
     let mut keep = true;
-    if !json && !yes && should_prompt(json) && (warned || !report.findings.is_empty()) {
+    if !json
+        && !yes
+        && should_prompt(json)
+        && (warned || report.truncated || !report.findings.is_empty())
+    {
         loop {
             match prompt_clone_choice()? {
                 CloneChoice::Keep => break,

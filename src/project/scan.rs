@@ -123,21 +123,49 @@ fn scan_hooks(repo: &Path, report: &mut RepoReport) {
     }
 }
 
+/// Upper bound for text manifests read during post-clone inspection so a
+/// crafted repository cannot OOM the host with a multi-hundred-MiB manifest.
+const MAX_SCAN_FILE_BYTES: u64 = 2 * 1024 * 1024;
+
+fn read_capped(path: &Path, label: &str, report: &mut RepoReport) -> Option<String> {
+    match crate::shared::fs::read_to_string_bounded(path, MAX_SCAN_FILE_BYTES) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+            report.findings.push(finding(
+                Severity::Medium,
+                "oversized_manifest",
+                format!("{label} exceeds scan size limit"),
+                "Manifest could not be fully inspected because it is unusually large or non-UTF-8.",
+            ));
+            None
+        }
+        Err(_) => None,
+    }
+}
+
 fn scan_git_config(repo: &Path, report: &mut RepoReport) {
     let config = repo.join(".git/config");
-    let Ok(text) = fs::read_to_string(&config) else {
+    let Some(text) = read_capped(&config, ".git/config", report) else {
         return;
     };
     let root = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
     let mut section = String::new();
     for raw in text.lines() {
-        let line = raw.trim();
+        let mut line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
             continue;
         }
         if line.starts_with('[') {
-            section = line.to_ascii_lowercase();
-            continue;
+            if let Some(end) = line.find(']') {
+                section = line[..=end].to_ascii_lowercase();
+                line = line[end + 1..].trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                    continue;
+                }
+            } else {
+                section = line.to_ascii_lowercase();
+                continue;
+            }
         }
         let Some((key, value)) = line.split_once('=') else {
             continue;
@@ -253,7 +281,7 @@ fn include_outside_repo(value: &str, root: &Path) -> bool {
 }
 
 fn scan_gitattributes(repo: &Path, report: &mut RepoReport) {
-    let Ok(text) = fs::read_to_string(repo.join(".gitattributes")) else {
+    let Some(text) = read_capped(&repo.join(".gitattributes"), ".gitattributes", report) else {
         return;
     };
     for (index, raw) in text.lines().enumerate() {
@@ -280,7 +308,7 @@ fn scan_gitattributes(repo: &Path, report: &mut RepoReport) {
 
 fn scan_lfsconfig(repo: &Path, report: &mut RepoReport) {
     let path = repo.join(".lfsconfig");
-    let Ok(text) = fs::read_to_string(&path) else {
+    let Some(text) = read_capped(&path, ".lfsconfig", report) else {
         return;
     };
     let has_url = match toml::from_str::<toml::Value>(&text) {
@@ -311,10 +339,10 @@ fn scan_worktree(repo: &Path, max_entries: usize, report: &mut RepoReport) {
         report: RepoReport::default(),
         total_size: 0,
     };
-    let mut stack = vec![repo.to_path_buf()];
+    let mut queue = std::collections::VecDeque::from([repo.to_path_buf()]);
     let mut scanned = 0usize;
     let mut truncated = false;
-    'walk: while let Some(directory) = stack.pop() {
+    'walk: while let Some(directory) = queue.pop_front() {
         let Ok(entries) = fs::read_dir(&directory) else {
             continue;
         };
@@ -336,7 +364,7 @@ fn scan_worktree(repo: &Path, max_entries: usize, report: &mut RepoReport) {
                 if entry.file_name() == ".git" {
                     continue;
                 }
-                stack.push(path);
+                queue.push_back(path);
                 continue;
             }
             if !file_type.is_file() {
@@ -428,7 +456,7 @@ fn scan_symlink(path: &Path, root: &Path, report: &mut RepoReport) {
 }
 
 fn scan_package_json(path: &Path, report: &mut RepoReport) {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some(text) = read_capped(path, "package.json", report) else {
         return;
     };
     let Ok(document) = serde_json::from_str::<serde_json::Value>(&text) else {
@@ -461,7 +489,7 @@ fn scan_package_json(path: &Path, report: &mut RepoReport) {
 }
 
 fn scan_vscode_tasks(path: &Path, report: &mut RepoReport) {
-    let Ok(text) = fs::read_to_string(path) else {
+    let Some(text) = read_capped(path, ".vscode/tasks.json", report) else {
         return;
     };
     if text.contains("\"command\"") || text.contains("\"type\"") {
