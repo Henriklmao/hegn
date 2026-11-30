@@ -13,6 +13,7 @@ use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use super::command::LaunchSpec;
+#[cfg(test)]
 use crate::shared::text::shell_quote;
 
 /// Where the serial console (and therefore the launched command) is displayed.
@@ -137,9 +138,11 @@ pub fn action(
     label: Option<&str>,
 ) -> Result<LaunchAction> {
     let integration = spec.integration.resolve();
-    let label = label
-        .map(str::to_string)
-        .unwrap_or_else(|| tab_label(attach_project, project, vm));
+    let label = crate::session::logs::sanitize_label(
+        &label
+            .map(str::to_string)
+            .unwrap_or_else(|| tab_label(attach_project, project, vm)),
+    );
     let command = (!spec.is_shell()).then(|| spec.command.clone());
     match integration {
         Integration::Embedded => Ok(LaunchAction::Embedded {
@@ -154,18 +157,27 @@ pub fn action(
             if env::var_os("TMUX").is_none() {
                 bail!("tmux launch integration requires running hegn inside tmux");
             }
-            let pane_command =
-                attach_shell_command(hegn, vm, attach_project, command.as_deref(), spec.bar);
+            // Pass direct argv after `--` so tmux execs `hegn` directly without
+            // routing arguments through the user's `$SHELL` (avoiding fish/csh
+            // quoting mismatches).
+            let mut args = vec![
+                "new-window".into(),
+                "-n".into(),
+                label,
+                "-c".into(),
+                project.display().to_string(),
+                "--".into(),
+            ];
+            args.extend(attach_argv(
+                hegn,
+                vm,
+                attach_project,
+                command.as_deref(),
+                spec.bar,
+            ));
             Ok(LaunchAction::Spawn {
                 program: "tmux".into(),
-                args: vec![
-                    "new-window".into(),
-                    "-n".into(),
-                    label,
-                    "-c".into(),
-                    project.display().to_string(),
-                    pane_command,
-                ],
+                args,
             })
         }
         Integration::Herdr => {
@@ -188,18 +200,14 @@ pub fn action(
     }
 }
 
-/// Build the `hegn attach` command used inside tmux/herdr panes.
-///
-/// A project selector is preferred because it also sets the guest working
-/// directory and environment. Without one, the VM is targeted explicitly so a
-/// VM that is not also a registered project still resolves.
-pub fn attach_shell_command(
+/// Build the direct argument vector for `hegn attach`.
+fn attach_argv(
     hegn: &Path,
     vm: &str,
     project: Option<&Path>,
     command: Option<&str>,
     bar: bool,
-) -> String {
+) -> Vec<String> {
     let mut argv = vec![hegn.to_string_lossy().into_owned()];
     // tmux/herdr panes start from their own server environment, so pass the
     // config explicitly instead of relying on environment inheritance.
@@ -209,7 +217,11 @@ pub fn attach_shell_command(
     }
     argv.push("attach".into());
     if let Some(project) = project.filter(|path| !path.as_os_str().is_empty()) {
-        argv.push(project.display().to_string());
+        let project = project.display().to_string();
+        if project.starts_with('-') {
+            argv.push("--".into());
+        }
+        argv.push(project);
     } else {
         // The first positional of `hegn attach` is a project name. Target the
         // VM explicitly so a VM that is not also a registered project still
@@ -224,8 +236,47 @@ pub fn attach_shell_command(
     if !bar {
         argv.push("--no-bar".into());
     }
-    argv.iter()
-        .map(|arg| shell_quote(arg))
+    argv
+}
+
+/// Quote one argument safely for both POSIX shells (`sh`/`bash`/`zsh`) and
+/// `fish` (where `\` inside single quotes escapes `'` and `\`).
+fn shell_quote_cross_shell(value: &str) -> String {
+    if !value.is_empty()
+        && value
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || "-_./:=@%+,".contains(ch))
+    {
+        return value.to_string();
+    }
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('\'');
+    for ch in value.chars() {
+        match ch {
+            '\'' => out.push_str(r#"'\''"#),
+            '\\' => out.push_str(r"'\\'"),
+            other => out.push(other),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Build the `hegn attach` command used inside tmux/herdr panes.
+///
+/// A project selector is preferred because it also sets the guest working
+/// directory and environment. Without one, the VM is targeted explicitly so a
+/// VM that is not also a registered project still resolves.
+pub fn attach_shell_command(
+    hegn: &Path,
+    vm: &str,
+    project: Option<&Path>,
+    command: Option<&str>,
+    bar: bool,
+) -> String {
+    attach_argv(hegn, vm, project, command, bar)
+        .iter()
+        .map(|arg| shell_quote_cross_shell(arg))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -573,5 +624,11 @@ mod tests {
                 assert_eq!(integration.resolve().label(), integration.label());
             }
         }
+    }
+
+    #[test]
+    fn cross_shell_quoting_escapes_backslashes_for_fish_and_posix() {
+        let quoted = shell_quote_cross_shell(r"a\';id;#");
+        assert_eq!(quoted, r"'a'\\''\'';id;#'");
     }
 }

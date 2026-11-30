@@ -31,6 +31,24 @@ refuse_symlinked_parent() {{
   done
   return 0
 }}
+copy_dir_safe() {{
+  local src_dir="$1" dst_dir="$2" dir_mode="$3"
+  if [ -L "$dst_dir" ]; then rm -f -- "$dst_dir"; fi
+  install -d -m "$dir_mode" -- "$dst_dir"
+  local rel src_item dst_item
+  while IFS= read -r -d '' src_item; do
+    rel="${{src_item#"$src_dir"/}}"
+    dst_item="$dst_dir/$rel"
+    if [ -L "$dst_item" ]; then rm -f -- "$dst_item"; fi
+    if [ -d "$src_item" ]; then
+      refuse_symlinked_parent "$dst_item" || continue
+      install -d -m 0700 -- "$dst_item"
+    elif [ -f "$src_item" ]; then
+      refuse_symlinked_parent "$dst_item" || continue
+      install -m 0600 -- "$src_item" "$dst_item"
+    fi
+  done < <(find "$src_dir" -mindepth 1 -print0)
+}}
 while IFS=$'\t' read -r kind bundle target mode; do
   [ -n "$kind" ] || continue
   case "$kind" in
@@ -38,26 +56,24 @@ while IFS=$'\t' read -r kind bundle target mode; do
       src="$PROFILE/files/$bundle"
       [ -f "$src" ] || continue
       refuse_symlinked_parent "$target" || continue
-      if [ -L "$target" ]; then rm -f "$target"; fi
+      if [ -L "$target" ]; then rm -f -- "$target"; fi
       mkdir -p -- "$(dirname -- "$target")"
-      install -m "${{mode:-0600}}" "$src" "$target"
+      install -m "${{mode:-0600}}" -- "$src" "$target"
       ;;
     d)
       src="$PROFILE/files/$bundle"
       [ -d "$src" ] || continue
       refuse_symlinked_parent "$target" || continue
-      if [ -L "$target" ]; then rm -f "$target"; fi
-      install -d -m "${{mode:-0700}}" "$target"
-      cp -a "$src/." "$target/"
+      copy_dir_safe "$src" "$target" "${{mode:-0700}}"
       ;;
     s)
       src="$PROFILE/skills/$bundle"
       [ -d "$src" ] || continue
       refuse_symlinked_parent "$target" || continue
       mkdir -p -- "$(dirname -- "$target")"
-      if [ -L "$target" ] || [ -f "$target" ]; then rm -f "$target"; fi
-      if [ -d "$target" ]; then rm -rf "$target"; fi
-      ln -s "$src" "$target"
+      if [ -L "$target" ] || [ -f "$target" ]; then rm -f -- "$target"; fi
+      if [ -d "$target" ]; then rm -rf -- "$target"; fi
+      ln -s -- "$src" "$target"
       ;;
   esac
 done < "$PROFILE/manifest"
