@@ -94,24 +94,28 @@ pub(crate) fn network_command(command: NetworkCommands, config: Config, json: bo
             user,
             dry_run,
             persist,
+            explicit_endpoints,
+            endpoints: cli_endpoints,
         } => {
             let user = user
                 .or_else(|| std::env::var("SUDO_USER").ok())
                 .or_else(|| std::env::var("USER").ok())
                 .context("could not determine the TAP owner; pass --user NAME")?;
+            let endpoints = if explicit_endpoints {
+                cli_endpoints
+            } else {
+                config.endpoint_ports()
+            };
             if dry_run {
                 if persist {
                     println!("# then install and enable hegn-network.service");
                 }
-                println!(
-                    "{}",
-                    crate::network::setup_script(&user, &config.endpoint_ports())?
-                );
+                println!("{}", crate::network::setup_script(&user, &endpoints)?);
                 return Ok(0);
             }
-            crate::network::setup(&user, &config.endpoint_ports())?;
+            crate::network::setup(&user, &endpoints)?;
             if persist {
-                crate::network::install_boot_service(&user).context(
+                crate::network::install_boot_service(&user, &endpoints).context(
                     "the network guard is active, but the boot service could not be installed",
                 )?;
             }
