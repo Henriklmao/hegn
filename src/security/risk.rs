@@ -167,11 +167,11 @@ impl CommandWalk {
         }
     }
 
-    fn collect(&mut self, command: &str, depth: usize) {
+    fn collect(&mut self, command: &str, base: usize) {
         if self.truncated {
             return;
         }
-        if depth > MAX_NESTING_DEPTH {
+        if base > MAX_NESTING_DEPTH {
             self.truncated = true;
             return;
         }
@@ -183,29 +183,64 @@ impl CommandWalk {
         self.work += cost;
 
         let scan = shell::scan(command);
+        let mut payload_cursor = 0usize;
         for (index, segment) in scan.segments.iter().enumerate() {
             if self.segments.len() >= MAX_SEGMENTS {
                 self.truncated = true;
                 return;
             }
             let scope = scan.segment_scopes.get(index).copied().unwrap_or((0, 0));
-            // When collecting nested payloads (depth > 0), keep subshell scopes
-            // isolated from outer commands by resetting to root on entry.
-            let adjusted_scope = if depth == 0 {
+            // A substitution expands before its anchor segment runs. Give each
+            // payload a fresh scope slot that inherits the current directory,
+            // so `cd` inside one substitution cannot move a sibling or the
+            // outer command, while an enclosing `cd` is still visible.
+            while payload_cursor < scan.payloads.len()
+                && scan
+                    .payload_segments
+                    .get(payload_cursor)
+                    .copied()
+                    .unwrap_or(usize::MAX)
+                    == index
+            {
+                let payload = scan.payloads[payload_cursor].clone();
+                self.collect(&payload, base.saturating_add(scope.0).saturating_add(1));
+                payload_cursor += 1;
+                if self.truncated {
+                    return;
+                }
+            }
+            let adjusted_scope = if base == 0 {
                 scope
             } else if index == 0 {
-                (scope.0, 0)
+                // Cut off slots left behind by earlier payloads, then inherit
+                // the parent's working directory into the payload's own slot.
+                (base.saturating_add(scope.0), base.saturating_sub(1))
             } else {
-                scope
+                (base.saturating_add(scope.0), base.saturating_add(scope.1))
             };
             self.segments.push(segment.clone());
             self.segment_scopes.push(adjusted_scope);
             if let Some(payload) = wrapped_command(segment) {
-                self.collect(&payload, depth + 1);
+                self.collect(&payload, base.saturating_add(scope.0).saturating_add(1));
+                if self.truncated {
+                    return;
+                }
             }
         }
-        for payload in scan.payloads {
-            self.collect(&payload, depth + 1);
+        // A payload after the last separator belongs to the trailing segment,
+        // which is already handled above; keep a defensive path for anchors
+        // that point past the flushed segment list.
+        let trailing_depth = scan.segment_scopes.last().map(|scope| scope.0).unwrap_or(0);
+        while payload_cursor < scan.payloads.len() {
+            let payload = scan.payloads[payload_cursor].clone();
+            self.collect(
+                &payload,
+                base.saturating_add(trailing_depth).saturating_add(1),
+            );
+            payload_cursor += 1;
+            if self.truncated {
+                return;
+            }
         }
     }
 }
@@ -524,17 +559,49 @@ fn env_split_string_command(words: &[String]) -> Option<String> {
                     let joined = parts.join(" ");
                     return (!joined.trim().is_empty()).then_some(joined);
                 }
-                if let Some(rest) = arg.strip_prefix("-S")
-                    && !rest.is_empty()
-                {
-                    let mut parts = vec![rest.to_string()];
-                    if let Some(tail) = join_from(words, cursor + 1) {
-                        parts.push(tail);
-                    }
-                    let joined = parts.join(" ");
-                    return (!joined.trim().is_empty()).then_some(joined);
-                }
                 if arg.starts_with('-') && arg != "-" {
+                    // `env` accepts bundled short options, so `-iS` means
+                    // `-i -S <arg>` and must still expose the split string.
+                    if !arg.starts_with("--") {
+                        let cluster = &arg[1..];
+                        let mut next = None;
+                        let mut split_payload = None;
+                        for (offset, flag) in cluster.char_indices() {
+                            match flag {
+                                'i' | '0' | 'v' => {}
+                                'u' | 'C' => {
+                                    let rest = &cluster[offset + flag.len_utf8()..];
+                                    next = Some(if rest.is_empty() {
+                                        cursor + 2
+                                    } else {
+                                        cursor + 1
+                                    });
+                                    break;
+                                }
+                                'S' => {
+                                    let rest = &cluster[offset + flag.len_utf8()..];
+                                    let mut parts = Vec::new();
+                                    if !rest.is_empty() {
+                                        parts.push(rest.to_string());
+                                    }
+                                    if let Some(tail) = join_from(words, cursor + 1) {
+                                        parts.push(tail);
+                                    }
+                                    split_payload = Some(parts.join(" "));
+                                    next = Some(cursor + 1);
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        }
+                        if let Some(next_cursor) = next {
+                            if let Some(joined) = split_payload {
+                                return (!joined.trim().is_empty()).then_some(joined);
+                            }
+                            cursor = next_cursor;
+                            continue;
+                        }
+                    }
                     cursor += if option_takes_value("env", arg) { 2 } else { 1 };
                 } else if is_assignment(arg) {
                     cursor += 1;
@@ -1620,13 +1687,21 @@ mod tests {
             "cd /projects/parser; cd ..; rm -rf cli",
             "rm -rf /projects/..",
             "rm -rf *",
+            "cd /projects/parser && echo \"$(rm -rf src)\"",
+            "cd /projects/parser && echo \"$(cd /tmp)\" && echo \"$(rm -rf src)\"",
+            "cd /projects/parser && echo \"$(cd /tmp)\" \"$(rm -rf src)\"",
+            "cd /projects/parser && echo \"$(date)\" && rm -rf sub",
         ] {
             assert!(
                 detect_workspace_risk_with_policy(command, &policy).is_some(),
                 "{command:?} must be detected"
             );
         }
-        for command in ["cd /tmp && rm -rf build", "cd /projects && ls"] {
+        for command in [
+            "cd /tmp && rm -rf build",
+            "cd /projects && ls",
+            "cd /tmp && echo \"$(rm -rf build)\"",
+        ] {
             assert!(
                 detect_workspace_risk_with_policy(command, &policy).is_none(),
                 "{command:?} is ordinary work"
@@ -1647,6 +1722,9 @@ mod tests {
             "sh +e -c 'rm -rf /projects/parser'",
             "su --command='rm -rf /projects/parser'",
             "env -S 'rm -rf /projects/parser'",
+            "env -iS 'rm -rf /projects/parser'",
+            "env -ivS 'rm -rf /projects/parser'",
+            "env -uHOME -S 'rm -rf /projects/parser'",
             "cd -- /projects/parser && rm -rf .",
             "cd -P /projects/parser && rm -rf .",
             "(cd /tmp) && rm -rf projects/parser",
@@ -1664,6 +1742,17 @@ mod tests {
         let huge = "a".repeat(MAX_SCAN_CHARS + 1);
         let risk = detect_workspace_risk_with_policy(&huge, &policy).unwrap();
         assert_eq!(risk.title, UNINSPECTABLE_TITLE);
+    }
+
+    #[test]
+    fn env_without_split_string_has_no_payload() {
+        let policy = policy();
+        for command in ["env -i true", "env -uS true", "env -C/tmp true"] {
+            assert!(
+                detect_workspace_risk_with_policy(command, &policy).is_none(),
+                "{command:?} is ordinary work"
+            );
+        }
     }
 
     #[test]
