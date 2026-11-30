@@ -296,62 +296,66 @@ impl VmRegistry {
 
     pub fn summaries(&self) -> Result<Vec<VmSummary>> {
         let registry = ProjectRegistry::load(&self.config.state_dir)?;
+        let default_vm_bin = self.config.vm_binary();
         let summaries = self
             .store
             .list()?
             .into_iter()
-            .map(|vm| self.summary_with(&registry, vm))
+            .map(|vm| self.summary_with(&registry, &default_vm_bin, vm))
             .collect();
         Ok(summaries)
     }
 
     pub fn summary(&self, vm: VmConfig) -> VmSummary {
+        let default_vm_bin = self.config.vm_binary();
         match ProjectRegistry::load(&self.config.state_dir) {
-            Ok(registry) => self.summary_with(&registry, vm),
-            Err(_) => self.summary_with_empty_registry(vm),
+            Ok(registry) => self.summary_with(&registry, &default_vm_bin, vm),
+            Err(_) => self.summary_with_empty_registry(&default_vm_bin, vm),
         }
     }
 
-    fn summary_with_empty_registry(&self, vm: VmConfig) -> VmSummary {
-        self.summary_fields(&vm, None, None, 0, None)
+    fn summary_with_empty_registry(&self, default_vm_bin: &Path, vm: VmConfig) -> VmSummary {
+        self.summary_fields(&vm, default_vm_bin, None, None, 0, None)
     }
 
-    fn summary_with(&self, registry: &ProjectRegistry, vm: VmConfig) -> VmSummary {
+    fn summary_with(
+        &self,
+        registry: &ProjectRegistry,
+        default_vm_bin: &Path,
+        vm: VmConfig,
+    ) -> VmSummary {
         let paths = super::manager::VmPaths::from_vm(&self.config, &vm);
         let session: Option<super::manager::SessionRecord> =
-            std::fs::read_to_string(&paths.session)
+            crate::shared::fs::read_to_string_bounded(&paths.session, 1024 * 1024)
                 .ok()
                 .and_then(|raw| serde_json::from_str(&raw).ok());
         let membership = super::manager::MembershipManifest::load(&paths.membership).ok();
-        let exported = registry.exported_members(&vm.name);
-        let members = membership
-            .as_ref()
-            .map(|manifest| manifest.members.len())
-            .unwrap_or(exported.len());
-        let project = membership
-            .as_ref()
-            .and_then(|manifest| {
-                manifest
-                    .members
-                    .iter()
-                    .find(|member| member.name == manifest.primary)
-                    .or_else(|| manifest.members.first())
-                    .map(|member| member.path.clone())
-            })
-            .or_else(|| {
-                exported
-                    .iter()
-                    .find(|entry| vm.primary.as_deref() == Some(entry.name.as_str()))
-                    .or_else(|| exported.first())
-                    .map(|entry| entry.path.clone())
-            })
-            .unwrap_or_default();
-        self.summary_fields(&vm, session, Some(project), members, None)
+        let (members, project) = if let Some(manifest) = &membership {
+            let project = manifest
+                .members
+                .iter()
+                .find(|member| member.name == manifest.primary)
+                .or_else(|| manifest.members.first())
+                .map(|member| member.path.clone())
+                .unwrap_or_default();
+            (manifest.members.len(), project)
+        } else {
+            let exported = registry.exported_members(&vm.name);
+            let project = exported
+                .iter()
+                .find(|entry| vm.primary.as_deref() == Some(entry.name.as_str()))
+                .or_else(|| exported.first())
+                .map(|entry| entry.path.clone())
+                .unwrap_or_default();
+            (exported.len(), project)
+        };
+        self.summary_fields(&vm, default_vm_bin, session, Some(project), members, None)
     }
 
     fn summary_fields(
         &self,
         vm: &VmConfig,
+        default_vm_bin: &Path,
         session: Option<super::manager::SessionRecord>,
         project: Option<PathBuf>,
         members: usize,
@@ -360,9 +364,17 @@ impl VmRegistry {
         let vm_pid = session.as_ref().map(|session| session.vm_pid);
         let binary = session
             .as_ref()
-            .and_then(|session| session.vm_binary.clone())
-            .unwrap_or_else(|| self.config.vm_binary());
-        let alive = vm_pid.is_some_and(|pid| process_matches(pid, &binary));
+            .and_then(|session| session.vm_binary.as_deref())
+            .filter(|path| {
+                path.is_absolute()
+                    && path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        n == "cloud-hypervisor"
+                            || n == crate::config::CLOUD_HYPERVISOR_STATIC
+                            || *path == default_vm_bin
+                    })
+            })
+            .unwrap_or(default_vm_bin);
+        let alive = vm_pid.is_some_and(|pid| process_matches(pid, binary));
         let project = project.unwrap_or_default();
         VmSummary {
             name: vm.name.clone(),
@@ -372,7 +384,7 @@ impl VmRegistry {
             project: project.clone(),
             workspace: project,
             state: if alive { "running" } else { "stopped" }.to_string(),
-            vm_pid: vm_pid.filter(|pid| process_matches(*pid, &binary)),
+            vm_pid: vm_pid.filter(|_| alive),
             serial_log: session.and_then(|session| session.serial_log),
             config_path: self
                 .store

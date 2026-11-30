@@ -570,7 +570,7 @@ impl VmManager {
         let _lock = self.lock(&paths)?;
         let name = crate::session::snapshot::sanitize_name(name)?;
         let store = SnapshotStore::new(&self.config.snapshots_dir);
-        let prepared = store.prepare_staged(&name)?;
+        let prepared = store.prepare_staged_for_vm(&self.vm.name, &name)?;
         let client = CloudHypervisorClient::new(&paths.api_socket);
 
         if let Err(err) = client.pause().await {
@@ -589,18 +589,19 @@ impl VmManager {
             return Err(err);
         }
 
-        if let Err(err) = secure_snapshot_dir(&prepared.dir) {
-            // Snapshot memory can contain credentials; do not keep a snapshot
-            // whose permissions we could not tighten.
+        // Move the finished snapshot out of the VMM's Landlock view *before*
+        // validating and tightening file permissions, so the VMM cannot race
+        // `secure_snapshot_dir` inside `.staging/<vm>/`.
+        if let Err(err) = store.finalize(&prepared) {
             let _ = client.resume().await;
             let _ = fs::remove_dir_all(&prepared.dir);
             return Err(err);
         }
-        // Move the finished snapshot out of the VMM's Landlock view before it
-        // becomes a durable checkpoint.
-        if let Err(err) = store.finalize(&prepared) {
+        if let Err(err) = secure_snapshot_dir(&prepared.final_dir) {
+            // Snapshot memory can contain credentials; do not keep a snapshot
+            // whose permissions we could not tighten.
             let _ = client.resume().await;
-            let _ = fs::remove_dir_all(&prepared.dir);
+            let _ = fs::remove_dir_all(&prepared.final_dir);
             return Err(err);
         }
         // Capture membership and boot inputs from the VM that produced this
@@ -763,7 +764,7 @@ pub(super) async fn restore_snapshot_locked(
         .context("the recorded membership lost its primary project")?;
     paths.ensure()?;
     config.ensure_dirs()?;
-    SnapshotStore::new(&config.snapshots_dir).ensure_staging()?;
+    SnapshotStore::new(&config.snapshots_dir).ensure_staging_for_vm(&vm.name)?;
     if !snapshot.dir.is_dir() {
         bail!("snapshot directory {} is missing", snapshot.dir.display());
     }
@@ -830,10 +831,15 @@ pub(super) async fn restore_snapshot_locked(
         );
     }
     // The control TAP is reserved in every mode; guarded mode adds the data
-    // TAP. Off mode still gets a control link for SSH and metadata.
+    // TAP. Off mode still gets a control link for SSH and metadata. If an
+    // existing VM is still running we must NOT release its live TAP reservation
+    // if pre-stop validation fails.
+    let had_running = existing.is_some();
     let network_lease = network::acquire(config, vm)?;
     if let Err(err) = manager.persist_network_index(network_lease.slot) {
-        network::release(config, &vm.name);
+        if !had_running {
+            network::release(config, &vm.name);
+        }
         return Err(err);
     }
     // The snapshot embeds its device tree. Never silently restore a NIC that
@@ -842,11 +848,20 @@ pub(super) async fn restore_snapshot_locked(
     let snapshot_nics = match snapshot_network_taps(&snapshot.dir) {
         Ok(nics) => nics,
         Err(err) => {
-            network::release(config, &vm.name);
+            if !had_running {
+                network::release(config, &vm.name);
+            }
             return Err(err);
         }
     };
-    validate_snapshot_taps(&snapshot.name, &vm.name, &network_lease, &snapshot_nics)?;
+    if let Err(err) =
+        validate_snapshot_taps(&snapshot.name, &vm.name, &network_lease, &snapshot_nics)
+    {
+        if !had_running {
+            network::release(config, &vm.name);
+        }
+        return Err(err);
+    }
 
     // Stop the old VM, relay and every member filesystem daemon. The sockets
     // are freed and recreated below with the same paths the snapshot expects.
@@ -855,14 +870,15 @@ pub(super) async fn restore_snapshot_locked(
             .as_ref()
             .and_then(|session| session.vm_binary.as_ref()),
     );
+    let virtiofsd_bin = super::process::resolved_virtiofsd_bin(config);
     if let Some(session) = &existing {
         terminate(session.vm_pid, &existing_vm_binary);
         terminate_relay(session.relay_pid, &hegn);
         for pid in &session.virtiofs_pids {
-            terminate(*pid, &config.virtiofsd_bin);
+            terminate(*pid, &virtiofsd_bin);
         }
         if session.profile_virtiofs_pid != 0 {
-            terminate(session.profile_virtiofs_pid, &config.virtiofsd_bin);
+            terminate(session.profile_virtiofs_pid, &virtiofsd_bin);
         }
     }
     if let Some(pid) = read_pid(&paths.vm_pid) {
@@ -1058,13 +1074,13 @@ impl RestoreRollback<'_> {
     fn commit(&mut self) {
         self.armed = true;
         for process in self.members.drain(..) {
-            std::mem::forget(process);
+            super::process::reap_child(process.into_child());
         }
         if let Some(process) = self.profile.take() {
-            std::mem::forget(process);
+            super::process::reap_child(process.into_child());
         }
         if let Some(child) = self.vm.take() {
-            std::mem::forget(child);
+            super::process::reap_child(child);
         }
         self.relay_pid = 0;
     }

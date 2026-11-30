@@ -327,7 +327,7 @@ write_files:
         provision=ok
       fi
       if [ -d /var/lib/apt/lists ] && [ -z "$(find /var/lib/apt/lists -maxdepth 0 -mmin -360 2>/dev/null)" ]; then
-        if ! apt-get update -qq >/tmp/hegn-health.log 2>&1; then
+        if ! apt-get update -qq >/run/hegn-health.log 2>&1; then
           reason=offline
         fi
       fi

@@ -14,6 +14,7 @@ impl VmManager {
     pub(super) fn cleanup_stale(&self) {
         let paths = self.paths();
         let binary = self.config.vm_binary();
+        let virtiofsd_bin = super::process::resolved_virtiofsd_bin(&self.config);
         if let Some(session) = self.session() {
             if process_matches(session.vm_pid, &binary) {
                 return;
@@ -23,13 +24,13 @@ impl VmManager {
                 terminate_relay(session.relay_pid, &binary);
             }
             for pid in &session.virtiofs_pids {
-                terminate(*pid, &self.config.virtiofsd_bin);
+                terminate(*pid, &virtiofsd_bin);
             }
             if session.profile_virtiofs_pid != 0 {
-                terminate(session.profile_virtiofs_pid, &self.config.virtiofsd_bin);
+                terminate(session.profile_virtiofs_pid, &virtiofsd_bin);
             }
         }
-        terminate_indexed_members(&paths, &self.config.virtiofsd_bin);
+        terminate_indexed_members(&paths, &virtiofsd_bin);
         // The worker may outlive a crashed session; terminate it before the
         // next VM starts so it cannot checkpoint the wrong VM.
         if let Ok(binary) = hegn_binary()

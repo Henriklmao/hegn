@@ -74,6 +74,7 @@ impl VmManager {
             bail!("no VM session found in {}", paths.run_dir.display());
         }
         let vm_binary = self.trusted_vm_binary(session.as_ref().and_then(|s| s.vm_binary.as_ref()));
+        let virtiofsd_bin = super::process::resolved_virtiofsd_bin(&self.config);
 
         if let Some(pid) = vm_pid {
             terminate(pid, &vm_binary);
@@ -82,10 +83,10 @@ impl VmManager {
             terminate_relay(pid, &hegn);
         }
         for pid in member_pids {
-            terminate(pid, &self.config.virtiofsd_bin);
+            terminate(pid, &virtiofsd_bin);
         }
         if let Some(pid) = profile_virtiofs_pid {
-            terminate(pid, &self.config.virtiofsd_bin);
+            terminate(pid, &virtiofsd_bin);
         }
         if let Some(pid) = autosave_pid {
             terminate_autosave(pid, &hegn);

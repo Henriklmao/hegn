@@ -222,6 +222,7 @@ impl VmManager {
             .truncate(false)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&paths.lock)
             .with_context(|| format!("failed to open {}", paths.lock.display()))?;
         // Safety: `file` is a valid, open descriptor for the lock file.
@@ -313,6 +314,12 @@ impl VmManager {
                 if cloud_init_finished(log) {
                     break;
                 }
+                if !self.is_running() {
+                    bail!(
+                        "VM '{}' exited while cloud-init was still running",
+                        self.vm.name
+                    );
+                }
                 std::thread::sleep(Duration::from_millis(500));
             }
         }
@@ -389,6 +396,12 @@ impl VmManager {
                     self.vm.name
                 ),
                 ProvisionState::Pending => {}
+            }
+            if !self.is_running() {
+                bail!(
+                    "VM '{}' exited while harness provisioning was still in progress",
+                    self.vm.name
+                );
             }
             if Instant::now() >= deadline {
                 bail!(

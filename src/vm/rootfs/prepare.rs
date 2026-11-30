@@ -38,6 +38,7 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     let result = (|| -> Result<()> {
         let mut source = fs::OpenOptions::new()
             .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&config.rootfs_image)
             .with_context(|| format!("failed to open {}", config.rootfs_image.display()))?;
         let mut target = fs::OpenOptions::new()
@@ -47,14 +48,15 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
             .with_context(|| format!("failed to create {}", tmp.display()))?;
-        // FICLONE is supported by btrfs/XFS/overlayfs. Fall back to a full
-        // copy on filesystems without reflink support.
+        // FICLONE is supported by btrfs/XFS/overlayfs. Fall back to a
+        // sparse-aware copy on filesystems without reflink support so multi-GiB
+        // sparse raw images do not materialize gigabytes of zero blocks.
         use std::os::unix::io::AsRawFd;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
+        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
         let cloned = unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0;
         if !cloned {
             target.set_len(0)?;
-            std::io::copy(&mut source, &mut target)?;
+            copy_sparse(&mut source, &mut target)?;
         }
         target.sync_all()?;
         fs::rename(&tmp, &dest).with_context(|| format!("failed to install {}", dest.display()))?;
@@ -66,6 +68,59 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     result?;
     grow_rootfs(config, &dest)?;
     Ok(dest)
+}
+
+/// Copy `source` to `target`, preserving sparse holes via `SEEK_DATA`/`SEEK_HOLE`
+/// when supported by the filesystem.
+fn copy_sparse(source: &mut fs::File, target: &mut fs::File) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+
+    let total_len = source.metadata()?.len();
+    target.set_len(total_len)?;
+    if total_len == 0 {
+        return Ok(());
+    }
+
+    let src_fd = source.as_raw_fd();
+    let mut offset: u64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+    while offset < total_len {
+        let data_start = unsafe { libc::lseek(src_fd, offset as libc::off_t, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                // Rest of the file is a trailing sparse hole; `set_len` already sized it.
+                return Ok(());
+            }
+            // Filesystem does not support SEEK_DATA: fall back to a regular buffered copy.
+            source.seek(SeekFrom::Start(0))?;
+            target.seek(SeekFrom::Start(0))?;
+            std::io::copy(source, target)?;
+            return Ok(());
+        }
+        let data_start = data_start as u64;
+        let hole_start = unsafe { libc::lseek(src_fd, data_start as libc::off_t, libc::SEEK_HOLE) };
+        let data_end = if hole_start < 0 {
+            total_len
+        } else {
+            (hole_start as u64).min(total_len)
+        };
+        source.seek(SeekFrom::Start(data_start))?;
+        target.seek(SeekFrom::Start(data_start))?;
+        let mut remaining = data_end.saturating_sub(data_start);
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let read = source.read(&mut buf[..to_read])?;
+            if read == 0 {
+                break;
+            }
+            target.write_all(&buf[..read])?;
+            remaining -= read as u64;
+        }
+        offset = data_end;
+    }
+    Ok(())
 }
 
 /// Grow the guest disk before the first boot. Cloud-init installs the harness

@@ -196,6 +196,11 @@ pub(super) fn restore_args(
 }
 
 pub(super) fn common_args(config: &Config, paths: &VmPaths) -> Vec<OsString> {
+    let store = SnapshotStore::new(&config.snapshots_dir);
+    let staging = paths
+        .vm_name()
+        .and_then(|name| store.staging_dir_for_vm(name).ok())
+        .unwrap_or_else(|| store.staging_dir());
     let args: Vec<OsString> = vec![
         "--api-socket".into(),
         paths.api_socket.clone().into_os_string(),
@@ -208,16 +213,11 @@ pub(super) fn common_args(config: &Config, paths: &VmPaths) -> Vec<OsString> {
         // Landlock is applied per process, so both a cold boot and a restore
         // ask for it explicitly.
         "--landlock".into(),
-        // Cloud Hypervisor applies Landlock at VM create. Snapshot writes
-        // happen later, so the snapshot root has to be granted up front.
+        // Cloud Hypervisor applies Landlock at VM create. Grant only this VM's
+        // isolated staging directory so one VMM can never inspect or tamper
+        // with another VM's in-flight memory snapshot.
         "--landlock-rules".into(),
-        format!(
-            "path={},access=rw",
-            SnapshotStore::new(&config.snapshots_dir)
-                .staging_dir()
-                .display()
-        )
-        .into(),
+        format!("path={},access=rw", staging.display()).into(),
     ];
     args
 }
@@ -474,7 +474,8 @@ mod tests {
             joined.contains(&format!(
                 "path={},access=rw",
                 SnapshotStore::new(&config.snapshots_dir)
-                    .staging_dir()
+                    .staging_dir_for_vm(&vm.name)
+                    .unwrap()
                     .display()
             )),
             "{joined}"
@@ -829,7 +830,7 @@ mod tests {
     #[test]
     fn common_args_always_enable_the_sandbox() {
         let dir = tempfile::tempdir().unwrap();
-        let (config, _vm, _plan, paths, _manager) = plan_and_paths(dir.path());
+        let (config, vm, _plan, paths, _manager) = plan_and_paths(dir.path());
 
         let boot = strings(&common_args(&config, &paths)).join(" ");
         assert!(boot.contains("--seccomp true"), "{boot}");
@@ -838,7 +839,8 @@ mod tests {
             boot.contains(&format!(
                 "path={},access=rw",
                 SnapshotStore::new(&config.snapshots_dir)
-                    .staging_dir()
+                    .staging_dir_for_vm(&vm.name)
+                    .unwrap()
                     .display()
             )),
             "{boot}"
