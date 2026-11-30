@@ -319,16 +319,19 @@ pub fn classify_stderr(stderr: &str) -> Option<ClassifiedError> {
 
 /// Format `UserKnownHostsFile=<path>` safely for OpenSSH's `ssh_config`
 /// option parser: escape `%` tokens (`%` -> `%%`) and quote paths containing
-/// whitespace or quote characters so OpenSSH cannot split them into multiple
-/// paths or expand tokens.
+/// whitespace, quote characters or backslashes so OpenSSH cannot split them
+/// into multiple paths or expand tokens.
 fn format_ssh_known_hosts_option(path: &Path) -> OsString {
     if let Some(text) = path.to_str() {
         let escaped = text.replace('%', "%%");
         let needs_quotes = escaped
             .chars()
-            .any(|c| c.is_whitespace() || c == '"' || c == '\'');
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
         if needs_quotes {
-            let quoted = escaped.replace('"', "");
+            // Inside double quotes OpenSSH turns `\"` into a literal quote and
+            // `\\` into a literal backslash; single quotes are literal. Escape
+            // backslashes first so the quote escapes are not doubled again.
+            let quoted = escaped.replace('\\', "\\\\").replace('"', "\\\"");
             return OsString::from(format!("UserKnownHostsFile=\"{quoted}\""));
         }
         return OsString::from(format!("UserKnownHostsFile={escaped}"));
@@ -383,6 +386,47 @@ mod tests {
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn known_hosts_option_quotes_and_escapes_the_path() {
+        let cases = [
+            (
+                "/tmp/hegn/known_hosts",
+                "UserKnownHostsFile=/tmp/hegn/known_hosts",
+            ),
+            (
+                "/tmp/known hosts",
+                "UserKnownHostsFile=\"/tmp/known hosts\"",
+            ),
+            (
+                "/tmp/it's/known_hosts",
+                "UserKnownHostsFile=\"/tmp/it's/known_hosts\"",
+            ),
+            (
+                "/tmp/known\"hosts",
+                "UserKnownHostsFile=\"/tmp/known\\\"hosts\"",
+            ),
+            (
+                "/tmp/known\\hosts",
+                "UserKnownHostsFile=\"/tmp/known\\\\hosts\"",
+            ),
+            (
+                "/tmp/50%/known_hosts",
+                "UserKnownHostsFile=/tmp/50%%/known_hosts",
+            ),
+            (
+                "/tmp/a b\"c\\d%/known_hosts",
+                "UserKnownHostsFile=\"/tmp/a b\\\"c\\\\d%%/known_hosts\"",
+            ),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                format_ssh_known_hosts_option(Path::new(path)),
+                OsString::from(expected),
+                "{path}"
+            );
+        }
     }
 
     #[test]
