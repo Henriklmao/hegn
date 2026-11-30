@@ -1,220 +1,214 @@
 # Harnesses, profiles and launch commands
 
-A **harness** is the coding agent that runs inside a VM, such as OpenCode or
-Claude Code. This page covers three things:
-
-- which harnesses exist and what they install,
-- how **profiles** give a harness your API keys, config files and skills,
-- how **launch commands** start the agent in a terminal.
+A **harness** is the coding agent that runs inside a VM, such as OpenCode or Claude
+Code. A **profile** gives it your API keys, config files and skills. A **launch
+command** starts it in a terminal.
 
 - [Harness presets](#harness-presets)
-- [Harness profiles](#harness-profiles)
+- [Profiles and API keys](#profiles-and-api-keys)
 - [Skill sync](#skill-sync)
-- [Launch commands and terminal integrations](#launch-commands-and-terminal-integrations)
+- [Launch commands](#launch-commands)
 
 ---
 
 ## Harness presets
 
-The preset list and the first-boot process are described in
-[Getting started](getting-started.md#harness-presets). In short: each preset
-installs its runtime and CLI in the guest on first boot. Provisioning runs on
-every boot until it succeeds, and it needs the guest to have working DNS and
-the guarded network.
+In the TUI, press `n` to create a VM and pick its harness and toolchain configs. From the CLI:
 
-hegn fingerprints the plan it will install and stores the digest in the guest.
-The fingerprint covers the package list, the selected toolchain configs and the
-bodies of the toolchain and harness install commands, so editing an install
-command re-provisions instead of leaving the VM on the old toolchain. A separate
-toolchain digest lets a package-only change skip the downloads: the boot log then
-shows `hegn: toolchain configs unchanged`.
+```bash
+hegn vm create my-app --harness opencode
+hegn vm create my-app --harness claude-code --profile rust,python
+```
 
-Node presets upgrade Jammy's old package to Node.js 22 from NodeSource inside the
-guest.
+| `--harness` | Installs | Command started |
+| --- | --- | --- |
+| `shell` (default) | Base tools only. No agent. | login shell |
+| `opencode` | Node.js 22, `opencode-ai` | `opencode` |
+| `claude-code` | Node.js 22, `@anthropic-ai/claude-code` | `claude` |
+| `codex` | Node.js 22, `@openai/codex` | `codex` |
+| `pi` | Node.js 22, `@earendil-works/pi-coding-agent` | `pi` |
+| `prime-agent` | Python 3, pip, venv, Prime Agent install script | `prime-agent` |
+| `aider` | Python 3, pip, `aider-chat` | `aider` |
+| `gemini-cli` | Node.js 22, `@google/gemini-cli` | `gemini` |
+
+Every preset includes the base tools `git`, `curl`, `ca-certificates`, `ripgrep`,
+`fd-find`, `less` and `jq`. Presets for Node.js also install `build-essential`.
+Node.js 22 comes from NodeSource when the guest has no Node.js or an older one.
+
+`--profile` adds toolchain configs on top of the preset. Built-in configs are
+`rust`, `python`, `node`, `svelte`, `go`, `cpp`, `java` and `ml`. Separate several
+with commas. `hegn vm profiles` lists the built-in and your own.
+
+### First boot
+
+- Provisioning runs on every boot. `open`, `launch` and `vm shell` wait for it to
+  finish. The TUI waits before an auto-launch.
+- The harness installer runs again only when the package list, the toolchain
+  configs or the install commands change. A package-only change does not
+  re-download the toolchains.
+- Provisioning needs working DNS and the guarded network.
 
 ---
 
-## Harness profiles
+## Profiles and API keys
 
-A profile is a TOML file per harness. It describes what the VM should receive
-on every start:
+A profile is one TOML file per harness. It describes what the VM receives on each
+start. In the TUI, press `,` and open the **Profiles** page (`2` or `]`) to create or edit any
+template in `$EDITOR`. From the CLI:
 
-- extra apt packages,
-- config files and API keys,
-- environment variables,
-- skill directories.
+```bash
+hegn profile init                  # write missing templates
+hegn profile list                  # template paths and whether they exist
+hegn profile show opencode         # effective profile as TOML
+hegn profile path opencode --edit  # open the template in $EDITOR
+hegn profile sync my-app           # re-copy files and env (restart to apply)
+```
 
-`hegn config init` writes one template per harness to
-`~/.config/hegn/profiles/` (`opencode.toml`, `prime-agent.toml`,
-`claude-code.toml`, and so on). The files are private (`0600`) because they may
-contain API keys. Existing profiles are never overwritten.
+Templates live in `~/.config/hegn/profiles/` (`opencode.toml`, `claude-code.toml`,
+and so on). They are created private (`0600`) because they may hold API keys.
+hegn never overwrites an existing profile. `hegn config init` also writes missing
+templates.
 
 ```toml
 # ~/.config/hegn/profiles/opencode.toml
-version = 1
-packages = ["tmux", "gh"]              # extra apt packages for this VM
+version  = 1
+packages = ["tmux", "gh"]            # extra apt packages
 
 [environment]
-OPENAI_API_KEY = "sk-..."              # exported to login shells and the agent
+OPENAI_API_KEY = "sk-..."            # exported in guest login shells
 
-[[files]]                              # copied on every start
+[[files]]                            # copied on every start
 source = "~/.config/opencode/opencode.json"
 target = "/root/.config/opencode/opencode.json"
-mode = "0600"
+mode   = "0600"
 
-[[files]]
-source = "~/.config/opencode/auth.json"
-target = "/root/.config/opencode/auth.json"
-
-[[skills]]                             # copied, never linked
+[[skills]]                           # copied, never linked
 source = "~/.config/opencode/skills"
 target = "/root/.config/opencode/skills"
 sync_back = true
-
-[[skills]]
-source = "~/.agents/skills"
-target = "/root/.agents/skills"
 ```
 
-Both `source` paths and guest `target` paths are validated. Guest targets must be
-under `/root`, `/home`, `/etc`, `/usr/local`, `/opt` or `/projects/`.
+| Key | Meaning |
+| --- | --- |
+| `packages` | Extra apt packages, installed on the next boot. |
+| `[environment]` | Environment variables for guest login shells. |
+| `[[files]]` | A file or directory copied into the guest on every start. `mode` is optional. |
+| `[[skills]]` | A skill directory copied into the guest. `sync_back` allows `skills sync-back`. |
 
-A missing source is reported in the VM's `run/hegn.log`. It does not block
-the start. A default skill directory that does not exist is skipped silently.
+- Host `source` paths may start with `~`.
+- Guest `target` paths must be absolute and under `/root`, `/home`, `/etc`,
+  `/usr/local`, `/opt` or `/projects`.
+- A missing `[[files]]` source is logged as a warning in the VM's `run/hegn.log`.
+  It does not stop the start. A missing default skill directory is skipped.
 
-### How profiles reach the guest
+### What the guest receives
 
-On start, hegn copies the profile into `<vms_dir>/<vm>/profile/bundle/`.
-A second, sandboxed `virtiofsd` exports that **copy** to the guest at
-`/run/hegn/profile`.
-
-- Config files and environment variables are applied on every boot.
-- Skills are seeded on the first start. After that they live in the per-VM
-  copy.
-- Added packages are installed on the next boot. The harness installer does not
-  run again.
-
-The guest's skill directory links to that copy, **not** to the host directory. A
-compromised guest can therefore change only the per-VM copy, never your real
-skills.
-
-```bash
-hegn profile list                       # template paths and state
-hegn profile show opencode              # effective profile as TOML
-hegn profile path opencode --edit       # edit the template in $EDITOR
-hegn profile init                       # write only missing templates
-
-hegn profile sync dev                   # refresh a VM's files/env/skills for next boot
-```
+- Config files and environment variables are refreshed from the host on every
+  start.
+- Skills are copied once, on first start. After that the VM keeps its own copy, so
+  guest-created skills survive restarts. Use [`skills sync`](#skill-sync) to pull
+  host changes in.
+- The guest's skill directory points at that per-VM copy, never at your host
+  directory. A compromised guest can change only the copy.
 
 ---
 
 ## Skill sync
 
-Skills are copied in both directions, on purpose:
+Skills are always copied. Nothing is linked to the host.
+
+Default skill sources:
+
+| Harness | Host skill directories |
+| --- | --- |
+| `opencode` | `~/.config/opencode/skills`, `~/.agents/skills` |
+| `claude-code` | `~/.claude/skills`, `~/.agents/skills` |
+| `codex` | `~/.codex/skills`, `~/.agents/skills` |
+| `pi` | `~/.pi/agent/skills`, `~/.agents/skills` |
+| `prime-agent` | `~/.prime/agent/skills`, `~/.agents/skills` |
+| `gemini-cli` | `~/.gemini/skills`, `~/.agents/skills` |
+
+`aider` and `shell` have no default skill directories.
 
 ```bash
-hegn skills sync my-app                 # merge host skill changes into the copy
-hegn skills sync-back my-app            # copy guest changes back to the host
-hegn skills sync-back my-app --dry-run  # show what would change
+hegn skills sync my-app                  # host -> VM: merge host skill changes
+hegn skills sync-back my-app --dry-run   # show what would come back
+hegn skills sync-back my-app             # VM -> host
 ```
+
+| Command | Behavior |
+| --- | --- |
+| `skills sync <vm>` | Copies host files into the VM's copy. Same-named host files win. Guest-only files are kept. |
+| `skills sync-back <vm>` | Copies guest changes back to the host, only for skills with `sync_back = true`. |
 
 `sync-back` is copy-only:
 
 - It copies regular files only. Symlinks and special files are skipped.
-- It refuses to run against a live VM unless you pass `--force`.
-- Deleted host files are never removed by a sync-back.
+- It never deletes files on the host.
+- It refuses to run while the VM is running, unless you pass `--force` (live files
+  may be mid-write). `--dry-run` works on a running VM.
 
 ---
 
-## Launch commands and terminal integrations
+## Launch commands
 
-The embedded project terminal is the **maintenance shell**. It is a scrollback
-pane, not a full terminal emulator. So when you start a VM, hegn also starts the
-configured agent in a real terminal. Press `L` to launch it again later.
-
-### What gets launched
-
-`launch.default` in `config.toml` decides what starts:
-
-- `"harness"` starts the agent of the VM's harness (`opencode`, `claude`,
-  `codex`, `pi`, `prime-agent`, `aider` or `gemini`).
-- `"shell"` only opens the maintenance shell.
-- Any other value refers to an entry in `[[launch.commands]]`.
-
-Commands run inside the guest: over SSH for external integrations, or in the
-TUI's embedded serial terminal. They never run on the host.
-
-Launch commands are trusted, user-owned configuration. They are sent straight to
-the guest shell, like input from `hegn attach`. The line-based `tirith-core`
-check applies only to commands typed in insert mode. Use `hegn check` first for
-anything you do not trust.
-
-### Where the session is shown
-
-The `integration` setting decides where the command's terminal appears:
-
-| Value | Behaviour |
-| --- | --- |
-| `auto` | Use `herdr` when running inside herdr, then `tmux` when inside tmux, otherwise the current terminal. |
-| `embedded` | Keep the command in the TUI's embedded terminal, which stays on the serial console. |
-| `external` | Leave the TUI and open an SSH session in the current terminal through `hegn attach`. |
-| `tmux` | Open a new tmux window that runs `hegn attach`, which opens SSH. Requires hegn to run inside tmux. |
-| `herdr` | Split a herdr pane and run `hegn attach`, which opens SSH. Requires `HERDR_ENV=1`. |
-
-The integration only chooses where the session is shown. The command always runs
-inside the VM. External, tmux and herdr integrations get a real guest PTY, so
-several launches can run in parallel. The embedded terminal remains serial.
-
-The tmux window and herdr tab are named after the project, not the VM, so
-several tabs on the same VM stay distinguishable. Without a project the VM name
-is used.
-
-### Configuration
+When a VM starts, hegn can start an agent in a terminal. The `[launch]` table in
+`config.toml` controls this.
 
 ```toml
-# config.toml
 [launch]
-default         = "harness"  # "harness", "shell", or a name from commands
-integration     = "auto"     # auto | embedded | external | tmux | herdr
-auto_start      = true
+default     = "harness"   # what starts: "harness", "shell", or a command name
+integration = "auto"      # where it appears; see sessions-and-logs.md
+auto_start  = true        # start `default` after the TUI boots a VM
 
 [[launch.commands]]
-name            = "review"
-command         = "opencode"
-integration     = "tmux"
-bar             = false      # serial integrations only; SSH uses a real PTY
+name        = "review"
+command     = "opencode --model my-model"
+integration = "tmux"      # optional, overrides [launch] integration
+bar         = true        # serial sessions only: show the status bar
 ```
 
-Per-project overrides go into the project's `hegn.toml`:
+| `default` value | Starts |
+| --- | --- |
+| `harness` | The VM's harness command (table above). |
+| `shell` | A maintenance shell only. |
+| any `name` | The matching `[[launch.commands]]` entry. |
 
-```toml
-launch = "review"
-integration = "herdr"
-auto_start = true
-```
+Rules for `[[launch.commands]]`:
 
-Project settings (`P`, also in the action palette) edit the same three values
-plus the registry’s read-only export flag. Use `←`/`→` to cycle a
-value and `↑`/`↓` to select a row. `Enter` saves, and `r` saves and launches the
-command right away. Choose `tmux` or `herdr` here to open an agent in a terminal
-multiplexer. `auto` keeps the default that depends on the host. Harness and
-package choices belong to the VM and are edited with `e` or
-`hegn vm config <vm> --edit`.
+- `name` is 1–64 letters, digits, `-` or `_`. `harness` and `shell` are reserved.
+- `command` is at most 4096 characters and must not contain control characters or
+  newlines.
+- An empty `command` opens a maintenance shell.
 
-TUI auto-launch waits for the first-boot provisioner. The agent is installed
-before the command runs.
+Launch commands are trusted, user-owned configuration. They are sent straight to
+the guest shell. Run `hegn check <command>` first to inspect anything you do not
+trust.
 
-### Non-interactive launch
+### Starting a command
 
 ```bash
-hegn launch my-app                         # configured default
-hegn launch my-app --command review        # named command
-hegn launch my-app --integration tmux      # override the integration (SSH)
-hegn open my-app --command opencode        # boot/attach, run one SSH command
-hegn attach my-app --command 'git status'  # SSH exec in the guest project dir
-hegn attach my-app --serial                # serial console, no SSH
+hegn launch my-app                        # configured default
+hegn launch my-app --command review       # a named command
+hegn launch my-app --integration tmux     # override the integration for this run
+hegn launch my-app --serial               # serial console instead of SSH
 ```
 
-`auto_start = false` in a project's `hegn.toml` turns off the automatic launch
-after boot for that project, even when the global `launch.auto_start` is on.
+The integration decides where the terminal appears. The modes, the priority order,
+and the herdr and tmux behavior are described in
+[Terminal integrations](sessions-and-logs.md#terminal-integrations-herdr-and-tmux).
+
+### Project overrides
+
+A project's `hegn.toml` can override the launch settings for that project:
+
+```toml
+launch      = "review"    # a command name, "harness" or "shell"
+integration = "herdr"
+auto_start  = false       # do not auto-launch this project's VM
+```
+
+In the TUI, press `P` to edit these values. Use `←`/`→` to change a value and
+`↑`/`↓` to select a row. `Enter` saves. `r` saves and launches. Harness and
+package choices belong to the VM, so change them with `e` or
+`hegn vm config <vm> --edit`.
