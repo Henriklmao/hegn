@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -30,27 +30,22 @@ pub(super) enum GrowError {
     Fatal(anyhow::Error),
 }
 
-/// Absolute locations checked without ever falling back to `PATH`.
-const QEMU_IMG_CANDIDATES: [&str; 3] = [
-    "/usr/bin/qemu-img",
-    "/usr/local/bin/qemu-img",
-    "/usr/sbin/qemu-img",
-];
-
-/// Resolve `qemu-img` from trusted system locations only.
+/// Resize with `qemu-img`, using `binary` when the caller already resolved it.
 ///
-/// An attacker-controlled `PATH` could run an arbitrary binary with hegn's
-/// privileges, so we never fall back to a bare `PATH` lookup.
-fn qemu_img_binary() -> Option<PathBuf> {
-    QEMU_IMG_CANDIDATES
-        .iter()
-        .map(PathBuf::from)
-        .find(|candidate| candidate.is_file())
-}
-
-pub(super) fn qemu_img_resize(path: &Path, target: u64) -> Result<bool> {
-    let binary = qemu_img_binary()
-        .context("qemu-img is not installed in /usr/bin, /usr/local/bin, or /usr/sbin")?;
+/// `None` resolves `qemu-img` through `PATH` and the common install locations
+/// via the shared tool resolver. Every candidate is validated as a real file;
+/// the resolved path is never a bare name.
+pub(super) fn qemu_img_resize(path: &Path, target: u64, binary: Option<&Path>) -> Result<bool> {
+    let resolved;
+    let binary = match binary {
+        Some(binary) => binary,
+        None => {
+            resolved = crate::config::resolve_qemu_img().context(
+                "qemu-img is not installed on PATH or in /usr/bin, /usr/local/bin, or /usr/sbin",
+            )?;
+            &resolved
+        }
+    };
     let output = Command::new(binary)
         .args(["resize", "-f", "qcow2", "--"])
         .arg(path)
@@ -490,16 +485,19 @@ mod tests {
     }
 
     #[test]
-    fn qemu_img_resolver_avoids_a_hijacked_path() {
-        let resolved = qemu_img_binary();
-        let installed = QEMU_IMG_CANDIDATES
-            .iter()
-            .map(PathBuf::from)
-            .find(|candidate| candidate.is_file());
-        assert_eq!(resolved, installed);
-        if let Some(path) = resolved {
-            assert!(path.is_absolute(), "qemu-img path must always be absolute");
-        }
+    fn qemu_img_resize_uses_the_resolved_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("invoked");
+        let binary = dir.path().join("qemu-img");
+        fs::write(&binary, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let disk = dir.path().join("disk.qcow2");
+        fs::write(&disk, b"disk").unwrap();
+
+        assert!(qemu_img_resize(&disk, 1024, Some(&binary)).unwrap());
+        assert!(marker.is_file(), "the resolved qemu-img was not executed");
     }
 
     #[test]

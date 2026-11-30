@@ -129,14 +129,19 @@ fn grow_rootfs(config: &Config, path: &Path) -> Result<()> {
     if !config.cloud_init {
         return Ok(());
     }
-    crate::vm::rootfs::grow_to_minimum(path, config.rootfs_format, config.max_rootfs_bytes())
-        .with_context(|| {
-            format!(
-                "failed to grow the VM rootfs {} (the first boot needs room for the harness \
-                 preset)",
-                path.display()
-            )
-        })?;
+    crate::vm::rootfs::grow_to_minimum_with_qemu_img(
+        path,
+        config.rootfs_format,
+        config.max_rootfs_bytes(),
+        config.resolved_qemu_img().as_deref(),
+    )
+    .with_context(|| {
+        format!(
+            "failed to grow the VM rootfs {} (the first boot needs room for the harness \
+             preset)",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
