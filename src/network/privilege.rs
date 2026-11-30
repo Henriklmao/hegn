@@ -93,7 +93,7 @@ pub fn setup_with_privilege_and_persist(
     if is_privileged() {
         setup(user, endpoints)?;
         if persist {
-            super::service::install(user).context(
+            super::service::install(user, endpoints).context(
                 "the network guard is active, but the boot service could not be installed",
             )?;
         }

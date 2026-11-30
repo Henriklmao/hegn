@@ -176,14 +176,9 @@ impl TapProbe for SysfsTaps {
 }
 
 fn prepare_network_dir(config: &Config) -> Result<()> {
-    fs::create_dir_all(network_dir(config))
-        .with_context(|| format!("failed to create {}", network_dir(config).display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(network_dir(config), fs::Permissions::from_mode(0o700))?;
-    }
-    Ok(())
+    let dir = network_dir(config);
+    crate::shared::fs::create_private_dir(&dir)
+        .with_context(|| format!("failed to create {}", dir.display()))
 }
 
 /// Reserve a network slot for a VM.

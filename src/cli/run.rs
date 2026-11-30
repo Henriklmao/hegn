@@ -32,7 +32,20 @@ pub fn run(cli: Cli) -> Result<i32> {
         // started, so no other thread can access the environment concurrently.
         unsafe { std::env::set_var("HEGN_CONFIG", path) };
     }
-    let config = load_config(&cli)?;
+    let skip_config = matches!(
+        cli.command,
+        Some(Commands::Network {
+            command: crate::cli::args::NetworkCommands::Setup {
+                explicit_endpoints: true,
+                ..
+            }
+        })
+    );
+    let config = if skip_config {
+        Config::default()
+    } else {
+        load_config(&cli)?
+    };
     match cli.command {
         None | Some(Commands::Tui) => {
             crate::tui::run(config)?;

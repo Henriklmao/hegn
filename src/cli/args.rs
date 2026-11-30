@@ -627,6 +627,14 @@ pub enum NetworkCommands {
         /// Install and enable a systemd unit that reapplies the guard on boot.
         #[arg(long)]
         persist: bool,
+        /// Internal flag used by the root systemd boot unit so boot-time setup
+        /// uses only the frozen `--endpoint` list and never parses a
+        /// user-writable `config.toml`.
+        #[arg(long, hide = true)]
+        explicit_endpoints: bool,
+        /// Approved loopback TCP endpoint port (used with `--explicit-endpoints`).
+        #[arg(long = "endpoint", value_name = "PORT", hide = true)]
+        endpoints: Vec<u16>,
     },
     /// Reinstall the nftables rules and endpoint DNAT without touching the TAP
     /// pool (requires root).
@@ -1160,6 +1168,7 @@ mod tests {
                         user,
                         dry_run,
                         persist,
+                        ..
                     },
             }) => {
                 assert_eq!(user.as_deref(), Some("alice"));
