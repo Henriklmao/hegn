@@ -39,8 +39,13 @@ pub struct ShellScan {
     /// so `cd` inside `(...)` does not leak out to outer or sibling scopes.
     pub segment_scopes: Vec<(usize, usize)>,
     /// Nested command text: `$(…)` bodies, backtick bodies and `${…}` bodies
-    /// that contain a command substitution. Order is not significant.
+    /// that contain a command substitution.
     pub payloads: Vec<String>,
+    /// Index into [`Self::segments`] where each payload expands, aligned with
+    /// [`Self::payloads`]. A payload runs before the segment it is anchored to,
+    /// so `cd` state from earlier segments is visible but the payload cannot
+    /// leak its own working directory into that segment or its siblings.
+    pub payload_segments: Vec<usize>,
 }
 
 /// Split a shell command line into simple commands and nested payloads.
@@ -236,6 +241,7 @@ struct Scanner {
     segments: Vec<String>,
     segment_scopes: Vec<(usize, usize)>,
     payloads: Vec<String>,
+    payload_segments: Vec<usize>,
 }
 
 impl Scanner {
@@ -251,6 +257,7 @@ impl Scanner {
             segments: Vec::new(),
             segment_scopes: Vec::new(),
             payloads: Vec::new(),
+            payload_segments: Vec::new(),
         }
     }
 
@@ -271,6 +278,7 @@ impl Scanner {
             segments: std::mem::take(&mut self.segments),
             segment_scopes: std::mem::take(&mut self.segment_scopes),
             payloads: std::mem::take(&mut self.payloads),
+            payload_segments: std::mem::take(&mut self.payload_segments),
         }
     }
 
@@ -598,6 +606,10 @@ impl Scanner {
 
     fn push_payload(&mut self, body: String) {
         if !body.trim().is_empty() {
+            // The segment currently being built has not been flushed yet, so
+            // its eventual index is `segments.len()`. The payload expands
+            // before that segment runs.
+            self.payload_segments.push(self.segments.len());
             self.payloads.push(body);
         }
     }
