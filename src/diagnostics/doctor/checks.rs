@@ -58,7 +58,7 @@ impl Check {
 }
 
 /// Run every individual host check, in report order.
-pub(super) fn host_checks(config: &Config, permissions: &Audit) -> Vec<Check> {
+pub(super) fn host_checks(config: &Config, permissions: &Audit, guard_ready: bool) -> Vec<Check> {
     let mut checks = Vec::new();
     checks.push(match config.resolved_cloud_hypervisor() {
         Some(binary) => check_tool("cloud-hypervisor", &binary, &["--version"], true),
@@ -175,7 +175,6 @@ pub(super) fn host_checks(config: &Config, permissions: &Audit) -> Vec<Check> {
     let control_taps = control_taps_present();
     let data_taps = data_taps_present();
     let live = crate::network::live_guard_status(&config.endpoint_ports());
-    let guard_ready = crate::network::guard_ready(config);
     checks.push(network_check(
         config,
         marker.as_ref(),

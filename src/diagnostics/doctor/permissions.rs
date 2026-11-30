@@ -369,29 +369,20 @@ fn topmost(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
 /// Directories that must never be written by a hegn repair, even when a
 /// configured path or a planted symlink points into them.
 const SYSTEM_ROOTS: &[&str] = &[
-    "/etc",
-    "/usr",
-    "/bin",
-    "/sbin",
-    "/lib",
-    "/lib64",
-    "/boot",
-    "/dev",
-    "/proc",
-    "/sys",
-    "/root",
-    "/var/lib",
-    "/var/cache",
+    "/etc", "/usr", "/bin", "/sbin", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys", "/root",
+    "/run", "/var", "/opt", "/srv",
 ];
 
 /// Whether a repair may touch `path`.
 ///
 /// The configured roots are user-controlled, so a hostile `config.toml` could
-/// point `vms_dir` at `/etc` or at another user's tree. Canonicalize the parent
-/// (the entry itself may be unreadable), refuse system trees, and require every
-/// ancestor to belong to the invoking user or root. A world-writable,
-/// non-sticky ancestor would let another user swap the tree between the audit
-/// and the repair, so it is refused as well.
+/// point `vms_dir` at `/etc`, `/run/hegn`, `/var/spool/cron` or another user's
+/// tree. Canonicalize the parent (the entry itself may be unreadable), refuse
+/// system trees, require every ancestor to belong to the invoking user or root,
+/// and—for non-root owners—require at least one proper ancestor strictly owned
+/// by `owner.uid` so root-only trees can never be handed over. A
+/// world-writable, non-sticky ancestor would let another user swap the tree
+/// between the audit and the repair, so it is refused as well.
 fn repairable(path: &Path, owner: Owner) -> bool {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
         return false;
@@ -407,11 +398,14 @@ fn repairable(path: &Path, owner: Owner) -> bool {
         return false;
     }
     let mut current = Some(parent.as_path());
+    let mut saw_user_ancestor = false;
     while let Some(dir) = current {
         let Ok(metadata) = fs::symlink_metadata(dir) else {
             return false;
         };
-        if metadata.uid() != owner.uid && metadata.uid() != 0 {
+        if metadata.uid() == owner.uid && owner.uid != 0 {
+            saw_user_ancestor = true;
+        } else if metadata.uid() != owner.uid && metadata.uid() != 0 {
             return false;
         }
         let mode = metadata.permissions().mode();
@@ -420,7 +414,7 @@ fn repairable(path: &Path, owner: Owner) -> bool {
         }
         current = dir.parent();
     }
-    true
+    owner.uid == 0 || saw_user_ancestor
 }
 
 /// Resolve a path's parent without touching the final entry (which may be the
