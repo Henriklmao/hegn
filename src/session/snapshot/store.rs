@@ -7,7 +7,10 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 
 use super::model::{AUTOSAVE_NOTE, SnapshotMeta, SnapshotPaths, sanitize_name};
-use crate::shared::fs::{create_private_dir, dir_size};
+use crate::shared::fs::{create_private_dir, dir_size, read_to_string_bounded, write_private};
+
+/// Maximum size for a single `snapshot.json` metadata file.
+const MAX_SNAPSHOT_META_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SnapshotStore {
@@ -33,17 +36,28 @@ impl SnapshotStore {
         self.root.join(".staging")
     }
 
+    /// Per-VM staging directory under `<root>/.staging/<vm>` so Cloud
+    /// Hypervisor's Landlock write rule isolates each VMM from other VMs'
+    /// in-flight memory snapshots.
+    pub fn staging_dir_for_vm(&self, vm: &str) -> Result<PathBuf> {
+        let vm = sanitize_name(vm)?;
+        Ok(self.staging_dir().join(vm))
+    }
+
     /// Create the staging directory with mode `0700`.
     pub fn ensure_staging(&self) -> Result<PathBuf> {
         let staging = self.staging_dir();
         create_private_dir(&staging)
             .with_context(|| format!("failed to create {}", staging.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&staging, fs::Permissions::from_mode(0o700))
-                .with_context(|| format!("failed to secure {}", staging.display()))?;
-        }
+        Ok(staging)
+    }
+
+    /// Create the per-VM staging directory `<root>/.staging/<vm>` with `0700`.
+    pub fn ensure_staging_for_vm(&self, vm: &str) -> Result<PathBuf> {
+        self.ensure_staging()?;
+        let staging = self.staging_dir_for_vm(vm)?;
+        create_private_dir(&staging)
+            .with_context(|| format!("failed to create {}", staging.display()))?;
         Ok(staging)
     }
 
@@ -106,6 +120,30 @@ impl SnapshotStore {
         })
     }
 
+    /// Reserve a staging directory under `<root>/.staging/<vm>` for one VM.
+    pub fn prepare_staged_for_vm(&self, vm: &str, name: &str) -> Result<SnapshotPaths> {
+        let name = sanitize_name(name)?;
+        let final_dir = self.root.join(&name);
+        if final_dir.exists() {
+            bail!("snapshot '{name}' already exists");
+        }
+        let staging = self.ensure_staging_for_vm(vm)?;
+        let dir = staging.join(&name);
+        if dir.exists() {
+            bail!("snapshot '{name}' is already being created");
+        }
+        create_private_dir(&dir)
+            .with_context(|| format!("failed to create staging directory {}", dir.display()))?;
+        let dir = dir
+            .canonicalize()
+            .with_context(|| format!("failed to resolve {}", dir.display()))?;
+        Ok(SnapshotPaths {
+            meta_path: final_dir.join("snapshot.json"),
+            final_dir,
+            dir,
+        })
+    }
+
     /// Atomically move a finished staging directory into the snapshot root.
     pub fn finalize(&self, paths: &SnapshotPaths) -> Result<()> {
         create_private_dir(&self.root)
@@ -126,25 +164,31 @@ impl SnapshotStore {
         create_private_dir(&dir)?;
         let path = dir.join("snapshot.json");
         let raw = serde_json::to_string_pretty(meta)?;
-        fs::write(&path, raw).with_context(|| format!("failed to write {}", path.display()))?;
-        // The containing directory is private; keep the metadata private too.
-        #[cfg(unix)]
+        let tmp = dir.join(format!(".snapshot.json.{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        if let Err(err) = write_private(&tmp, raw.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))
+            .and_then(|()| {
+                fs::rename(&tmp, &path)
+                    .with_context(|| format!("failed to install {}", path.display()))
+            })
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed to secure {}", path.display()))?;
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
         Ok(())
     }
 
-    /// Verify that loaded metadata points inside the snapshot root.
+    /// Verify that loaded metadata points inside its own directory under the
+    /// snapshot root.
     ///
     /// Cloud Hypervisor receives the directory as `source_url=file://<dir>`
     /// and Landlock rules are derived from the same path, so a forged
     /// `snapshot.json` must not be able to point at an arbitrary host
-    /// directory. A comma or equals sign would also be split as an option
-    /// separator on the command line.
-    fn contain_dir(&self, meta: &mut SnapshotMeta) -> Result<()> {
+    /// directory or another snapshot. A comma or equals sign (even after
+    /// canonicalization) would also be split as an option separator on the
+    /// command line.
+    fn contain_dir(&self, expected_name: &str, meta: &mut SnapshotMeta) -> Result<()> {
         let recorded = meta.dir.to_string_lossy();
         if recorded.contains(',') || recorded.contains('=') {
             bail!(
@@ -161,11 +205,20 @@ impl SnapshotStore {
             .dir
             .canonicalize()
             .with_context(|| format!("failed to resolve {}", meta.dir.display()))?;
-        if !dir.starts_with(&root) {
+        let resolved_text = dir.to_string_lossy();
+        if resolved_text.contains(',') || resolved_text.contains('=') {
             bail!(
-                "snapshot '{}' points outside the snapshot root {}",
+                "snapshot '{}' resolves to a directory with unsafe characters: {}",
                 meta.name,
-                root.display()
+                resolved_text
+            );
+        }
+        let expected_dir = root.join(expected_name);
+        if dir != expected_dir {
+            bail!(
+                "snapshot '{}' points outside its snapshot directory {}",
+                meta.name,
+                expected_dir.display()
             );
         }
         meta.dir = dir;
@@ -175,12 +228,12 @@ impl SnapshotStore {
     /// Load one snapshot's metadata.
     pub fn load(&self, name: &str) -> Result<SnapshotMeta> {
         let name = sanitize_name(name)?;
-        let path = self.root.join(name).join("snapshot.json");
-        let raw = fs::read_to_string(&path)
+        let path = self.root.join(&name).join("snapshot.json");
+        let raw = read_to_string_bounded(&path, MAX_SNAPSHOT_META_BYTES)
             .with_context(|| format!("failed to read snapshot {}", path.display()))?;
         let mut meta: SnapshotMeta = serde_json::from_str(&raw)
             .with_context(|| format!("failed to parse snapshot {}", path.display()))?;
-        self.contain_dir(&mut meta)?;
+        self.contain_dir(&name, &mut meta)?;
         if meta.size_bytes == 0 {
             meta.size_bytes = dir_size(&meta.dir);
         }

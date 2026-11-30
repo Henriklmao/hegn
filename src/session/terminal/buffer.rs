@@ -21,6 +21,9 @@ enum AnsiState {
 pub struct TerminalBuffer {
     lines: VecDeque<String>,
     partial: String,
+    /// Character count of `partial`, maintained in O(1) so tabs do not scan
+    /// the whole line on every `\t`.
+    partial_chars: usize,
     /// Bytes of a UTF-8 sequence split across serial reads.
     pending: Vec<u8>,
     state: AnsiState,
@@ -42,6 +45,7 @@ impl TerminalBuffer {
         Self {
             lines: VecDeque::new(),
             partial: String::new(),
+            partial_chars: 0,
             pending: Vec::new(),
             state: AnsiState::Ground,
             pending_cr: false,
@@ -64,16 +68,20 @@ impl TerminalBuffer {
                 '\r' => self.pending_cr = true,
                 '\t' => {
                     self.overwrite_after_cr();
-                    let width = 4 - (self.partial.chars().count() % 4);
+                    let width = 4 - (self.partial_chars % 4);
                     for _ in 0..width {
+                        if self.partial.len() >= MAX_LINE_BYTES {
+                            break;
+                        }
                         self.partial.push(' ');
+                        self.partial_chars += 1;
                     }
                 }
                 '\x08' => {
                     if self.pending_cr {
                         self.overwrite_after_cr();
-                    } else {
-                        self.partial.pop();
+                    } else if self.partial.pop().is_some() {
+                        self.partial_chars = self.partial_chars.saturating_sub(1);
                     }
                 }
                 c if c.is_control() => {}
@@ -81,6 +89,7 @@ impl TerminalBuffer {
                     self.overwrite_after_cr();
                     if self.partial.len() < MAX_LINE_BYTES {
                         self.partial.push(c);
+                        self.partial_chars += 1;
                     }
                 }
             },
@@ -117,12 +126,14 @@ impl TerminalBuffer {
     fn overwrite_after_cr(&mut self) {
         if self.pending_cr {
             self.partial.clear();
+            self.partial_chars = 0;
             self.pending_cr = false;
         }
     }
 
     fn commit_line(&mut self) {
         self.pending_cr = false;
+        self.partial_chars = 0;
         let line = std::mem::take(&mut self.partial);
         self.lines.push_back(line);
         while self.lines.len() > self.max_lines {
@@ -174,6 +185,7 @@ impl TerminalBuffer {
     pub fn clear(&mut self) {
         self.lines.clear();
         self.partial.clear();
+        self.partial_chars = 0;
         self.pending.clear();
         self.state = AnsiState::Ground;
         self.pending_cr = false;
@@ -337,6 +349,14 @@ mod tests {
         buf.push_bytes("é".repeat(MAX_LINE_BYTES).as_bytes());
         buf.push_bytes(b"\n");
         assert!(buf.lines()[0].len() <= MAX_LINE_BYTES + 3);
+    }
+
+    #[test]
+    fn tab_flood_respects_max_line_bytes() {
+        let mut buf = TerminalBuffer::default();
+        buf.push_bytes(&vec![b'\t'; MAX_LINE_BYTES * 2]);
+        buf.push_bytes(b"\n");
+        assert!(buf.lines()[0].len() <= MAX_LINE_BYTES);
     }
 
     #[test]
