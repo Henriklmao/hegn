@@ -683,8 +683,11 @@ mod tests {
         git(source.path(), &["config", "user.name", "Test"]);
         // Keep the source commit from invoking a real git-lfs binary; the clone
         // must still skip the smudge filter configured by .gitattributes.
+        // A host-wide `filter.lfs.process` would bypass clean/smudge, so
+        // neutralize all three stages to keep the fixture deterministic.
         git(source.path(), &["config", "filter.lfs.clean", "cat"]);
         git(source.path(), &["config", "filter.lfs.smudge", "cat"]);
+        git(source.path(), &["config", "filter.lfs.process", ""]);
         git(source.path(), &["config", "filter.lfs.required", "false"]);
         std::fs::write(source.path().join("README.md"), "# demo\n").unwrap();
         std::fs::write(source.path().join(".gitattributes"), "*.bin filter=lfs\n").unwrap();
