@@ -40,6 +40,66 @@ pub(super) fn reject_symlinked_git_entry(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Verify that `path` is a git working tree that cannot be redirected outside
+/// the exported project.
+///
+/// A project may be the repository root, a linked worktree root, or a plain
+/// subdirectory of a larger repository. A subdirectory must not carry its own
+/// `.git` entry: a guest-controlled `.git` file or directory can otherwise
+/// point `core.worktree` at host paths outside the export.
+pub(super) fn verified_worktree_root(path: &Path) -> Result<()> {
+    reject_symlinked_git_entry(path)?;
+
+    let inside = hardened_git(path)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .context("failed to run git")?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        bail!("{} is not a git working tree", path.display());
+    }
+
+    let toplevel = hardened_git(path)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .context("failed to resolve git toplevel")?;
+    if !toplevel.status.success() {
+        bail!("{} has no git working tree root", path.display());
+    }
+    let toplevel = Path::new(String::from_utf8_lossy(&toplevel.stdout).trim())
+        .canonicalize()
+        .context("failed to canonicalize git toplevel")?;
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize {}", path.display()))?;
+
+    let owns_repository = toplevel.starts_with(&canonical);
+    let has_dot_git = match fs::symlink_metadata(path.join(".git")) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing symlinked .git entry in {}", path.display());
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}/.git", path.display()));
+        }
+    };
+    // A subdirectory of a repository is fine only while the repository's
+    // metadata lives outside the export. Anything else means the project owns
+    // its `.git` and the resolved toplevel escaped it via `core.worktree`.
+    let shares_parent_repository = canonical.starts_with(&toplevel) && !has_dot_git;
+    if !owns_repository && !shares_parent_repository {
+        bail!(
+            "refusing git repository whose worktree ({}) escapes {}",
+            toplevel.display(),
+            canonical.display()
+        );
+    }
+    if shares_parent_repository && toplevel.parent().is_none() {
+        bail!("refusing git repository rooted at the filesystem root");
+    }
+    Ok(())
+}
+
 /// Apply `-c key=value` filter overrides to `command`.
 pub(super) fn apply_config_overrides(command: &mut Command, overrides: &[(String, String)]) {
     for (key, value) in overrides {
@@ -385,40 +445,7 @@ pub fn create_session_branch(path: &Path) -> Result<String> {
 }
 
 fn ensure_git_repo(path: &Path) -> Result<()> {
-    reject_symlinked_git_entry(path)?;
-    let output = hardened_git(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .context("failed to run git")?;
-    // `rev-parse --is-inside-work-tree` succeeds in a bare repository but
-    // prints `false`; a checkpoint needs a real working tree.
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "true" {
-        bail!("{} is not a git working tree", path.display());
-    }
-    // Verify the resolved toplevel matches `path` (or is inside `path`) so a
-    // guest-controlled `core.worktree = /home/user` cannot widen host git
-    // operations outside the project directory.
-    let toplevel = hardened_git(path)
-        .args(["rev-parse", "--show-toplevel"])
-        .output()
-        .context("failed to resolve git toplevel")?;
-    if !toplevel.status.success() {
-        bail!("{} has no git working tree root", path.display());
-    }
-    let toplevel = Path::new(String::from_utf8_lossy(&toplevel.stdout).trim())
-        .canonicalize()
-        .context("failed to canonicalize git toplevel")?;
-    let canonical = path
-        .canonicalize()
-        .with_context(|| format!("failed to canonicalize {}", path.display()))?;
-    if !toplevel.starts_with(&canonical) {
-        bail!(
-            "refusing git repository whose worktree ({}) escapes {}",
-            toplevel.display(),
-            canonical.display()
-        );
-    }
-    Ok(())
+    verified_worktree_root(path)
 }
 
 #[cfg(test)]
@@ -942,6 +969,20 @@ mod tests {
             !marker.exists(),
             "create_checkpoint must never execute git filters"
         );
+    }
+
+    #[test]
+    fn verified_worktree_root_accepts_repository_root() {
+        let repo = git_repo();
+        verified_worktree_root(repo.path()).unwrap();
+    }
+
+    #[test]
+    fn verified_worktree_root_accepts_subdirectory_of_repository() {
+        let repo = git_repo();
+        let crate_dir = repo.path().join("crate");
+        std::fs::create_dir(&crate_dir).unwrap();
+        verified_worktree_root(&crate_dir).unwrap();
     }
 
     #[test]
