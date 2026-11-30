@@ -2,7 +2,7 @@
 //! periodic poll.
 
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::config::Config;
@@ -19,6 +19,13 @@ use crate::vm::registry::VmSummary;
 use super::util::clamp_index;
 use super::*;
 
+fn load_vm_profiles(config: &Config) -> HashMap<String, Vec<String>> {
+    crate::vm::config::VmStore::new(config)
+        .list()
+        .map(|vms| vms.into_iter().map(|vm| (vm.name, vm.profiles)).collect())
+        .unwrap_or_default()
+}
+
 impl App {
     pub fn new(config: Config) -> Self {
         let store = StateStore::load(config.state_dir.join("state.json"));
@@ -31,6 +38,8 @@ impl App {
         let project_entries = ProjectRegistry::load(&config.state_dir)
             .map(|registry| registry.entries().to_vec())
             .unwrap_or_default();
+        let assets_ready = config.vm_assets_ready();
+        let vm_profiles = load_vm_profiles(&config);
         let vm = VmStatus::from_config(&config);
         let security_engine = SecurityEngine::new(config.security);
         let mut app = Self {
@@ -111,9 +120,14 @@ impl App {
             pending_clone: None,
             clone_modal: None,
             guest_paths: HashMap::new(),
+            vm_profiles,
+            assets_ready,
+            project_entry_index: HashMap::new(),
+            project_alias_index: HashMap::new(),
             zoxide_cache: None,
             last_click: None,
         };
+        app.rebuild_project_entry_index();
         app.refresh_guest_paths();
         app
     }
@@ -177,6 +191,39 @@ impl App {
         self.project_entries = ProjectRegistry::load(&self.config.state_dir)
             .map(|registry| registry.entries().to_vec())
             .unwrap_or_default();
+        self.rebuild_project_entry_index();
+    }
+
+    pub(super) fn rebuild_project_entry_index(&mut self) {
+        let mut index = HashMap::with_capacity(self.project_entries.len() * 2);
+        for (i, entry) in self.project_entries.iter().enumerate() {
+            index.entry(entry.path.clone()).or_insert(i);
+            if let Ok(canonical) = entry.path.canonicalize() {
+                index.entry(canonical).or_insert(i);
+            }
+        }
+        // Also map raw picker paths (e.g. import symlinks) to their canonical entry
+        // so rendering `self.projects` hits O(1) without calling `canonicalize()`.
+        for project in &self.projects {
+            if !index.contains_key(&project.path)
+                && let Ok(canonical) = project.path.canonicalize()
+                && let Some(&entry_idx) = index.get(&canonical)
+            {
+                index.insert(project.path.clone(), entry_idx);
+            }
+        }
+        self.project_entry_index = index;
+    }
+
+    pub(super) fn rebuild_project_alias_index(&mut self) {
+        let mut index = HashMap::with_capacity(self.projects.len() * 2);
+        for (i, project) in self.projects.iter().enumerate() {
+            index.entry(project.path.clone()).or_insert(i);
+            if let Ok(canonical) = project.path.canonicalize() {
+                index.entry(canonical).or_insert(i);
+            }
+        }
+        self.project_alias_index = index;
     }
 
     /// Merge registry-only External projects that discovery cannot see.
@@ -191,6 +238,11 @@ impl App {
             .projects_root
             .canonicalize()
             .unwrap_or_else(|_| self.config.projects_root.clone());
+        let mut known_canonical: std::collections::HashSet<PathBuf> = self
+            .projects
+            .iter()
+            .map(|p| p.path.canonicalize().unwrap_or_else(|_| p.path.clone()))
+            .collect();
         for entry in self.project_entries.clone() {
             if entry.kind != ProjectKind::External || entry.hidden {
                 continue;
@@ -200,11 +252,7 @@ impl App {
             if canonical.starts_with(&root) {
                 continue;
             }
-            if self
-                .projects
-                .iter()
-                .any(|project| crate::vm::same_project(&project.path, &canonical))
-            {
+            if !known_canonical.insert(canonical.clone()) {
                 continue;
             }
             let mut project = Project::load(canonical.clone());
@@ -212,18 +260,40 @@ impl App {
             project.last_opened = opened.get(&canonical).copied();
             self.projects.push(project);
         }
+        self.rebuild_project_alias_index();
+        self.rebuild_project_entry_index();
     }
 
     /// Registry entry for a project path, tolerating a symlinked projects root.
     pub fn project_entry(&self, path: &std::path::Path) -> Option<&ProjectEntry> {
-        self.project_entries
+        if let Some(&idx) = self.project_entry_index.get(path)
+            && let Some(entry) = self.project_entries.get(idx)
+            && (entry.path == path || self.project_entry_index.contains_key(&entry.path))
+        {
+            return Some(entry);
+        }
+        if let Some(entry) = self.project_entries.iter().find(|entry| entry.path == path) {
+            return Some(entry);
+        }
+        // If `project_entries` was mutated directly (e.g. in tests) without
+        // rebuilding the index, fall back to `same_project`.
+        let index_stale = self
+            .project_entries
             .iter()
-            .find(|entry| entry.path == path)
-            .or_else(|| {
-                self.project_entries
-                    .iter()
-                    .find(|entry| crate::vm::same_project(&entry.path, path))
-            })
+            .any(|entry| !self.project_entry_index.contains_key(&entry.path));
+        if index_stale {
+            return self
+                .project_entries
+                .iter()
+                .find(|entry| crate::vm::same_project(&entry.path, path));
+        }
+        if !self.project_alias_index.contains_key(path)
+            && let Ok(canonical) = path.canonicalize()
+            && let Some(&idx) = self.project_entry_index.get(&canonical)
+        {
+            return self.project_entries.get(idx);
+        }
+        None
     }
 
     /// Picker name of the project that aliases `path`, when one exists.
@@ -232,10 +302,33 @@ impl App {
     /// same directory under a differently named symlink; use this for display
     /// only and keep the registry entry for assignment and security decisions.
     pub fn project_alias(&self, path: &std::path::Path) -> Option<&str> {
-        self.projects
+        if let Some(&idx) = self.project_alias_index.get(path)
+            && let Some(project) = self.projects.get(idx)
+            && (project.path == path || self.project_alias_index.contains_key(&project.path))
+        {
+            return Some(project.name.as_str());
+        }
+        if let Some(project) = self.projects.iter().find(|project| project.path == path) {
+            return Some(project.name.as_str());
+        }
+        let index_stale = self
+            .projects
             .iter()
-            .find(|project| crate::vm::same_project(&project.path, path))
-            .map(|project| project.name.as_str())
+            .any(|project| !self.project_alias_index.contains_key(&project.path));
+        if index_stale {
+            return self
+                .projects
+                .iter()
+                .find(|project| crate::vm::same_project(&project.path, path))
+                .map(|project| project.name.as_str());
+        }
+        if let Ok(canonical) = path.canonicalize()
+            && let Some(&idx) = self.project_alias_index.get(&canonical)
+            && let Some(project) = self.projects.get(idx)
+        {
+            return Some(project.name.as_str());
+        }
+        None
     }
 
     /// Name of the VM a project is assigned to.
@@ -306,9 +399,14 @@ impl App {
                 names.insert(vm.clone());
             }
         }
-        let mut cache = HashMap::new();
+        let store = crate::vm::config::VmStore::new(&self.config);
+        let Ok(registry) = ProjectRegistry::load(&self.config.state_dir) else {
+            self.guest_paths.clear();
+            return;
+        };
+        let mut cache = HashMap::with_capacity(names.len());
         for name in names {
-            let paths = self.resolve_vm_guest_paths(&name);
+            let paths = self.resolve_vm_guest_paths(&store, &registry, &name);
             cache.insert(name, paths);
         }
         self.guest_paths = cache;
@@ -316,20 +414,17 @@ impl App {
 
     /// Resolve the guest paths of one VM from disk. Only cache refreshes call
     /// this; the renderer and effect dispatcher read [`App::guest_paths`].
-    fn resolve_vm_guest_paths(&self, vm: &str) -> HashMap<String, String> {
-        let store = crate::vm::config::VmStore::new(&self.config);
-        let Ok(registry) = ProjectRegistry::load(&self.config.state_dir) else {
-            return HashMap::new();
-        };
+    fn resolve_vm_guest_paths(
+        &self,
+        store: &crate::vm::config::VmStore,
+        registry: &ProjectRegistry,
+        vm: &str,
+    ) -> HashMap<String, String> {
         if let Ok(config) = store.load(vm) {
             let paths = VmPaths::from_vm(&self.config, &config);
-            if let Ok(plan) = crate::vm::manager::BootPlan::build(
-                &self.config,
-                &config,
-                &store,
-                &registry,
-                &paths,
-            ) {
+            if let Ok(plan) =
+                crate::vm::manager::BootPlan::build(&self.config, &config, store, registry, &paths)
+            {
                 return plan
                     .members
                     .into_iter()
@@ -653,6 +748,8 @@ impl App {
         if let Ok(vms) = registry.summaries() {
             self.vms = vms;
         }
+        self.vm_profiles = load_vm_profiles(&self.config);
+        self.assets_ready = self.config.vm_assets_ready();
         self.refresh_project_entries();
         self.merge_registry_projects();
         self.refresh_filter();
@@ -866,15 +963,42 @@ impl App {
         self.viewport = (cols, rows);
     }
 
-    pub fn poll(&mut self) {
+    /// Whether the UI has an active spinner, download, provisioning progress,
+    /// attached console, or toast that requires regular tick wakeups.
+    pub fn needs_animation_tick(&self) -> bool {
+        self.loading
+            || self.download.is_some()
+            || self.provision.is_some()
+            || self.provision_running
+            || self.vm.state == VmUiState::Starting
+            || self.ssh_attach_in_flight.is_some()
+            || self.session.is_some()
+            || self.toast.is_some()
+            || self.clone_modal.is_some()
+    }
+
+    /// Advance one tick. Returns `true` when visible state changed and the
+    /// terminal should be redrawn.
+    pub fn poll(&mut self) -> bool {
         self.tick = self.tick.wrapping_add(1);
+        let mut changed = self.loading
+            || self.download.is_some()
+            || self.provision.is_some()
+            || self.vm.state == VmUiState::Starting
+            || self.ssh_attach_in_flight.is_some()
+            || self.clone_modal.is_some();
         if self.tick.is_multiple_of(40) {
             self.refresh_vms();
+            changed = true;
         }
         let mut closed = false;
         if let Some(session) = &mut self.session {
-            for bytes in session.drain() {
-                self.terminal.push_bytes(&bytes);
+            let drained = session.drain();
+            if !drained.is_empty() {
+                changed = true;
+                for bytes in drained {
+                    self.terminal.push_bytes(&bytes);
+                }
             }
             if session.is_exited() {
                 closed = true;
@@ -886,6 +1010,7 @@ impl App {
             self.vm.started_at = None;
             self.clear_provision();
             self.toast("session exited", ToastLevel::Info);
+            changed = true;
         }
         if self
             .toast
@@ -893,7 +1018,9 @@ impl App {
             .is_some_and(|toast| toast.expired(Instant::now()))
         {
             self.toast = None;
+            changed = true;
         }
+        changed
     }
 
     pub fn tick(&self) -> u64 {

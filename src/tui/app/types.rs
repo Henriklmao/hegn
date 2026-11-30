@@ -1476,6 +1476,14 @@ pub struct App {
     pub(super) clone_modal: Option<AddProjectForm>,
     /// Resolved guest mount paths per VM, refreshed outside the render path.
     pub(super) guest_paths: HashMap<String, HashMap<String, String>>,
+    /// Cached per-VM profile lists so `draw()` never parses `vm.toml` on disk.
+    pub(crate) vm_profiles: HashMap<String, Vec<String>>,
+    /// Cached `config.vm_assets_ready()` so `draw()` never stats images per frame.
+    pub(crate) assets_ready: bool,
+    /// O(1) lookup indexes from raw and canonical project paths into
+    /// `project_entries` and `projects`, avoiding per-frame `canonicalize()` storms.
+    pub(super) project_entry_index: HashMap<PathBuf, usize>,
+    pub(super) project_alias_index: HashMap<PathBuf, usize>,
     /// Cached zoxide database: outer `None` means not queried yet.
     pub(super) zoxide_cache: Option<Option<Vec<PathBuf>>>,
     pub(super) last_click: Option<(Instant, String)>,

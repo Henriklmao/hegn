@@ -40,11 +40,7 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
     let memory = summary
         .map(|summary| summary.memory_mib)
         .unwrap_or(app.config.memory_mib);
-    let vm_config = crate::vm::config::VmStore::new(&app.config).load(name).ok();
-    let configs = vm_config
-        .as_ref()
-        .map(|vm| vm.profiles.clone())
-        .unwrap_or_default();
+    let configs = app.vm_profiles.get(name).cloned().unwrap_or_default();
     let provisioning = app
         .provision
         .as_ref()
