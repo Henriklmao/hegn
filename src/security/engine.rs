@@ -243,22 +243,21 @@ fn inspect_with_tirith(command: &str, cwd: Option<&std::path::Path>) -> Vec<Find
             verdict
                 .findings
                 .into_iter()
-                .map(|finding| Finding {
-                    rule: format!("{:?}", finding.rule_id)
-                        .chars()
-                        .enumerate()
-                        .flat_map(|(i, c)| {
-                            let mut out = Vec::new();
-                            if i > 0 && c.is_ascii_uppercase() {
-                                out.push('_');
-                            }
-                            out.push(c.to_ascii_lowercase());
-                            out
-                        })
-                        .collect(),
-                    severity: finding.severity.into(),
-                    title: finding.title,
-                    description: finding.description,
+                .map(|finding| {
+                    let debug = format!("{:?}", finding.rule_id);
+                    let mut rule = String::with_capacity(debug.len() + 4);
+                    for (i, c) in debug.chars().enumerate() {
+                        if i > 0 && c.is_ascii_uppercase() {
+                            rule.push('_');
+                        }
+                        rule.push(c.to_ascii_lowercase());
+                    }
+                    Finding {
+                        rule,
+                        severity: finding.severity.into(),
+                        title: finding.title,
+                        description: finding.description,
+                    }
                 })
                 .collect()
         }

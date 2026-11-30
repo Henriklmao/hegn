@@ -35,6 +35,9 @@ pub struct ShellScan {
     /// Simple commands, as written. Quotes, escapes and separators that were
     /// inside quotes are preserved verbatim.
     pub segments: Vec<String>,
+    /// Subshell scope metadata `(depth, pop_to)` aligned with [`Self::segments`]
+    /// so `cd` inside `(...)` does not leak out to outer or sibling scopes.
+    pub segment_scopes: Vec<(usize, usize)>,
     /// Nested command text: `$(…)` bodies, backtick bodies and `${…}` bodies
     /// that contain a command substitution. Order is not significant.
     pub payloads: Vec<String>,
@@ -105,16 +108,16 @@ pub fn words(segment: &str) -> Vec<String> {
                 in_word = true;
             }
             '$' if chars.get(index + 1).copied() == Some('\'') => {
-                // `$'…'` is ANSI-C quoting: no expansion, escapes are literal.
+                // `$'…'` is ANSI-C quoting: decode escape sequences including
+                // `\xHH`, octal `\NNN`, and Unicode `\uHHHH`/`\UHHHHHHHH` so
+                // obfuscated commands or paths cannot bypass inspection.
                 index += 2;
                 while let Some(c) = chars.get(index).copied() {
                     match c {
                         '\\' => {
-                            if let Some(next) = chars.get(index + 1).copied() {
-                                current.push(next);
-                                index += 2;
-                            } else {
-                                index += 1;
+                            index += 1;
+                            if let Some(decoded) = decode_ansi_c_escape(&chars, &mut index) {
+                                current.push(decoded);
                             }
                         }
                         '\'' => {
@@ -155,6 +158,60 @@ pub fn words(segment: &str) -> Vec<String> {
     words
 }
 
+/// Decode one backslash escape inside `$'...'` starting at the character right
+/// after `\\`, advancing `index` past the consumed sequence.
+fn decode_ansi_c_escape(chars: &[char], index: &mut usize) -> Option<char> {
+    let next = chars.get(*index).copied()?;
+    *index += 1;
+    match next {
+        'a' => Some('\x07'),
+        'b' => Some('\x08'),
+        'e' | 'E' => Some('\x1b'),
+        'f' => Some('\x0c'),
+        'n' => Some('\n'),
+        'r' => Some('\r'),
+        't' => Some('\t'),
+        'v' => Some('\x0b'),
+        '\\' => Some('\\'),
+        '\'' => Some('\''),
+        '"' => Some('"'),
+        '?' => Some('?'),
+        'x' => decode_radix_escape(chars, index, 16, 2),
+        'u' => decode_radix_escape(chars, index, 16, 4),
+        'U' => decode_radix_escape(chars, index, 16, 8),
+        '0'..='7' => {
+            *index -= 1;
+            decode_radix_escape(chars, index, 8, 3)
+        }
+        other => Some(other),
+    }
+}
+
+fn decode_radix_escape(
+    chars: &[char],
+    index: &mut usize,
+    radix: u32,
+    max_digits: usize,
+) -> Option<char> {
+    let mut value: u32 = 0;
+    let mut digits = 0usize;
+    while digits < max_digits {
+        let Some(c) = chars.get(*index).copied() else {
+            break;
+        };
+        let Some(digit) = c.to_digit(radix) else {
+            break;
+        };
+        value = value.saturating_mul(radix).saturating_add(digit);
+        *index += 1;
+        digits += 1;
+    }
+    if digits == 0 {
+        return None;
+    }
+    char::from_u32(value)
+}
+
 /// One nesting frame. Only `Double` carries text that belongs to the current
 /// scan level, which is what keeps payload collection from amplifying deeply
 /// nested substitutions.
@@ -173,8 +230,11 @@ struct Scanner {
     pos: usize,
     segment_start: usize,
     word_start: bool,
+    subshell_depth: usize,
+    min_depth_since_last: usize,
     frames: Vec<Frame>,
     segments: Vec<String>,
+    segment_scopes: Vec<(usize, usize)>,
     payloads: Vec<String>,
 }
 
@@ -185,8 +245,11 @@ impl Scanner {
             pos: 0,
             segment_start: 0,
             word_start: true,
+            subshell_depth: 0,
+            min_depth_since_last: 0,
             frames: Vec::new(),
             segments: Vec::new(),
+            segment_scopes: Vec::new(),
             payloads: Vec::new(),
         }
     }
@@ -206,6 +269,7 @@ impl Scanner {
         self.flush_segment();
         ShellScan {
             segments: std::mem::take(&mut self.segments),
+            segment_scopes: std::mem::take(&mut self.segment_scopes),
             payloads: std::mem::take(&mut self.payloads),
         }
     }
@@ -240,6 +304,9 @@ impl Scanner {
         let text = text.trim();
         if !text.is_empty() {
             self.segments.push(text.to_string());
+            self.segment_scopes
+                .push((self.subshell_depth, self.min_depth_since_last));
+            self.min_depth_since_last = self.subshell_depth;
         }
         self.segment_start = self.pos;
     }
@@ -283,7 +350,16 @@ impl Scanner {
                 self.word_start = false;
             }
             '#' if self.word_start => self.skip_comment(),
-            ';' | '&' | '|' | '\n' | '(' | ')' => self.separator(),
+            '(' => {
+                self.separator();
+                self.subshell_depth += 1;
+            }
+            ')' => {
+                self.separator();
+                self.subshell_depth = self.subshell_depth.saturating_sub(1);
+                self.min_depth_since_last = self.min_depth_since_last.min(self.subshell_depth);
+            }
+            ';' | '&' | '|' | '\n' => self.separator(),
             c if c.is_whitespace() => {
                 self.advance(1);
                 self.word_start = true;
@@ -441,6 +517,10 @@ impl Scanner {
                     depth: 1,
                     body_start: self.pos + 2,
                 });
+                self.advance(2);
+            }
+            '$' if self.peek() == Some('\'') => {
+                self.frames.push(Frame::AnsiC);
                 self.advance(2);
             }
             '{' => {
