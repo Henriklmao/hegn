@@ -226,6 +226,18 @@ impl App {
         self.project_alias_index = index;
     }
 
+    /// Whether `path` is still the key an index maps to `idx`.
+    ///
+    /// The indexes are built from the exact entry path plus its canonical and
+    /// picker-alias keys, all pointing at the same entry. A hit is therefore
+    /// only trustworthy while the entry stored at `idx` still owns its own
+    /// path key: after the list was mutated without a rebuild, the old slot
+    /// holds a different entry and this check fails. Keeping the check in the
+    /// index avoids re-canonicalizing every alias lookup on the render path.
+    fn index_slot_is_current(index: &HashMap<PathBuf, usize>, path: &Path, idx: usize) -> bool {
+        index.get(path) == Some(&idx)
+    }
+
     /// Merge registry-only External projects that discovery cannot see.
     ///
     /// `hegn project assign ~/code/parser --vm rust` registers a project outside
@@ -268,7 +280,8 @@ impl App {
     pub fn project_entry(&self, path: &std::path::Path) -> Option<&ProjectEntry> {
         if let Some(&idx) = self.project_entry_index.get(path)
             && let Some(entry) = self.project_entries.get(idx)
-            && (entry.path == path || self.project_entry_index.contains_key(&entry.path))
+            && (entry.path == path
+                || Self::index_slot_is_current(&self.project_entry_index, &entry.path, idx))
         {
             return Some(entry);
         }
@@ -290,8 +303,10 @@ impl App {
         if !self.project_alias_index.contains_key(path)
             && let Ok(canonical) = path.canonicalize()
             && let Some(&idx) = self.project_entry_index.get(&canonical)
+            && let Some(entry) = self.project_entries.get(idx)
+            && Self::index_slot_is_current(&self.project_entry_index, &entry.path, idx)
         {
-            return self.project_entries.get(idx);
+            return Some(entry);
         }
         None
     }
@@ -304,7 +319,8 @@ impl App {
     pub fn project_alias(&self, path: &std::path::Path) -> Option<&str> {
         if let Some(&idx) = self.project_alias_index.get(path)
             && let Some(project) = self.projects.get(idx)
-            && (project.path == path || self.project_alias_index.contains_key(&project.path))
+            && (project.path == path
+                || Self::index_slot_is_current(&self.project_alias_index, &project.path, idx))
         {
             return Some(project.name.as_str());
         }
@@ -325,6 +341,7 @@ impl App {
         if let Ok(canonical) = path.canonicalize()
             && let Some(&idx) = self.project_alias_index.get(&canonical)
             && let Some(project) = self.projects.get(idx)
+            && Self::index_slot_is_current(&self.project_alias_index, &project.path, idx)
         {
             return Some(project.name.as_str());
         }
@@ -1480,6 +1497,107 @@ mod tests {
         assert_eq!(project.path, alias);
         assert_eq!(app.project_alias(&canonical), Some("display-tui"));
         assert_eq!(app.project_vm_name(&alias), Some("main"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_lookups_hit_exact_canonical_and_picker_alias_paths() {
+        let AliasFixture {
+            dir: _dir,
+            mut app,
+            alias,
+            canonical,
+        } = symlink_alias_app();
+        // Production rebuilds both indexes after discovery replaces `projects`.
+        app.rebuild_project_entry_index();
+        app.rebuild_project_alias_index();
+
+        let entry = app
+            .project_entry(&canonical)
+            .expect("the registry entry is indexed by its canonical path");
+        assert_eq!(entry.name, "disp");
+        assert_eq!(entry.vm.as_deref(), Some("main"));
+
+        let entry = app
+            .project_entry(&alias)
+            .expect("the picker symlink resolves to the registry entry");
+        assert_eq!(entry.name, "disp");
+        assert_eq!(app.project_alias(&canonical), Some("display-tui"));
+        assert_eq!(app.project_alias(&alias), Some("display-tui"));
+        assert_eq!(app.project_vm_name(&alias), Some("main"));
+    }
+
+    #[test]
+    fn stale_entry_index_falls_back_to_the_exact_path() {
+        let (_dir, mut app) = test_app();
+        let alpha = app.config.projects_root.join("alpha");
+        let beta = app.config.projects_root.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        assign_fake_project(&mut app, &alpha, "main");
+        assign_fake_project(&mut app, &beta, "main");
+        assert_eq!(app.project_entries.len(), 2);
+
+        // Reorder the entries without rebuilding the index: every slot now
+        // holds the other project.
+        app.project_entries.swap(0, 1);
+
+        let entry = app
+            .project_entry(&alpha)
+            .expect("alpha is still registered");
+        assert_eq!(entry.name, "alpha");
+        let entry = app.project_entry(&beta).expect("beta is still registered");
+        assert_eq!(entry.name, "beta");
+    }
+
+    #[test]
+    fn stale_entry_index_returns_none_when_the_project_is_gone() {
+        let (_dir, mut app) = test_app();
+        let alpha = app.config.projects_root.join("alpha");
+        let beta = app.config.projects_root.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        assign_fake_project(&mut app, &alpha, "main");
+        assign_fake_project(&mut app, &beta, "main");
+
+        // Remove alpha behind the index's back, leaving beta in alpha's slot.
+        let position = app
+            .project_entries
+            .iter()
+            .position(|entry| crate::vm::same_project(&entry.path, &alpha))
+            .expect("alpha is registered");
+        app.project_entries.swap(0, position);
+        app.project_entries.remove(0);
+
+        assert!(
+            app.project_entry(&alpha).is_none(),
+            "a stale slot must not resolve to a different project"
+        );
+        assert_eq!(
+            app.project_entry(&beta).map(|entry| entry.name.as_str()),
+            Some("beta")
+        );
+    }
+
+    #[test]
+    fn stale_alias_index_falls_back_to_the_exact_path() {
+        let (_dir, mut app) = test_app();
+        let mut alpha = fake_project("alpha");
+        alpha.path = PathBuf::from("/projects/alpha");
+        let mut beta = fake_project("beta");
+        beta.path = PathBuf::from("/projects/beta");
+        app.projects = vec![alpha, beta];
+        app.rebuild_project_alias_index();
+
+        // Reorder the picker list without rebuilding: the old slots now hold
+        // the other project.
+        app.projects.swap(0, 1);
+
+        assert_eq!(
+            app.project_alias(Path::new("/projects/alpha")),
+            Some("alpha")
+        );
+        assert_eq!(app.project_alias(Path::new("/projects/beta")), Some("beta"));
     }
 
     #[test]
