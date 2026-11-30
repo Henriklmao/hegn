@@ -206,8 +206,11 @@ fi
                 r#"progress node
 if ! command -v node >/dev/null 2>&1 || [ "$(node -p 'process.versions.node.split(".")[0]')" -lt 22 ]; then
   echo "hegn: installing Node.js 22 from NodeSource"
-  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://deb.nodesource.com/setup_22.x -o /tmp/hegn-nodesource.sh
-  bash /tmp/hegn-nodesource.sh
+  install -d -m 0700 /var/lib/hegn
+  nodesource_script=$(mktemp /var/lib/hegn/nodesource.XXXXXX.sh)
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://deb.nodesource.com/setup_22.x -o "$nodesource_script"
+  bash "$nodesource_script"
+  rm -f -- "$nodesource_script"
   apt_install nodejs || { echo "hegn: Node.js installation failed" >&2; exit 1; }
 fi
 "#,

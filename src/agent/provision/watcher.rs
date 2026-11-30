@@ -66,12 +66,22 @@ pub fn parse_progress(line: &str) -> Option<ProvisionEvent> {
 }
 
 /// Serial output is untrusted. Keep diagnostic text short and strip control
-/// characters so a compromised guest cannot inject terminal escapes into a
-/// notification.
+/// and bidi-override characters so a compromised guest cannot inject terminal
+/// escapes or spoof text in a notification.
 fn sanitize_message(value: &str) -> String {
     value
         .chars()
-        .filter(|ch| !ch.is_control())
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    *ch as u32,
+                    0x061C
+                        | 0x200B..=0x200F
+                        | 0x2028..=0x202E
+                        | 0x2066..=0x2069
+                        | 0xFEFF
+                )
+        })
         .take(160)
         .collect()
 }
@@ -206,10 +216,25 @@ pub struct ProvisionWatcher {
     saw_progress: bool,
 }
 
+/// Maximum bytes read per `ProvisionWatcher::poll` call so a flooding guest
+/// cannot OOM the host or stall the UI event loop.
+const MAX_WATCH_READ_BYTES: u64 = 256 * 1024;
+/// Maximum incomplete trailing line retained in `ProvisionWatcher::carry`.
+const MAX_CARRY_BYTES: usize = 16 * 1024;
+
 impl ProvisionWatcher {
     pub fn open(path: &Path, plan: &ProvisionPlan) -> Result<Self> {
-        let file =
-            fs::File::open(path).with_context(|| format!("failed to watch {}", path.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(path)
+            .with_context(|| format!("failed to watch {}", path.display()))?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            anyhow::bail!("{} is not a regular serial log file", path.display());
+        }
         Ok(Self {
             file,
             offset: 0,
@@ -232,7 +257,8 @@ impl ProvisionWatcher {
         self.saw_progress
     }
 
-    /// Read whatever has been appended since the previous poll.
+    /// Read whatever has been appended since the previous poll (up to
+    /// [`MAX_WATCH_READ_BYTES`] per call).
     pub fn poll(&mut self) -> Result<Vec<ProvisionEvent>> {
         let length = self.file.metadata()?.len();
         if length < self.offset {
@@ -241,7 +267,9 @@ impl ProvisionWatcher {
         }
         self.file.seek(SeekFrom::Start(self.offset))?;
         let mut raw = Vec::new();
-        self.file.read_to_end(&mut raw)?;
+        (&mut self.file)
+            .take(MAX_WATCH_READ_BYTES)
+            .read_to_end(&mut raw)?;
         self.offset += raw.len() as u64;
         if raw.is_empty() {
             return Ok(Vec::new());
@@ -249,7 +277,12 @@ impl ProvisionWatcher {
         let mut text = std::mem::take(&mut self.carry);
         text.push_str(&String::from_utf8_lossy(&raw));
         let mut lines: Vec<&str> = text.split('\n').collect();
-        self.carry = lines.pop().unwrap_or_default().to_string();
+        let trailing = lines.pop().unwrap_or_default();
+        self.carry = if trailing.len() > MAX_CARRY_BYTES {
+            String::new()
+        } else {
+            trailing.to_string()
+        };
         let mut events = Vec::new();
         for line in lines {
             if let Some(event) = parse_progress(line) {
