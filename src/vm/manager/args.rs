@@ -91,8 +91,8 @@ pub(super) fn cloud_hypervisor_args(
     rootfs: &Path,
     network: Option<&network::NetworkLease>,
     profile_socket: Option<&Path>,
-) -> Vec<OsString> {
-    let mut args = common_args(config, paths);
+) -> Result<Vec<OsString>> {
+    let mut args = common_args(config, paths)?;
     args.push("--kernel".into());
     args.push(config.kernel_image.clone().into_os_string());
     args.push("--cmdline".into());
@@ -167,7 +167,7 @@ pub(super) fn cloud_hypervisor_args(
     args.push(format!("socket={}", paths.serial_socket.display()).into());
     args.push("--console".into());
     args.push("off".into());
-    args
+    Ok(args)
 }
 
 /// Build the command line for a restore. The VM configuration comes from the
@@ -178,8 +178,8 @@ pub(super) fn restore_args(
     paths: &VmPaths,
     snapshot: &SnapshotMeta,
     network: Option<&network::NetworkLease>,
-) -> Vec<OsString> {
-    let mut args = common_args(config, paths);
+) -> Result<Vec<OsString>> {
+    let mut args = common_args(config, paths)?;
     if let Some(lease) = network {
         // The snapshot owns the device tree, so no `--net` is passed. Cloud
         // Hypervisor still probes each existing TAP's multiqueue flags while
@@ -192,15 +192,23 @@ pub(super) fn restore_args(
     }
     args.push("--restore".into());
     args.push(format!("source_url={},resume=true", snapshot.source_url()).into());
-    args
+    Ok(args)
 }
 
-pub(super) fn common_args(config: &Config, paths: &VmPaths) -> Vec<OsString> {
+/// Build the arguments shared by a cold boot and a restore.
+///
+/// `staging_dir_for_vm` validates the VM name before it becomes part of the
+/// Landlock rule. A failure is a state error: falling back to the shared
+/// staging root would widen the VMM's write access to every VM's in-flight
+/// snapshot, so the error is propagated instead.
+pub(super) fn common_args(config: &Config, paths: &VmPaths) -> Result<Vec<OsString>> {
     let store = SnapshotStore::new(&config.snapshots_dir);
-    let staging = paths
+    let vm_name = paths
         .vm_name()
-        .and_then(|name| store.staging_dir_for_vm(name).ok())
-        .unwrap_or_else(|| store.staging_dir());
+        .context("VM paths do not contain a VM name")?;
+    let staging = store.staging_dir_for_vm(vm_name).context(
+        "invalid VM name; refusing to grant Landlock access to the shared staging directory",
+    )?;
     let args: Vec<OsString> = vec![
         "--api-socket".into(),
         paths.api_socket.clone().into_os_string(),
@@ -219,7 +227,7 @@ pub(super) fn common_args(config: &Config, paths: &VmPaths) -> Vec<OsString> {
         "--landlock-rules".into(),
         format!("path={},access=rw", staging.display()).into(),
     ];
-    args
+    Ok(args)
 }
 
 /// Spawn Cloud Hypervisor for a cold boot.
@@ -234,7 +242,7 @@ pub(super) fn spawn_cloud_hypervisor(
     network: Option<&network::NetworkLease>,
     profile_socket: Option<&Path>,
 ) -> Result<Child> {
-    let args = cloud_hypervisor_args(config, vm, plan, paths, rootfs, network, profile_socket);
+    let args = cloud_hypervisor_args(config, vm, plan, paths, rootfs, network, profile_socket)?;
     spawn_vmm(binary, paths, args)
 }
 
@@ -246,7 +254,7 @@ pub(super) fn spawn_restore(
     binary: &Path,
     network: Option<&network::NetworkLease>,
 ) -> Result<Child> {
-    let args = restore_args(config, paths, snapshot, network);
+    let args = restore_args(config, paths, snapshot, network)?;
     spawn_vmm(binary, paths, args)
 }
 
@@ -455,9 +463,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, vm, plan, paths, manager) = plan_and_paths(dir.path());
         let rootfs = vm.rootfs_path(&config);
-        let args = strings(&cloud_hypervisor_args(
-            &config, &vm, &plan, &paths, &rootfs, None, None,
-        ));
+        let args = strings(
+            &cloud_hypervisor_args(&config, &vm, &plan, &paths, &rootfs, None, None).unwrap(),
+        );
         let joined = args.join(" ");
         assert!(joined.contains("--kernel"), "{joined}");
         assert!(joined.contains("--disk"), "{joined}");
@@ -494,15 +502,10 @@ mod tests {
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
         let lease = network_lease(&vm.name, 2, true);
         let rootfs = vm.rootfs_path(&config);
-        let args = strings(&cloud_hypervisor_args(
-            &config,
-            &vm,
-            &plan,
-            &paths,
-            &rootfs,
-            Some(&lease),
-            None,
-        ));
+        let args = strings(
+            &cloud_hypervisor_args(&config, &vm, &plan, &paths, &rootfs, Some(&lease), None)
+                .unwrap(),
+        );
         let joined = args.join(" ");
         assert!(
             joined.contains("--net tap=hegn2,mac=52:54:00:00:00:03"),
@@ -562,15 +565,10 @@ mod tests {
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
         let lease = network_lease(&vm.name, 2, false);
         let rootfs = vm.rootfs_path(&config);
-        let args = strings(&cloud_hypervisor_args(
-            &config,
-            &vm,
-            &plan,
-            &paths,
-            &rootfs,
-            Some(&lease),
-            None,
-        ));
+        let args = strings(
+            &cloud_hypervisor_args(&config, &vm, &plan, &paths, &rootfs, Some(&lease), None)
+                .unwrap(),
+        );
         assert_eq!(
             args.iter().filter(|arg| arg.as_str() == "--net").count(),
             1,
@@ -594,15 +592,10 @@ mod tests {
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
         let socket = dir.path().join("profile.sock");
         let rootfs = vm.rootfs_path(&config);
-        let args = strings(&cloud_hypervisor_args(
-            &config,
-            &vm,
-            &plan,
-            &paths,
-            &rootfs,
-            None,
-            Some(&socket),
-        ));
+        let args = strings(
+            &cloud_hypervisor_args(&config, &vm, &plan, &paths, &rootfs, None, Some(&socket))
+                .unwrap(),
+        );
         let joined = args.join(" ");
         assert!(joined.contains("--fs tag=hegn-prj-0"), "{joined}");
         assert!(
@@ -628,9 +621,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
         let rootfs = vm.rootfs_path(&config);
-        let joined = strings(&cloud_hypervisor_args(
-            &config, &vm, &plan, &paths, &rootfs, None, None,
-        ))
+        let joined = strings(
+            &cloud_hypervisor_args(&config, &vm, &plan, &paths, &rootfs, None, None).unwrap(),
+        )
         .join(" ");
         assert!(!joined.contains("/sys/devices/virtual/net"), "{joined}");
     }
@@ -640,9 +633,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
         let rootfs = vm.rootfs_path(&config);
-        let joined = strings(&cloud_hypervisor_args(
-            &config, &vm, &plan, &paths, &rootfs, None, None,
-        ))
+        let joined = strings(
+            &cloud_hypervisor_args(&config, &vm, &plan, &paths, &rootfs, None, None).unwrap(),
+        )
         .join(" ");
         assert!(!joined.contains("--net"), "{joined}");
     }
@@ -666,7 +659,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, _vm, _plan, paths, _manager) = plan_and_paths(dir.path());
         let snapshot = snapshot(dir.path());
-        let joined = strings(&restore_args(&config, &paths, &snapshot, None)).join(" ");
+        let joined = strings(&restore_args(&config, &paths, &snapshot, None).unwrap()).join(" ");
         assert!(
             joined.contains(&format!(
                 "source_url=file://{},resume=true",
@@ -706,15 +699,18 @@ mod tests {
         let plan = plan_for(&manager);
         let vm = manager.vm().clone();
         let paths = manager.paths();
-        let args = strings(&cloud_hypervisor_args(
-            &config,
-            &vm,
-            &plan,
-            &paths,
-            &vm.rootfs_path(&config),
-            None,
-            None,
-        ));
+        let args = strings(
+            &cloud_hypervisor_args(
+                &config,
+                &vm,
+                &plan,
+                &paths,
+                &vm.rootfs_path(&config),
+                None,
+                None,
+            )
+            .unwrap(),
+        );
         assert!(
             !args.iter().any(|arg| arg.contains("cloud-init.img")),
             "{args:?}"
@@ -726,9 +722,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
         let rootfs = vm.rootfs_path(&config);
-        let args = strings(&cloud_hypervisor_args(
-            &config, &vm, &plan, &paths, &rootfs, None, None,
-        ));
+        let args = strings(
+            &cloud_hypervisor_args(&config, &vm, &plan, &paths, &rootfs, None, None).unwrap(),
+        );
         let index = |flag: &str| {
             args.iter()
                 .position(|arg| arg == flag)
@@ -768,7 +764,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, _vm, _plan, paths, _manager) = plan_and_paths(dir.path());
         let snapshot = snapshot(dir.path());
-        let args = restore_args(&config, &paths, &snapshot, None);
+        let args = restore_args(&config, &paths, &snapshot, None).unwrap();
         let joined = strings(&args).join(" ");
         assert!(joined.contains("--seccomp true"), "{joined}");
         assert!(joined.contains("--landlock"), "{joined}");
@@ -798,7 +794,8 @@ mod tests {
         let (config, vm, _plan, paths, _manager) = plan_and_paths(dir.path());
         let snapshot = snapshot(dir.path());
         let lease = network_lease(&vm.name, 4, true);
-        let joined = strings(&restore_args(&config, &paths, &snapshot, Some(&lease))).join(" ");
+        let joined =
+            strings(&restore_args(&config, &paths, &snapshot, Some(&lease)).unwrap()).join(" ");
         assert!(joined.contains("--landlock"), "{joined}");
         assert!(
             joined.contains("--landlock-rules path=/sys/devices/virtual/net/hegn4,access=r"),
@@ -818,7 +815,8 @@ mod tests {
         let (config, vm, _plan, paths, _manager) = plan_and_paths(dir.path());
         let snapshot = snapshot(dir.path());
         let lease = network_lease(&vm.name, 4, false);
-        let joined = strings(&restore_args(&config, &paths, &snapshot, Some(&lease))).join(" ");
+        let joined =
+            strings(&restore_args(&config, &paths, &snapshot, Some(&lease)).unwrap()).join(" ");
         assert!(
             joined.contains("--landlock-rules path=/sys/devices/virtual/net/hegnc4,access=r"),
             "{joined}"
@@ -832,7 +830,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, vm, _plan, paths, _manager) = plan_and_paths(dir.path());
 
-        let boot = strings(&common_args(&config, &paths)).join(" ");
+        let boot = strings(&common_args(&config, &paths).unwrap()).join(" ");
         assert!(boot.contains("--seccomp true"), "{boot}");
         assert!(boot.contains("--landlock"), "{boot}");
         assert!(
@@ -845,6 +843,19 @@ mod tests {
             )),
             "{boot}"
         );
+    }
+
+    #[test]
+    fn common_args_fail_closed_for_an_invalid_vm_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _vm, _plan, mut paths, _manager) = plan_and_paths(dir.path());
+        // A name that `sanitize_name` rejects must never widen the Landlock
+        // rule to the shared staging root.
+        paths.run_dir = dir.path().join(".hidden").join("run");
+
+        let err = format!("{:#}", common_args(&config, &paths).unwrap_err());
+        assert!(err.contains("refusing to grant Landlock"), "{err}");
+        assert!(!err.contains(".staging/"), "{err}");
     }
 
     #[test]
@@ -872,15 +883,18 @@ mod tests {
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
         let last = crate::network::TAP_POOL - 1;
         let lease = network_lease(&vm.name, last, true);
-        let joined = strings(&cloud_hypervisor_args(
-            &config,
-            &vm,
-            &plan,
-            &paths,
-            &vm.rootfs_path(&config),
-            Some(&lease),
-            None,
-        ))
+        let joined = strings(
+            &cloud_hypervisor_args(
+                &config,
+                &vm,
+                &plan,
+                &paths,
+                &vm.rootfs_path(&config),
+                Some(&lease),
+                None,
+            )
+            .unwrap(),
+        )
         .join(" ");
         assert!(
             joined.contains("--net tap=hegn15,mac=52:54:00:00:00:10"),
@@ -934,15 +948,18 @@ mod tests {
         assert_eq!(plan.members.len(), 2);
 
         let profile_socket = dir.path().join("profile.sock");
-        let args = strings(&cloud_hypervisor_args(
-            &config,
-            manager.vm(),
-            &plan,
-            &manager.paths(),
-            &manager.vm().rootfs_path(&config),
-            None,
-            Some(&profile_socket),
-        ));
+        let args = strings(
+            &cloud_hypervisor_args(
+                &config,
+                manager.vm(),
+                &plan,
+                &manager.paths(),
+                &manager.vm().rootfs_path(&config),
+                None,
+                Some(&profile_socket),
+            )
+            .unwrap(),
+        );
         let devices: Vec<&String> = args
             .iter()
             .enumerate()
@@ -971,15 +988,18 @@ mod tests {
     fn hardened_args_never_name_a_host_process_backend() {
         let dir = tempfile::tempdir().unwrap();
         let (config, vm, plan, paths, _manager) = plan_and_paths(dir.path());
-        let joined = strings(&cloud_hypervisor_args(
-            &config,
-            &vm,
-            &plan,
-            &paths,
-            &vm.rootfs_path(&config),
-            None,
-            None,
-        ))
+        let joined = strings(
+            &cloud_hypervisor_args(
+                &config,
+                &vm,
+                &plan,
+                &paths,
+                &vm.rootfs_path(&config),
+                None,
+                None,
+            )
+            .unwrap(),
+        )
         .join(" ");
         // hegn has no host-process fallback: boot always goes through the VMM.
         for forbidden in [
