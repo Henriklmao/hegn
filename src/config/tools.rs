@@ -16,6 +16,18 @@ pub const VIRTIOFSD_FALLBACKS: &[&str] = &[
     "/usr/libexec/qemu/virtiofsd",
 ];
 
+/// Common install locations for `qemu-img`.
+///
+/// It is only needed as a fallback for qcow2 images the in-process resizer
+/// does not handle, so it is not configurable. A bare `qemu-img` is resolved
+/// through `PATH` first, like the other VM tools, and then through these
+/// distro locations.
+pub const QEMU_IMG_FALLBACKS: &[&str] = &[
+    "/usr/bin/qemu-img",
+    "/usr/local/bin/qemu-img",
+    "/usr/sbin/qemu-img",
+];
+
 /// The AUR package `cloud-hypervisor-bin` installs only the static binary.
 pub const CLOUD_HYPERVISOR_STATIC: &str = "cloud-hypervisor-static";
 
@@ -45,6 +57,18 @@ pub(super) fn alternate_cloud_hypervisor_name(binary: &Path) -> Option<&'static 
 /// private lib directory instead of being symlinked into `PATH`.
 pub(super) fn resolve_binary(binary: &Path, fallbacks: &[&str]) -> Option<PathBuf> {
     resolve_binary_in(binary, std::env::var_os("PATH").as_deref(), fallbacks)
+}
+
+/// Resolve `qemu-img` through `PATH` and the common install locations.
+///
+/// This matches virtiofsd and Cloud Hypervisor discovery. Every candidate must
+/// be a real file; [`resolve_binary_in`] refuses directories and missing names.
+pub(crate) fn resolve_qemu_img() -> Option<PathBuf> {
+    resolve_qemu_img_in(std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_qemu_img_in(path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    resolve_binary_in(Path::new("qemu-img"), path_var, QEMU_IMG_FALLBACKS)
 }
 
 fn resolve_binary_in(
@@ -147,5 +171,15 @@ mod tests {
             resolve_binary_in(Path::new("hegn-missing-tool"), Some(path.as_os_str()), &[]),
             None
         );
+    }
+
+    #[test]
+    fn qemu_img_resolves_a_bare_name_from_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let binary = dir.path().join("qemu-img");
+        fs::write(&binary, b"").unwrap();
+
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        assert_eq!(resolve_qemu_img_in(Some(path.as_os_str())), Some(binary));
     }
 }

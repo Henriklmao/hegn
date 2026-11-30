@@ -21,7 +21,10 @@ mod validate;
 pub use self::defaults::DEFAULT_AGENTS_MD;
 pub use self::deprecated::deprecated_keys;
 pub use self::presets::{PRESETS, ToolchainPreset};
-pub use self::tools::{CLOUD_HYPERVISOR_FALLBACKS, CLOUD_HYPERVISOR_STATIC, VIRTIOFSD_FALLBACKS};
+pub(crate) use self::tools::resolve_qemu_img;
+pub use self::tools::{
+    CLOUD_HYPERVISOR_FALLBACKS, CLOUD_HYPERVISOR_STATIC, QEMU_IMG_FALLBACKS, VIRTIOFSD_FALLBACKS,
+};
 pub use self::types::{
     BackendKind, Harness, LocalEndpoint, NetworkMode, RootfsFormat, SecurityMode, VirtiofsSandbox,
 };
@@ -384,6 +387,15 @@ impl Config {
         }
         let alternate = alternate_cloud_hypervisor_name(&self.cloud_hypervisor_bin)?;
         resolve_binary(Path::new(alternate), CLOUD_HYPERVISOR_FALLBACKS)
+    }
+
+    /// Locate the `qemu-img` executable used as a qcow2 growth fallback.
+    ///
+    /// `qemu-img` is not configurable. A bare `qemu-img` is resolved through
+    /// `PATH` and then the common install locations, matching the other VM
+    /// tools, and only real files are accepted.
+    pub fn resolved_qemu_img(&self) -> Option<PathBuf> {
+        resolve_qemu_img()
     }
 
     /// The binary used for process matching and termination.
