@@ -63,7 +63,8 @@ pub fn grow(path: &Path, format: RootfsFormat, target: u64, max_bytes: u64) -> R
         RootfsFormat::Raw => raw::grow_raw(path, target),
         RootfsFormat::Qcow2 => match qcow2::grow_qcow2(path, target) {
             Ok(grew) => Ok(grew),
-            Err(err) => match qcow2::qemu_img_resize(path, target) {
+            Err(qcow2::GrowError::Fatal(err)) => Err(err),
+            Err(qcow2::GrowError::Unsupported(err)) => match qcow2::qemu_img_resize(path, target) {
                 Ok(grew) => Ok(grew),
                 Err(fallback) => {
                     Err(err).context(format!("qemu-img fallback also failed: {fallback:#}"))

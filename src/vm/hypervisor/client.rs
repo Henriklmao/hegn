@@ -15,6 +15,7 @@ use tokio::time::timeout;
 
 use super::protocol::{
     API_PREFIX, Error, HttpResponse, check_status, parse_http_response, read_http_response,
+    read_http_response_blocking,
 };
 use super::types::{SnapshotConfig, VmInfo};
 
@@ -37,9 +38,35 @@ impl CloudHypervisorClient {
         &self.socket_path
     }
 
-    /// `PUT /api/v1/vm.info` -> state, memory and device tree.
+    /// `GET /api/v1/vm.info` -> state, memory and device tree.
     pub async fn info(&self) -> Result<VmInfo> {
         self.get("/vm.info").await
+    }
+
+    /// Blocking `GET /api/v1/vm.info` over a plain `std::os::unix::net::UnixStream`
+    /// so synchronous status probes do not construct a fresh Tokio runtime per call.
+    pub fn info_blocking(&self) -> Result<VmInfo> {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream as StdUnixStream;
+
+        let mut stream = StdUnixStream::connect(&self.socket_path).with_context(|| {
+            format!(
+                "failed to connect to Cloud Hypervisor API socket {}",
+                self.socket_path.display()
+            )
+        })?;
+        stream.set_read_timeout(Some(REQUEST_TIMEOUT))?;
+        stream.set_write_timeout(Some(REQUEST_TIMEOUT))?;
+        let uri = format!("{API_PREFIX}/vm.info");
+        let request = format!(
+            "GET {uri} HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes())?;
+        stream.flush()?;
+        let raw = read_http_response_blocking(&mut stream)?;
+        let response = parse_http_response(&raw)?;
+        check_status(response.status, &response.body)?;
+        Ok(serde_json::from_slice(&response.body)?)
     }
 
     /// `PUT /api/v1/vm.pause`.
@@ -145,6 +172,14 @@ pub async fn is_running(socket_path: &Path) -> bool {
 pub fn validate_socket_path(path: &Path) -> Result<()> {
     if path.as_os_str().is_empty() {
         bail!("socket path is empty");
+    }
+    // Linux `sockaddr_un.sun_path` is 108 bytes including the trailing NUL.
+    const MAX_SUN_PATH: usize = 107;
+    if path.as_os_str().as_encoded_bytes().len() > MAX_SUN_PATH {
+        bail!(
+            "socket path {} exceeds the {MAX_SUN_PATH}-byte Unix domain socket limit",
+            path.display()
+        );
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()

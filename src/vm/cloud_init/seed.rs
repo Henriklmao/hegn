@@ -6,7 +6,7 @@
 //! `network-config` into it.
 
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -126,8 +126,15 @@ fn validate_identity_text(label: &str, value: &str) -> Result<()> {
     if value.len() > 4096 {
         anyhow::bail!("{label} for the cloud-init identity is too long");
     }
-    if value.chars().any(char::is_control) {
-        anyhow::bail!("{label} for the cloud-init identity must not contain control characters");
+    // Reject control chars, Unicode line/paragraph separators (U+2028/U+2029,
+    // which PyYAML/YAML 1.1 treats as line breaks inside block scalars), and
+    // any non-ASCII-space whitespace.
+    if value.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || (c.is_whitespace() && c != ' ')
+    }) {
+        anyhow::bail!(
+            "{label} for the cloud-init identity must not contain control or line-break characters"
+        );
     }
     Ok(())
 }
@@ -191,31 +198,17 @@ pub fn write_seed(
         instance_id,
         identity,
     );
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("failed to create cloud-init seed {}", path.display()))?;
-    // An existing seed may predate the private-file invariant. Tighten it on
-    // the open descriptor, so a concurrently replaced path cannot redirect it.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to secure cloud-init seed {}", path.display()))?;
-    file.set_len(SEED_BYTES)
-        .with_context(|| format!("failed to size cloud-init seed {}", path.display()))?;
-    file.seek(SeekFrom::Start(0))?;
-
+    // Build the 4 MiB FAT volume in memory to avoid hundreds of unbuffered
+    // 512-byte syscalls, then install it atomically via a private sibling temp
+    // file so a crash or concurrent reader never sees a half-written seed.
+    let mut image = std::io::Cursor::new(vec![0u8; SEED_BYTES as usize]);
     fatfs::format_volume(
-        &mut file,
+        &mut image,
         FormatVolumeOptions::new().volume_label(*b"CIDATA     "),
     )
     .with_context(|| format!("failed to format cloud-init seed {}", path.display()))?;
-
     {
-        let fs = FileSystem::new(&mut file, FsOptions::new())
+        let fs = FileSystem::new(&mut image, FsOptions::new())
             .with_context(|| format!("failed to open cloud-init seed {}", path.display()))?;
         let root = fs.root_dir();
         write_file(&root, "user-data", &user_data)?;
@@ -226,7 +219,44 @@ pub fn write_seed(
             write_file(&root, "network-config", &network_config(network))?;
         }
     }
-    file.sync_all()?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing symlinked cloud-init seed {}", path.display());
+    }
+    let parent = path
+        .parent()
+        .with_context(|| format!("cloud-init seed {} has no parent", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cloud-init.img");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let temp = parent.join(format!(".{name}.{}.{stamp}.tmp", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temp)
+            .with_context(|| format!("failed to create cloud-init seed {}", temp.display()))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to secure cloud-init seed {}", temp.display()))?;
+        file.write_all(image.get_ref())
+            .with_context(|| format!("failed to write cloud-init seed {}", temp.display()))?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("failed to install cloud-init seed {}", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_result?;
     Ok(())
 }
 

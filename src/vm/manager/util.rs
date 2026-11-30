@@ -36,10 +36,12 @@ pub(super) fn log_tail(path: &Path) -> String {
     crate::session::logs::sanitize_label(&lines.join(" | "))
 }
 
-/// Tighten Cloud Hypervisor's snapshot output to `0700`/`0600`.
+/// Tighten Cloud Hypervisor's snapshot output to `0600` on open descriptors.
 ///
-/// The snapshot directory is already private, but setting the file modes too
-/// keeps the invariant robust if the directory is ever moved or re-created.
+/// Cloud Hypervisor writes only flat regular files (`config.json`, `state.json`,
+/// `memory-ranges`) into the snapshot directory. Reject symlinks,
+/// subdirectories, and special files, and apply `fchmod(0600)` on `O_NOFOLLOW`
+/// descriptors so a hostile VMM cannot race or hide files.
 pub(super) fn secure_snapshot_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
@@ -48,15 +50,24 @@ pub(super) fn secure_snapshot_dir(dir: &Path) -> Result<()> {
     {
         let entry = entry?;
         let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+            .open(&path)
+            .with_context(|| {
+                format!(
+                    "refusing to secure non-regular or symlinked snapshot entry {}",
+                    path.display()
+                )
+            })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
             bail!(
-                "refusing to secure a symlink in the snapshot directory: {}",
+                "refusing unexpected non-regular entry in snapshot directory: {}",
                 path.display()
             );
         }
-        let mode = if meta.is_dir() { 0o700 } else { 0o600 };
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode))
+        file.set_permissions(fs::Permissions::from_mode(0o600))
             .with_context(|| format!("failed to secure {}", path.display()))?;
     }
     Ok(())

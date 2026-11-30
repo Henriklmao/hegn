@@ -34,6 +34,9 @@ pub fn verify_file(path: &Path, expected_sha256: &str) -> Result<u64> {
     if !metadata.is_file() {
         bail!("{} is not a regular file", path.display());
     }
+    if metadata.len() > MAX_ASSET_BYTES {
+        bail!("{} exceeds the asset size limit", path.display());
+    }
     let mut hasher = Sha256::new();
     let mut total = 0u64;
     let mut buffer = [0u8; 64 * 1024];
