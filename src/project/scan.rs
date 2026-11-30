@@ -143,6 +143,26 @@ fn read_capped(path: &Path, label: &str, report: &mut RepoReport) -> Option<Stri
     }
 }
 
+/// Find the closing `]` of a git config section header while ignoring
+/// brackets inside the quoted subsection, e.g. `[filter "a]b"]`.
+fn config_section_end(line: &str) -> Option<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ']' if !quoted => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
 fn scan_git_config(repo: &Path, report: &mut RepoReport) {
     let config = repo.join(".git/config");
     let Some(text) = read_capped(&config, ".git/config", report) else {
@@ -156,7 +176,7 @@ fn scan_git_config(repo: &Path, report: &mut RepoReport) {
             continue;
         }
         if line.starts_with('[') {
-            if let Some(end) = line.find(']') {
+            if let Some(end) = config_section_end(line) {
                 section = line[..=end].to_ascii_lowercase();
                 line = line[end + 1..].trim();
                 if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
@@ -248,7 +268,7 @@ fn scan_git_config(repo: &Path, report: &mut RepoReport) {
 
 /// Resolve `.` and `..` without touching the filesystem, so missing targets
 /// are still compared against the repository root.
-fn lexical_normalize(path: &Path) -> PathBuf {
+pub(super) fn lexical_normalize(path: &Path) -> PathBuf {
     let mut normalized = PathBuf::new();
     for component in path.components() {
         match component {
@@ -617,6 +637,21 @@ mod tests {
         assert!(
             !rules.iter().any(|rule| rule.contains("sample")),
             "sample hooks are inert: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn section_subsection_may_contain_a_closing_bracket() {
+        let repo = Repo::new();
+        repo.write(
+            ".git/config",
+            "[filter \"a]b\"]\n\tsmudge = cat /etc/passwd\n",
+        );
+        let report = scan_repo(repo.path());
+        assert!(
+            rules(&report).contains(&"git_filter"),
+            "{:?}",
+            rules(&report)
         );
     }
 
