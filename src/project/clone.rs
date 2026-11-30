@@ -87,10 +87,19 @@ pub fn validate_clone_url(url: &str) -> Result<()> {
     }
     if let Some(rest) = url.strip_prefix("ssh://") {
         let authority = rest.split('/').next().unwrap_or_default();
-        let host = authority.rsplit('@').next().unwrap_or_default();
-        let host = host.split(':').next().unwrap_or_default();
+        let (user, host_port) = match authority.rsplit_once('@') {
+            Some((user, host_port)) => (Some(user), host_port),
+            None => (None, authority),
+        };
+        if user.is_some_and(|u| u.starts_with('-')) {
+            bail!("ssh clone URL user must not start with '-'");
+        }
+        let host = host_port.split(':').next().unwrap_or_default();
         if host.is_empty() {
             bail!("ssh clone URL has no host");
+        }
+        if host.starts_with('-') {
+            bail!("ssh clone URL host must not start with '-'");
         }
         if !rest.contains('/') {
             bail!("ssh clone URL has no repository path");
@@ -113,6 +122,9 @@ pub fn validate_clone_url(url: &str) -> Result<()> {
     };
     if user.is_empty() || host.is_empty() {
         bail!("scp clone URL must contain a user and host");
+    }
+    if user.starts_with('-') || host.starts_with('-') {
+        bail!("scp clone URL user and host must not start with '-'");
     }
     if host.contains('/') || host.contains('\\') {
         bail!("scp clone URL has an invalid host");
@@ -192,6 +204,11 @@ fn url_credentials(url: &str) -> Vec<&str> {
     let mut credentials = Vec::new();
     if let Some(userinfo) = userinfo_credentials(url) {
         credentials.push(userinfo);
+        if let Some((_, password)) = userinfo.split_once(':')
+            && !password.is_empty()
+        {
+            credentials.push(password);
+        }
     }
     let Some(index) = url.find(['?', '#']) else {
         return credentials;
@@ -209,14 +226,23 @@ fn url_credentials(url: &str) -> Vec<&str> {
     credentials
 }
 
-/// A `user:password` pair in a URL authority, if any.
+/// Credential userinfo in a URL authority, if any.
+///
+/// For `http://` and `https://`, any non-empty userinfo (including a bare PAT
+/// like `https://ghp_xxx@github.com/org/repo.git`) is treated as a secret.
+/// For other schemes (`ssh://`), only a `user:password` pair is secret.
 fn userinfo_credentials(url: &str) -> Option<&str> {
     let scheme_end = url.find("://")?;
+    let scheme = &url[..scheme_end];
     let rest = &url[scheme_end + 3..];
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
     let (userinfo, _host) = authority.rsplit_once('@')?;
-    userinfo.contains(':').then_some(userinfo)
+    if userinfo.is_empty() {
+        return None;
+    }
+    let is_http = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
+    (is_http || userinfo.contains(':')).then_some(userinfo)
 }
 
 fn redact_text(text: &str, url: &str, redacted: &str, credentials: &[&str]) -> String {
@@ -394,13 +420,19 @@ fn clone_into(plan: &ClonePlan, temp: &Path, allow_file_protocol: bool) -> Resul
         "-c",
         "core.fsmonitor=false",
         "-c",
+        "core.attributesFile=/dev/null",
+        "-c",
         "filter.lfs.smudge=",
         "-c",
         "filter.lfs.process=",
         "-c",
         "filter.lfs.required=false",
         "-c",
-        "protocol.file.allow=never",
+        "protocol.allow=never",
+        "-c",
+        "protocol.https.allow=always",
+        "-c",
+        "protocol.ssh.allow=always",
     ]);
     if allow_file_protocol {
         command.args(["-c", "protocol.file.allow=always"]);

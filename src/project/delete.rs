@@ -90,9 +90,18 @@ pub fn delete_project(
     // outside/nested path must not lose that project's registry entry first.
     direct_child_root(&config.projects_root, entry)?;
 
-    let canonical = entry
-        .canonicalize()
-        .with_context(|| format!("failed to resolve {}", entry.display()))?;
+    let is_symlink = fs::symlink_metadata(entry)
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(false);
+    // A dangling import symlink cannot be canonicalized; fall back to the entry
+    // path itself so users can still remove broken import symlinks.
+    let canonical = match entry.canonicalize() {
+        Ok(canonical) => canonical,
+        Err(_) if is_symlink => entry.to_path_buf(),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to resolve {}", entry.display()));
+        }
+    };
     let mut registry = ProjectRegistry::load(&config.state_dir)?;
     let project = registry.find_by_path(&canonical).cloned();
     let primary = match &project {
