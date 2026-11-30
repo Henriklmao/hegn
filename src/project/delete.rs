@@ -103,7 +103,23 @@ pub fn delete_project(
         }
     };
     let mut registry = ProjectRegistry::load(&config.state_dir)?;
-    let project = registry.find_by_path(&canonical).cloned();
+    // A dangling import symlink no longer resolves, so the registry cannot be
+    // found by canonical target. Match it by link name, but only when the
+    // stored target is exactly the link's (lexically normalized) destination.
+    let project = registry.find_by_path(&canonical).cloned().or_else(|| {
+        if canonical != entry {
+            return None;
+        }
+        let name = entry.file_name()?.to_str()?;
+        let candidate = registry.get(name)?;
+        let target = fs::read_link(entry).ok()?;
+        let target = if target.is_absolute() {
+            target
+        } else {
+            entry.parent()?.join(target)
+        };
+        (super::scan::lexical_normalize(&target) == candidate.path).then(|| candidate.clone())
+    });
     let primary = match &project {
         Some(project) => PrimaryUpdate::prepare(config, &registry, project)?,
         None => None,
@@ -632,6 +648,47 @@ mod tests {
         );
         let store = crate::session::state::StateStore::load(config.state_dir.join("state.json"));
         assert!(!store.is_hidden(&link));
+    }
+
+    #[test]
+    fn delete_project_removes_registry_entry_for_a_dangling_import_link() {
+        use crate::project::{ProjectEntry, ProjectKind, ProjectRegistry};
+        use chrono::Utc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let source = dir.path().join("outside/demo");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::write(source.join("README.md"), "demo").unwrap();
+        let link =
+            crate::project::import_project(&config.projects_root, &source, None, &[]).unwrap();
+        let canonical = source.canonicalize().unwrap();
+        let mut registry = ProjectRegistry::load(&config.state_dir).unwrap();
+        registry
+            .upsert(ProjectEntry {
+                name: "demo".into(),
+                path: canonical.clone(),
+                vm: None,
+                read_only: false,
+                kind: ProjectKind::External,
+                parent: None,
+                managed: false,
+                hidden: false,
+                created_at: Utc::now(),
+            })
+            .unwrap();
+
+        // Make the import link dangle: the registry still points at the
+        // canonical target, which no longer resolves.
+        std::fs::remove_dir_all(&source).unwrap();
+        assert!(link.canonicalize().is_err());
+
+        let outcome = delete_project(&config, &link, true).unwrap();
+        assert!(!outcome.files_deleted);
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        let registry = ProjectRegistry::load(&config.state_dir).unwrap();
+        assert!(registry.get("demo").is_none());
+        assert!(registry.find_by_path(&canonical).is_none());
     }
 
     fn external_entry(name: &str, path: &Path, vm: Option<&str>) -> ProjectEntry {
