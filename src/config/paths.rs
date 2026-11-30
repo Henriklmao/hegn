@@ -77,7 +77,8 @@ impl Config {
                 }
             }
         }
-        if let Some(parent) = Self::config_path().parent() {
+        let config_path = Self::config_path();
+        if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             protected.push(parent.to_path_buf());
         }
         protected

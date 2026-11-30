@@ -124,6 +124,12 @@ impl ConfigForm {
             (Draft::Global(config), ConfigField::SnapshotKeep) => {
                 config.snapshot_keep = parse_number(text, 1, 32)? as u32;
             }
+            (Draft::Global(config), ConfigField::MaxRootfs) => {
+                config.max_rootfs_gib = parse_number(text, 16, 1024)? as u32;
+            }
+            (Draft::Global(config), ConfigField::DiskWarn) => {
+                config.disk_usage_warn_percent = parse_number(text, 1, 99)? as u8;
+            }
             (Draft::Global(config), ConfigField::RootDevice) => {
                 if !text.starts_with("/dev/") || text.contains(',') {
                     bail!("root device must look like /dev/vda1 and must not contain a comma");
