@@ -1,215 +1,322 @@
 # CLI reference
 
-Every TUI action has a command-line counterpart. Use the commands in scripts,
-over SSH, or in CI.
+Every TUI action has a command-line equivalent, for scripts, SSH and CI. Run
+`hegn <command> --help` for the full option list of any command.
 
 ```bash
-hegn [--config PATH] [--json] [COMMAND]
+hegn [--config PATH] [--json] [COMMAND] [ARGS]
 ```
 
-Global flags:
+Running `hegn` without a command opens the [TUI](tui.md).
 
-- `--config <PATH>` (or `HEGN_CONFIG`) selects the config file.
-- `--json` prints machine-readable output for supported commands.
+## Global options
 
-Run `hegn <command> --help` for the full options of each command.
+| Option | Meaning |
+| --- | --- |
+| `--config PATH` | Use this `config.toml`. Also exported as `HEGN_CONFIG` for child processes. Default: `~/.config/hegn/config.toml`. |
+| `--json` | Print machine-readable JSON where the command supports it. See [JSON output](#json-output). |
 
-- [Commands](#commands)
-- [JSON output](#json-output)
-- [Exit codes](#exit-codes)
-- [Environment variables](#environment-variables)
-- [Examples](#examples)
+## Projects
 
----
+| Command | What it does |
+| --- | --- |
+| `hegn projects [QUERY]` | List projects under `projects_root`, optionally filtered. Alias: `ls`. |
+| `hegn project create NAME` | Create a project directory with `AGENTS.md`, `README.md` and a git repository. |
+| `hegn project import PATH` | Register an existing directory as a symlink. Nothing is moved or copied. |
+| `hegn project clone URL` | Clone an HTTPS, `ssh://` or `user@host:path` repository, then scan it. |
+| `hegn project info PROJECT` | Show metadata, VM membership and git status. |
+| `hegn project assign PROJECT --vm VM` | Assign a project to a VM. |
+| `hegn project unassign PROJECT` | Remove a project from its VM. The VM stays. |
+| `hegn project fork PARENT` | Create an isolated clone or a nested git worktree of a project. |
+| `hegn project delete PROJECT` | Remove a project from hegn, and optionally its files. |
+| `hegn project restore PROJECT` | Show a project that `delete --keep-files` hid. |
+| `hegn project checkpoint PROJECT` | Create a `hegn/checkpoint-*` git branch. |
 
-## Commands
+Flags:
 
-```text
-  tui                              Open the interactive TUI (default)
-  projects [QUERY]                 List projects with VM and primary markers (alias: ls)
-  project create NAME              Scaffold a project (+ AGENTS.md, README, git)
-          [--template PATH] [--vm VM | --solo]
-  project import PATH [--name N]   Register an existing directory (symlink, no copy)
-          [--vm VM | --solo]
-  project clone URL [--name N]     Clone over HTTPS/SSH into the picker, then scan
-          [--vm VM | --solo] [--strict | --yes]
-  project info PROJECT             Show metadata, VM membership and guest path
-  project assign PROJECT --vm VM   Assign a project to a VM
-          [--read-only]
-  project unassign PROJECT         Remove a project from its VM; the VM stays
-  project fork PARENT [--name N]   Fork a project into the same VM
-          [--mode clone|worktree] [--target PATH]
-  project delete PROJECT [--delete-files | --keep-files] [--yes]
-                                   Remove a project; a VM is never deleted
-  project restore PROJECT          Show a project removed with --keep-files
-  project checkpoint PROJECT       Create a hegn/checkpoint-* branch [--label L]
-
-  open PROJECT                     Boot the VM, wait for SSH, attach (default SSH)
-          [--editor | --lazygit] [--no-branch] [--serial] [--no-bar] [--command C]
-  attach [PROJECT] [--vm VM] [--serial] [--no-bar] [--command C]
-                                   Attach over SSH to a running VM (alias: a);
-                                   --serial uses the serial console
-  launch [VM|PROJECT] [--command NAME] [--integration I] [--serial] [--no-bar]
-                                   Launch the configured agent/command
-  logs [list|path|show|prune]      Manage persistent serial logs (alias: log)
-          [--vm VM]                Filter list/path/show by VM members
-
-  vm list                          List VMs, state and member counts (alias: ls)
-  vm create NAME [--harness H] [--vcpus N] [--memory MiB] [--package P]...
-  vm show NAME                     Show one VM and its project members
-  vm config NAME [--path | --edit]
-  vm start NAME                    Boot the VM and every exported project
-  vm stop NAME                     Stop the VM, relay and every member virtiofsd
-  vm restart NAME                  Stop if running, then start
-  vm apply NAME                    Restart to apply config or membership changes
-  vm rebuild NAME [--yes]          Delete the private rootfs; next start copies fresh
-  vm primary NAME PROJECT          Choose the default member for attaches
-  vm projects NAME                 List members, read-only flags and guest paths
-  vm shell NAME [--project PROJECT] [--serial]
-                                   Open a shell/harness over SSH (or serial)
-  vm delete NAME [--yes] [--delete-files]
-                                   Unassign projects and remove the VM
-
-  instance ...                     Removed v1 command group; prints the v2 mapping
-                                   and exits non-zero (hidden from --help)
-
-  snapshot list [--vm VM]          List snapshots with owner and format (alias: ls)
-  snapshot create [NAME] --vm VM   Pause the VM, save its state, resume
-  snapshot restore NAME [--vm VM]  Restore a snapshot into its owning VM
-  snapshot delete NAME [--vm VM]   Delete a snapshot
-  snapshot show NAME [--vm VM]     Show snapshot metadata
-  check [--cwd PATH] CMD...        Inspect a command with tirith-core
-  config show | path | init
-  profile list | show HARNESS | path HARNESS [--edit] | init
-  profile sync VM                  Refresh a VM's profile payload
-  skills sync VM                   Copy host skills into the VM's profile copy
-  skills sync-back VM [--dry-run] [--force]
-  images download [--force]        Fetch missing pinned kernel/rootfs images
-          [--allow-unverified]
-  images status | verify           Show or re-hash the configured images
-  network status | setup [--user U] [--dry-run] [--persist] | reload [--dry-run] | teardown
-  doctor [--fix]                   Check host prerequisites; repair missing setup and root-owned state (exit 1 if required checks fail)
-  benchmark [PROJECT] [--clean]    Measure host cost; boots a VM on demand
-```
+| Command | Flags |
+| --- | --- |
+| `project create` | `--template PATH` (AGENTS.md template; default: the templates directory's `AGENTS.md`, if present), `--vm VM` or `--solo` |
+| `project import` | `--name NAME` (picker name; default: directory name), `--vm VM` or `--solo` |
+| `project clone` | `--name NAME` (default: last URL segment without `.git`), `--vm VM` or `--solo`, `--strict` or `--yes` |
+| `project assign` | `--vm VM` (required), `--read-only` (export read-only to the guest) |
+| `project fork` | `--name NAME`, `--mode clone` (default) or `worktree`, `--target PATH` (worktree mode only; inside the parent project) |
+| `project delete` | `--delete-files` or `--keep-files`, `--yes` |
+| `project checkpoint` | `--label LABEL` (default: `manual`) |
 
 Notes:
 
-- `network setup --persist` also installs and enables
-  `hegn-network.service`, which reapplies the volatile TAP/nftables/marker setup
-  at boot. `network status` reports the boot service; `network teardown` removes
-  it. See [Networking](networking.md#one-time-setup).
-- `project create` and `project import` without `--vm` ask whether to create a
-  one-member VM named after the project. `--solo` does that without a prompt;
-  non-interactive use requires `--vm` or `--solo`.
-- `--json` counts as non-interactive: commands require explicit flags
-  (`--vm`/`--solo`, `--yes`, `--delete-files`/`--keep-files`) and fail with an
-  actionable error, not a guess; prompts go to stderr, stdout stays parseable.
-- `project assign` and `project unassign` never start, stop or delete a VM. A
-  running VM keeps its current shares until `hegn vm apply`. `vm apply` waits
-  for cloud-init, SSH readiness and the harness provisioner's ready marker
-  before returning, and a changed seed identity re-runs the harness provisioner.
-- `vm start`, `vm stop` and snapshot restore repair an unreadable or legacy
-  `run/session.json` automatically: verified child processes are stopped and the
-  stale runtime files are moved to `run/stale-<timestamp>/`. Logs and the
-  lifecycle lock stay in place; no manual run-directory removal is needed.
-- `project fork` always creates a member of the parent's VM. Clone is the
-  default; `--target` is valid only with `--mode worktree` and must stay inside
-  the parent project.
-- `vm delete` unassigns ordinary projects; only `--delete-files` removes the VM
-  directory and its managed clone workspaces.
-- `profile sync` and `skills sync` accept a VM name, a project name or a project
-  path and operate on that VM's private profile copy.
-- `snapshot create` requires `--vm <vm>`. The value can also be a project name or
-  path that resolves to its VM. `--instance` remains a hidden deprecated alias for
-  `--vm` and prints a warning. Without `--vm`, `snapshot list` covers every VM.
-- `attach` takes a project as its positional selector; use `--vm <vm>` to
-  target a VM directly. `launch` accepts a VM name, a project name or a project
-  path; `open` takes a project; `vm shell` takes a VM name with an optional
-  `--project`.
-- `attach`, `open`, `launch` and `vm shell` use SSH over the VM's control TAP by
-  default. `--serial` selects the serial console instead; it is an explicit
-  choice and there is no automatic fallback. The serial console is the boot and
-  recovery channel, so it starts at `/` instead of a project directory.
-- `--command` runs through SSH exec in the project's guest directory and
-  propagates the remote exit code. It is not a command typed into the serial
-  shell. If the mount is missing, the `cd` prints one
-  `hegn: <path> is not available` line and the command still runs from the
-  current directory; the session is not aborted.
-- Attaching to a VM (`--vm <vm>`, or no selector) is read-only and tolerates a
-  member whose host directory is gone: it prints
-  `hegn: skipping member '<name>': host path <path> is gone` and enters the
-  recorded primary, or the first present member. A VM with no present member
-  prints `hegn: <vm> has no primary member; starting in $HOME`. Naming a gone
-  project directly, and `vm create`/`vm start`/`vm apply`, stay strict.
-- `--no-bar` applies only to the serial transport. SSH sessions get a real guest
-  PTY, so they need no reserved row.
-- SSH sessions run in parallel: each `attach`/`open`/`vm shell` gets its own
-  PTY. Detach with `exit`/`Ctrl-D`; only serial attach uses `Ctrl-B`/`Ctrl-]`.
-- SSH needs `ssh` and `ssh-keygen` on the host. A missing `guest_ip`/`ssh_user`
-  in the session record is a hard error that suggests `--serial` or
-  `hegn vm apply`.
+- `project create`, `import` and `clone` need a VM choice. In a terminal, hegn
+  asks whether to create a one-member VM. Without a terminal (or with `--json`)
+  you must pass `--vm VM` or `--solo`.
+- `project import` refuses the filesystem root, your home directory, an ancestor
+  of `projects_root`, and paths that overlap hegn state.
+- `project clone --strict` (for CI) aborts before cloning on a security warning.
+  It deletes the clone when the scan finds high-severity issues or stops at its
+  entry limit. `--yes` keeps the clone without asking. In a terminal without
+  either flag, hegn shows the findings and asks whether to keep, delete or show
+  the full report.
+- `project fork` always creates the fork in the parent's VM. A clone lives under
+  the VM's `workspaces/` directory, so `--target` is only valid with
+  `--mode worktree`.
+- `project delete` never deletes a VM. For an imported project, `--delete-files`
+  removes only the symlink; the original directory is never touched. Clones and
+  worktrees are hegn-managed: `--keep-files` is refused, and deleting them removes
+  the workspace.
+- `project assign` and `project unassign` do not start, stop or restart a VM. A
+  running VM keeps its current shares until `hegn vm apply <vm>`.
 
----
+## VMs
+
+| Command | What it does |
+| --- | --- |
+| `hegn vm list` | List VMs with state and member count. Alias: `ls`. |
+| `hegn vm create NAME` | Create a VM profile. Does not boot it. |
+| `hegn vm show NAME` | Show one VM and its project members. |
+| `hegn vm profiles` | List built-in and user toolchain configs. |
+| `hegn vm config NAME` | Print the VM's `vm.toml`. |
+| `hegn vm start NAME` | Boot the VM and every exported project. |
+| `hegn vm stop NAME` | Stop the VM, its serial relay and every member's virtiofsd. |
+| `hegn vm restart NAME` | Stop if running, then start. |
+| `hegn vm apply NAME` | Restart so config or membership changes take effect. Waits for SSH. |
+| `hegn vm rebuild NAME` | Delete the private rootfs. The next start copies a fresh one. |
+| `hegn vm primary NAME PROJECT` | Set the member that attaches enter by default. |
+| `hegn vm projects NAME` | List members, read-only flags and guest paths. |
+| `hegn vm shell NAME` | Open the VM's harness, or a shell, in a member project. Boots the VM if needed. |
+| `hegn vm delete NAME` | Unassign the projects and remove the VM. |
+
+Flags:
+
+| Command | Flags |
+| --- | --- |
+| `vm create` | `--harness H`, `--vcpus N` (1-32), `--memory MIB` (128-262144), `--package PKG` (repeatable or comma-separated apt package), `--profile SLUG` (repeatable or comma-separated toolchain config) |
+| `vm config` | `--path` (print only the path), `--edit` (open in `$EDITOR`) |
+| `vm rebuild` | `--yes` |
+| `vm shell` | `--project PROJECT` (default: primary member), `--serial` |
+| `vm delete` | `--yes`, `--delete-files` (also removes the VM directory and its clone and worktree workspaces) |
+
+Harness values for `--harness`: `shell` (default), `opencode`, `claude-code`,
+`codex`, `pi`, `prime-agent`, `aider`, `gemini-cli`.
+
+Notes:
+
+- `vm rebuild` stops a running VM first and loses tools installed in the guest.
+  It refuses VMs that use an explicit `rootfs_image`.
+- `vm delete` and `vm rebuild` ask for confirmation in a terminal. `--yes` skips
+  the prompt. With `--json`, pass `--yes`.
+
+## Sessions
+
+| Command | What it does |
+| --- | --- |
+| `hegn open PROJECT` | Boot the project's VM if needed, wait for SSH, and open a session in the project. |
+| `hegn attach [PROJECT]` | Open a session in a running VM. Never boots a VM. Alias: `a`. |
+| `hegn launch [SELECTOR]` | Start the configured agent or maintenance command in a VM. |
+| `hegn logs [list\|path\|show\|prune]` | Manage persistent serial logs. Alias: `log`. |
+
+Flags:
+
+| Command | Flags |
+| --- | --- |
+| `open` | `--editor` (open the project in `$EDITOR` on the host), `--lazygit` (open lazygit on the host), `--no-branch` (skip the session branch), `--serial`, `--no-bar`, `--command CMD` |
+| `attach` | `--vm VM` (instead of a project), `--serial`, `--no-bar`, `--command CMD` |
+| `launch` | `--command NAME` (named entry from `[launch]`), `--integration auto\|embedded\|external\|tmux\|herdr`, `--serial`, `--no-bar` |
+
+Common rules:
+
+- `SELECTOR` for `launch` is a VM name, project name or project path. Without
+  one, hegn uses the only running VM and fails if there are none or several.
+- `attach` without a project uses the only running VM, or `--vm VM`.
+- `--serial` uses the serial console instead of SSH. It is an explicit choice:
+  hegn never falls back to serial when SSH fails. The serial console starts at
+  `/`. Detach with `Ctrl-B` or `Ctrl-]`; the VM keeps running.
+- `--no-bar` removes the status line in the serial console. It has no effect on
+  SSH sessions.
+- `--command CMD` runs `CMD` in the project directory over SSH and returns its
+  exit code. On the serial console, it is typed into the shell instead.
+- `open --editor` and `open --lazygit` run on the host in the project directory
+  and do not boot a VM.
+- `open` creates a `agent/hegn-session-*` branch only when `auto_branch` is
+  enabled in the config. `--no-branch` skips it for one run.
+- Sessions over SSH run in parallel. Leave with `exit` or `Ctrl-D`.
+- An SSH transport failure is reported as an error with a hint to use
+  `--serial` or `hegn vm apply`.
+
+### Serial logs
+
+| Command | What it does |
+| --- | --- |
+| `hegn logs` / `hegn logs list` | List logs, newest first. |
+| `hegn logs path [NAME]` | Print a log's path. Defaults to the newest. |
+| `hegn logs show [NAME]` | Print the end of a log, sanitized. Defaults to the newest. |
+| `hegn logs prune` | Delete all but the newest logs. |
+
+Flags:
+
+| Command | Flags |
+| --- | --- |
+| `list`, `path`, `show` | `--vm VM` (only logs from that VM's members) |
+| `show` | `--lines N` (default 80), `--raw` (keep ANSI escape sequences; only for logs you trust) |
+| `prune` | `--keep N` (default 50, minimum 1) |
+
+`logs prune` never deletes a log that a running VM is still writing.
+
+## Snapshots
+
+| Command | What it does |
+| --- | --- |
+| `hegn snapshot list` | List snapshots, newest first. Alias: `ls`. |
+| `hegn snapshot create [NAME] --vm VM` | Pause the VM, save RAM and CPU state, resume. |
+| `hegn snapshot restore NAME` | Restore a snapshot into the VM that owns it. |
+| `hegn snapshot show NAME` | Show snapshot metadata. |
+| `hegn snapshot delete NAME` | Delete a snapshot. |
+
+Flags: `--vm VM` on `list` (filter), `create` (required), `restore`, `show` and
+`delete` (verify the owner). `create` defaults the name to `<vm>-<timestamp>`.
+
+Notes:
+
+- `snapshot create` needs `--vm`, which also accepts a project name or path
+  that belongs to a VM.
+- `--instance` is a hidden, deprecated alias for `--vm`. It prints a warning.
+- Legacy snapshots without a VM owner are listed and can be deleted, but cannot
+  be restored.
+
+## Checks
+
+| Command | What it does |
+| --- | --- |
+| `hegn check [--cwd PATH] COMMAND...` | Inspect a command with the tirith-core guardrails. Does not run it. |
+
+Output is `ALLOW`, `WARN` or `BLOCK`, followed by the findings.
+
+```bash
+hegn check rm -rf build/
+hegn check --json curl http://example.com
+```
+
+Exit codes: `0` allow, `1` block, `2` warn. `--cwd` sets the directory used to
+find policy files.
+
+## Configuration, profiles and skills
+
+| Command | What it does |
+| --- | --- |
+| `hegn config show` | Print the effective configuration as TOML. |
+| `hegn config path` | Print the config file path. |
+| `hegn config init` | Write a default config and profile templates if missing. Creates the data directories. |
+| `hegn profile list` | List harness profiles and their state. |
+| `hegn profile show HARNESS` | Print the effective profile as TOML. |
+| `hegn profile path HARNESS` | Print the profile file path. `--edit` opens it in `$EDITOR`. |
+| `hegn profile init` | Write missing profile templates. |
+| `hegn profile sync VM` | Refresh a VM's profile files, environment and skills. |
+| `hegn skills sync VM` | Copy host skills into the VM's private copy. |
+| `hegn skills sync-back VM` | Copy skill changes from the VM back to the host. |
+
+`VM` in these commands can be a VM name, a project name or a project path.
+
+`skills sync-back` flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `--dry-run` | Report what would be copied. Writes nothing. |
+| `--force` | Allow the copy while the VM is running. Files may be half-written. |
+
+Without `--force`, `sync-back` refuses while the VM is running. Stop the VM or
+use `--dry-run` first.
+
+## Images and network
+
+### VM images
+
+| Command | What it does |
+| --- | --- |
+| `hegn images status` | Show image paths, presence and sizes. |
+| `hegn images download` | Download missing kernel and rootfs images. Checksums are pinned. |
+| `hegn images verify` | Hash the installed images and compare them with the pinned SHA-256. |
+
+`images download` flags:
+
+| Flag | Meaning |
+| --- | --- |
+| `--force` | Replace existing files. The old file is kept until the new download verifies. |
+| `--allow-unverified` | Download even when no SHA-256 is configured. Unsafe. |
+
+`images verify` exits `1` if an image is missing or does not match its hash.
+
+### Guest network guard
+
+| Command | What it does |
+| --- | --- |
+| `hegn network status` | Show whether the guard is ready, the TAP pool and the boot service. |
+| `hegn network setup` | Create the TAP pool and install the nftables rules. |
+| `hegn network reload` | Reinstall the rules and endpoint rules without touching the TAP pool. |
+| `hegn network teardown` | Remove the TAP pool, the nftables table and the boot service. |
+
+`network setup` flags: `--user NAME` (owner of the TAP devices; default:
+`$SUDO_USER`, then `$USER`), `--dry-run` (print the script, change nothing),
+`--persist` (install and enable `hegn-network.service`, which reapplies the guard
+at boot).
+
+`network reload` also accepts `--dry-run`.
+
+`setup`, `reload` and `teardown` need root. hegn elevates itself with `pkexec`
+or `sudo` when needed; do not run hegn itself under sudo. `--dry-run` prints the
+script without privileges. See [Networking](networking.md).
+
+## Host checks and benchmarks
+
+| Command | What it does |
+| --- | --- |
+| `hegn doctor` | Check host prerequisites and print one line per check. |
+| `hegn doctor --fix` | Also create directories, write the default config and profile templates, download missing images and set up the network guard. |
+| `hegn benchmark [PROJECT]` | Boot a VM, measure its host cost and report it. |
+
+`doctor --fix` may prompt for privileges for the network step. It also repairs
+the permissions of hegn-owned state. Requirements are listed in
+[Installation](installation.md#requirements).
+
+`benchmark` flags: `--clean` creates a throwaway project, measures it and
+removes it again. It cannot be combined with `PROJECT`.
+
+## Other commands
+
+| Command | What it does |
+| --- | --- |
+| `hegn tui` | Open the TUI. Same as running `hegn` with no command. |
+| `hegn help [COMMAND]` | Show help. |
+
+The `instance` and `sandbox` commands from hegn v1 are removed. They print the
+v2 equivalents and exit with `1`. See [Migrating to v2](migration-v2.md).
 
 ## JSON output
 
-`--json` prints machine-readable output and keeps stdout parseable. Prompts and
-progress go to stderr. Two commands return a shape worth relying on in scripts:
+`--json` prints JSON to stdout. Prompts and progress go to stderr, so stdout
+stays parseable. With `--json`, hegn never prompts: commands that would ask
+require the explicit flag (`--vm`/`--solo`, `--yes`, `--delete-files` or
+`--keep-files`) and fail with a message naming it.
 
-`hegn project clone --json` prints the same object whether the clone was kept,
-deleted or failed:
+`hegn project clone --json` uses the same keys for every outcome:
 
-| Key | Type | Meaning |
-| --- | --- | --- |
-| `ok` | bool | `false` when the clone failed; the exit code is then non-zero |
-| `error` | string or null | the error message when `ok` is `false` |
-| `name` | string or null | the project name, when it is known |
-| `path` | string or null | the clone path, when the clone got that far; `null` on a failure |
-| `vm` | string or null | the VM the clone was assigned to |
-| `kept` | bool | `true` only when the clone was registered |
-| `findings` | array | `{severity, rule, title, detail}` per scan finding |
-| `large_files` | array | `[path, bytes]` pairs, largest first (at most five) |
-| `truncated` | bool | `true` when the working-tree scan stopped at its entry limit |
-| `entries_scanned` | number | working-tree entries the scan visited |
-
-`hegn vm profiles --json` prints `{"configs": [...], "invalid": [...]}`. Each
-entry in `configs` carries `slug`, `label`, `description`, `builtin`,
-`user_file`, `path` and `used_by`; `invalid` lists the config files that were
-skipped, for example a name that is not a valid slug or a directory ending in
-`.toml`. Text mode prints the same problems as `warning:` lines on stderr.
-
----
+| Key | Meaning |
+| --- | --- |
+| `ok` | `false` when the clone failed. |
+| `error` | Error message, or `null`. |
+| `name`, `path`, `vm` | Project name, clone path and VM, when known; otherwise `null`. |
+| `kept` | `true` when the clone was registered. |
+| `findings` | Scan findings: `severity`, `rule`, `title`, `detail`. |
+| `large_files` | `[path, bytes]` pairs, largest first (at most five). |
+| `truncated` | `true` when the scan stopped at its entry limit. |
+| `entries_scanned` | Number of working-tree entries scanned. |
 
 ## Exit codes
 
-| Command | Exit code |
+| Code | Meaning |
 | --- | --- |
-| `check` | `0` allow, `1` block, `2` warn |
-| `doctor` | `1` if a required check fails |
-| `images verify` | `1` on a hash mismatch |
-| `attach --command`, `open --command`, `vm shell` | the remote command's exit code |
-| SSH transport failure (`ssh` exit 255) | reported as a hegn error with a `--serial`/`apply` hint; not passed through as 255 |
-| `attach`/`open`/`launch`/`vm shell` without a running VM or SSH target | non-zero hard error; no serial fallback |
-| `instance ...` | non-zero; prints the v1 → v2 mapping |
+| `0` | Success. |
+| `1` | Error. Also `check` blocked a command, `doctor` found a failed required check, or `images verify` found a missing or mismatched image. |
+| `2` | `check` warned about a command. |
+| remote code | `open --command`, `attach --command` and `vm shell` return the remote command's exit code. |
 
----
-
-## Environment variables
-
-Config overrides and the variables that hegn sets for the harnesses are listed in
-[Configuration](configuration.md#environment-variables).
-
----
-
-## Examples
-
-Short examples for the most common tasks are in
-[Getting started](getting-started.md#5-or-use-the-command-line). Other pages cover
-the individual areas:
-
-- projects, VMs and workspaces: [Projects, VMs and workspaces](projects-and-vms.md)
-- attach and logs: [Sessions, attach and logs](sessions-and-logs.md)
-- snapshots: [Snapshots](snapshots.md)
-- profiles and launch: [Harnesses and profiles](harnesses.md)
-- network: [Networking](networking.md)
-- upgrading from v1: [Migrating to v2](migration-v2.md)
+Errors such as a missing VM or SSH target always fail. There is no fallback to
+a host process.
