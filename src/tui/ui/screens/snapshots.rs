@@ -18,23 +18,23 @@ pub(crate) fn render_snapshots(
     number: usize,
 ) -> Vec<RowHit> {
     let active = app.focus == Focus::Snapshots;
-    let indices: Vec<usize> = match app.screen {
-        Screen::Project => app.project_snapshots.clone(),
-        Screen::Vm => app.vm_snapshots.clone(),
-        Screen::Dashboard => (0..app.snapshots.len()).collect(),
+    let total_len = match app.screen {
+        Screen::Project => app.project_snapshots.len(),
+        Screen::Vm => app.vm_snapshots.len(),
+        Screen::Dashboard => app.snapshots.len(),
     };
     let selected_index = match app.screen {
         Screen::Project => app.project_snapshot_selected,
         Screen::Vm => app.vm_snapshot_selected,
         Screen::Dashboard => app.selected_snapshot,
     };
-    let title = format!(" snapshots ({}) ", indices.len());
+    let title = format!(" snapshots ({total_len}) ");
     let block = tab_block(title, number, active);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     let mut hits = Vec::new();
-    if indices.is_empty() {
+    if total_len == 0 {
         frame.render_widget(
             Paragraph::new(Text::from(vec![
                 Line::from(Span::styled(" ▾ no snapshots", Style::default().fg(MUTED))),
@@ -51,7 +51,13 @@ pub(crate) fn render_snapshots(
     let visible_rows = inner.height as usize;
     let offset = selected_index.saturating_sub(visible_rows.saturating_sub(1));
     let mut lines = Vec::new();
-    for (row, &index) in indices.iter().enumerate().skip(offset).take(visible_rows) {
+    let end = (offset + visible_rows).min(total_len);
+    for row in offset..end {
+        let index = match app.screen {
+            Screen::Project => app.project_snapshots[row],
+            Screen::Vm => app.vm_snapshots[row],
+            Screen::Dashboard => row,
+        };
         let Some(snapshot) = app.snapshots.get(index) else {
             continue;
         };

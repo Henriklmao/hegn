@@ -27,6 +27,7 @@ use crate::tui::messages::ScanMessage;
 use crate::tui::ui;
 
 const TICK: Duration = Duration::from_millis(50);
+const IDLE_POLL: Duration = Duration::from_millis(250);
 
 pub(super) fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -37,65 +38,86 @@ pub(super) fn run_loop(
 ) -> Result<()> {
     let mut last_tick = Instant::now();
     let mut last_title = String::new();
+    let mut dirty = true;
     loop {
-        let title = app.window_title();
-        if title != last_title {
-            execute!(terminal.backend_mut(), SetTitle(title.clone()))?;
-            last_title = title;
+        if dirty {
+            let title = app.window_title();
+            if title != last_title {
+                execute!(terminal.backend_mut(), SetTitle(title.clone()))?;
+                last_title = title;
+            }
+            let size = terminal.size()?;
+            app.set_viewport(size.width, size.height);
+            let mut hits = ui::UiHits::default();
+            terminal.draw(|frame| {
+                hits = ui::draw(frame, app);
+            })?;
+            let mut clickable = hits.footer;
+            clickable.extend(hits.hints);
+            app.footer_hits = clickable;
+            app.project_rows = hits.projects;
+            app.dashboard_vm_rows = hits.vms.clone();
+            app.dashboard_panes = hits.dashboard_panes;
+            app.vm_rows = hits.vms;
+            app.vm_member_rows = hits.vm_members;
+            app.snapshot_rows = hits.snapshots;
+            app.section_hits = hits.sections;
+            app.vm_section_hits = hits.vm_sections;
+            app.terminal_hit = hits.terminal;
+            app.terminal_strip_hit = hits.terminal_strip;
+            app.config_rows = hits.config;
+            app.config_steppers = hits.config_steppers;
+            app.config_tabs = hits.config_tabs;
+            app.modal_fields = hits.fields;
+            app.modal_rows = hits.rows;
+            app.modal_scroll = hits.modal_scroll;
+            dirty = false;
         }
-        let size = terminal.size()?;
-        app.set_viewport(size.width, size.height);
-        let mut hits = ui::UiHits::default();
-        terminal.draw(|frame| {
-            hits = ui::draw(frame, app);
-        })?;
-        let mut clickable = hits.footer;
-        clickable.extend(hits.hints);
-        app.footer_hits = clickable;
-        app.project_rows = hits.projects;
-        app.dashboard_vm_rows = hits.vms.clone();
-        app.dashboard_panes = hits.dashboard_panes;
-        app.vm_rows = hits.vms;
-        app.vm_member_rows = hits.vm_members;
-        app.snapshot_rows = hits.snapshots;
-        app.section_hits = hits.sections;
-        app.vm_section_hits = hits.vm_sections;
-        app.terminal_hit = hits.terminal;
-        app.terminal_strip_hit = hits.terminal_strip;
-        app.config_rows = hits.config;
-        app.config_steppers = hits.config_steppers;
-        app.config_tabs = hits.config_tabs;
-        app.modal_fields = hits.fields;
-        app.modal_rows = hits.rows;
-        app.modal_scroll = hits.modal_scroll;
 
-        let timeout = TICK.saturating_sub(last_tick.elapsed());
+        let cadence = if app.needs_animation_tick() {
+            TICK
+        } else {
+            IDLE_POLL
+        };
+        let timeout = cadence.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let effects = app.handle_key(key);
                     handle_effects(terminal, app, effects, scan_tx, runtime)?;
+                    dirty = true;
                 }
                 Event::Mouse(mouse) => {
                     let effects = app.handle_mouse(mouse);
                     handle_effects(terminal, app, effects, scan_tx, runtime)?;
+                    dirty = true;
                 }
-                Event::Resize(cols, rows) => app.set_viewport(cols, rows),
+                Event::Resize(cols, rows) => {
+                    app.set_viewport(cols, rows);
+                    dirty = true;
+                }
                 _ => {}
             }
         }
 
-        if last_tick.elapsed() >= TICK {
+        if last_tick.elapsed() >= cadence {
             last_tick = Instant::now();
-            app.poll();
+            if app.poll() {
+                dirty = true;
+            }
         }
 
-        for vm in drain_scan(app, scan_rx) {
+        let (auto_apply, received_any) = drain_scan_tracking(app, scan_rx);
+        if received_any {
+            dirty = true;
+        }
+        for vm in auto_apply {
             app.toast(
                 format!("applying VM {vm} for its first project…"),
                 ToastLevel::Info,
             );
             spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
+            dirty = true;
         }
         if let Some(attach) = app.take_pending_attach() {
             handle_effects(
@@ -108,6 +130,7 @@ pub(super) fn run_loop(
                 scan_tx,
                 runtime,
             )?;
+            dirty = true;
         }
         if let Some((spec, vm, project)) = app.take_due_launch() {
             handle_effects(
@@ -117,6 +140,7 @@ pub(super) fn run_loop(
                 scan_tx,
                 runtime,
             )?;
+            dirty = true;
         }
 
         if app.should_quit {
@@ -125,17 +149,30 @@ pub(super) fn run_loop(
     }
 }
 
+#[cfg(test)]
 fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
+    drain_scan_tracking(app, scan_rx).0
+}
+
+fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<String>, bool) {
     let mut auto_apply = Vec::new();
+    let mut received_any = false;
     loop {
-        match scan_rx.try_recv() {
-            Ok(ScanMessage::Projects(projects)) => app.set_projects(projects),
-            Ok(ScanMessage::Started {
+        let msg = match scan_rx.try_recv() {
+            Ok(msg) => {
+                received_any = true;
+                msg
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        };
+        match msg {
+            ScanMessage::Projects(projects) => app.set_projects(projects),
+            ScanMessage::Started {
                 console,
                 branch,
                 harness,
                 started,
-            }) => {
+            } => {
                 let vm = console.vm_name().to_string();
                 let project = console.project().to_path_buf();
                 app.attach_console(console);
@@ -151,18 +188,18 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                     None => {}
                 }
             }
-            Ok(ScanMessage::StartFailed(err)) => app.fail_start(err),
-            Ok(ScanMessage::SshReady {
+            ScanMessage::StartFailed(err) => app.fail_start(err),
+            ScanMessage::SshReady {
                 vm,
                 project,
                 request,
-            }) => {
+            } => {
                 app.refresh_vms();
                 if app.handle_ssh_ready(request, vm, project) {
                     app.refresh_guest_paths();
                 }
             }
-            Ok(ScanMessage::SshFailed { vm, error, request }) => {
+            ScanMessage::SshFailed { vm, error, request } => {
                 app.refresh_vms();
                 if app.handle_ssh_failed(request, &vm) {
                     let message = format!("SSH attach to {vm} failed: {error}");
@@ -170,12 +207,12 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                     app.show_error("SSH attach failed", message);
                 }
             }
-            Ok(ScanMessage::VmsChanged { note, level }) => {
+            ScanMessage::VmsChanged { note, level } => {
                 app.refresh_vms();
                 app.refresh_guest_paths();
                 app.toast(note, level);
             }
-            Ok(ScanMessage::ProjectAssigned { vm, note, first }) => {
+            ScanMessage::ProjectAssigned { vm, note, first } => {
                 app.refresh_vms();
                 app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
@@ -186,13 +223,13 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                     app.prompt_apply(&vm);
                 }
             }
-            Ok(ScanMessage::VmApplied { vm, note }) => {
+            ScanMessage::VmApplied { vm, note } => {
                 app.pending_apply.remove(&vm);
                 app.refresh_vms();
                 app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
             }
-            Ok(ScanMessage::VmStopped { vm, note }) => {
+            ScanMessage::VmStopped { vm, note } => {
                 if app.attached_vm.as_deref() == Some(vm.as_str()) {
                     app.detach_console();
                     app.attached_vm = None;
@@ -202,17 +239,17 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                 app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
             }
-            Ok(ScanMessage::SnapshotRestored { console, snapshot }) => {
+            ScanMessage::SnapshotRestored { console, snapshot } => {
                 app.attach_console(console);
                 app.refresh_snapshots();
                 app.refresh_guest_paths();
                 app.toast(format!("restored {snapshot}"), ToastLevel::Info);
             }
-            Ok(ScanMessage::SnapshotRestoreFailed(err)) => {
+            ScanMessage::SnapshotRestoreFailed(err) => {
                 app.refresh_snapshots();
                 app.toast(format!("restore failed: {err}"), ToastLevel::Error);
             }
-            Ok(ScanMessage::Error(err)) => {
+            ScanMessage::Error(err) => {
                 if app.loading {
                     app.loading = false;
                     app.toast(format!("project scan failed: {err}"), ToastLevel::Error);
@@ -220,23 +257,23 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                     app.toast(err, ToastLevel::Error);
                 }
             }
-            Ok(ScanMessage::Doctor { report, note }) => {
+            ScanMessage::Doctor { report, note } => {
                 app.clear_download_progress();
+                app.assets_ready = app.config.vm_assets_ready();
                 app.show_doctor(report, note);
             }
-            Ok(ScanMessage::CloneReady { path, report }) => app.finish_clone(path, report),
-            Ok(ScanMessage::CloneFailed(err)) => app.fail_clone(err),
-            Ok(ScanMessage::DownloadProgress(progress)) => app.set_download_progress(progress),
-            Ok(ScanMessage::Provision(progress)) => {
+            ScanMessage::CloneReady { path, report } => app.finish_clone(path, report),
+            ScanMessage::CloneFailed(err) => app.fail_clone(err),
+            ScanMessage::DownloadProgress(progress) => app.set_download_progress(progress),
+            ScanMessage::Provision(progress) => {
                 app.set_provision_progress(progress);
                 app.provision_started();
             }
-            Ok(ScanMessage::ProvisionReady) => app.provision_ready(),
-            Ok(ScanMessage::ProvisionFailed(err)) => app.provision_failed(err),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            ScanMessage::ProvisionReady => app.provision_ready(),
+            ScanMessage::ProvisionFailed(err) => app.provision_failed(err),
         }
     }
-    auto_apply
+    (auto_apply, received_any)
 }
 
 /// Open the doctor on first launch when anything is broken or hegn can prepare

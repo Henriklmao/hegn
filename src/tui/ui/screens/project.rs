@@ -93,16 +93,12 @@ pub(crate) fn render_project_panel(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or_else(|| "—".to_string());
     let configs = app
         .project_vm(&project.path)
-        .and_then(|summary| {
-            crate::vm::config::VmStore::new(&app.config)
-                .load(&summary.name)
-                .ok()
-        })
-        .map(|config| {
-            if config.profiles.is_empty() {
+        .and_then(|summary| app.vm_profiles.get(&summary.name))
+        .map(|profiles| {
+            if profiles.is_empty() {
                 "harness preset only".to_string()
             } else {
-                config.profiles.join(", ")
+                profiles.join(", ")
             }
         })
         .unwrap_or_else(|| "—".to_string());
