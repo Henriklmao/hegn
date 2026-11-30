@@ -691,34 +691,7 @@ fn run_git(current_dir: Option<&Path>, args: &[&str], what: &str) -> Result<Stri
 }
 
 fn require_git_working_tree(path: &Path) -> Result<()> {
-    super::git::reject_symlinked_git_entry(path)?;
-    let inside = run_git(
-        Some(path),
-        &["rev-parse", "--is-inside-work-tree"],
-        &format!("git rev-parse in {}", path.display()),
-    )?;
-    if inside != "true" {
-        bail!("{} is not a git working tree", path.display());
-    }
-    let toplevel = run_git(
-        Some(path),
-        &["rev-parse", "--show-toplevel"],
-        &format!("git rev-parse --show-toplevel in {}", path.display()),
-    )?;
-    let toplevel = Path::new(&toplevel)
-        .canonicalize()
-        .context("failed to canonicalize git toplevel")?;
-    let canonical = path
-        .canonicalize()
-        .with_context(|| format!("failed to canonicalize {}", path.display()))?;
-    if !toplevel.starts_with(&canonical) {
-        bail!(
-            "refusing git repository whose worktree ({}) escapes {}",
-            toplevel.display(),
-            canonical.display()
-        );
-    }
-    Ok(())
+    super::git::verified_worktree_root(path)
 }
 
 fn require_head_commit(path: &Path) -> Result<String> {
