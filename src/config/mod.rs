@@ -291,7 +291,7 @@ impl Config {
             }
         }
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
+            crate::shared::fs::create_private_dir_if_missing(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let toml = toml::to_string_pretty(self)?;
@@ -327,7 +327,7 @@ impl Config {
     pub fn save_to(&self, path: &Path) -> Result<()> {
         self.validate()?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-            fs::create_dir_all(parent)
+            crate::shared::fs::create_private_dir_if_missing(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let raw = toml::to_string_pretty(self)?;
