@@ -245,26 +245,10 @@ impl SshIdentity {
     /// per-VM identity usable by the invoking user instead of leaving
     /// root-owned files behind.
     fn adopt_invoking_owner(&self) -> Result<(), SshError> {
-        // Safety: geteuid has no preconditions and cannot fail.
-        if unsafe { libc::geteuid() } != 0 {
-            return Ok(());
-        }
-        let Some(uid) = std::env::var("SUDO_UID")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok())
-        else {
-            return Ok(());
-        };
-        let gid = std::env::var("SUDO_GID")
-            .ok()
-            .and_then(|value| value.parse::<u32>().ok());
-        for path in [&self.dir, &self.key, &self.public_key, &self.known_hosts] {
-            if path.exists() {
-                std::os::unix::fs::chown(path, Some(uid), gid)
-                    .map_err(|error| io_error(path, error))?;
-            }
-        }
-        Ok(())
+        // Delegate to the descriptor-relative O_NOFOLLOW + fchownat helper so
+        // a root invocation never follows a planted symlink under ssh/.
+        crate::shared::permissions::adopt_invoking_owner(&self.dir)
+            .map_err(|error| io_error(&self.dir, error))
     }
 
     fn enforce_modes(&self) -> Result<(), SshError> {
@@ -426,8 +410,23 @@ fn refuse_symlink(path: &Path) -> Result<(), SshError> {
 }
 
 fn set_file_mode(path: &Path, mode: u32) -> Result<(), SshError> {
-    let metadata = fs::symlink_metadata(path).map_err(|error| io_error(path, error))?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|error| {
+            let mapped = if error.raw_os_error() == Some(libc::ELOOP) {
+                std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "refusing non-regular SSH file",
+                )
+            } else {
+                error
+            };
+            io_error(path, mapped)
+        })?;
+    let metadata = file.metadata().map_err(|error| io_error(path, error))?;
+    if !metadata.is_file() {
         return Err(io_error(
             path,
             std::io::Error::new(
@@ -436,7 +435,7 @@ fn set_file_mode(path: &Path, mode: u32) -> Result<(), SshError> {
             ),
         ));
     }
-    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    file.set_permissions(fs::Permissions::from_mode(mode))
         .map_err(|error| io_error(path, error))
 }
 

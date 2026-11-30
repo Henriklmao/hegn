@@ -142,8 +142,7 @@ impl SnapshotMeta {
     /// Short fingerprint for list rows, or `legacy` when there is none.
     pub fn fingerprint_label(&self) -> String {
         match self.boot_fingerprint.as_deref() {
-            Some(value) if value.len() >= 12 => value[..12].to_string(),
-            Some(value) => value.to_string(),
+            Some(value) => value.chars().take(12).collect(),
             None => "legacy".to_string(),
         }
     }
