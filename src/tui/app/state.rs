@@ -113,12 +113,16 @@ impl App {
             scroll_dragging: false,
             should_quit: false,
             loading: true,
+            loading_since: Some(Instant::now()),
             session_closed_reported: false,
             viewport: (120, 40),
             tick: 0,
             security_engine,
             pending_clone: None,
             clone_modal: None,
+            clone_started: None,
+            busy_jobs: Vec::new(),
+            busy_sequence: 0,
             guest_paths: HashMap::new(),
             vm_profiles,
             assets_ready,
@@ -142,6 +146,7 @@ impl App {
         let previous = self.selected_project().map(|p| p.path.clone());
         self.projects = projects;
         self.loading = false;
+        self.loading_since = None;
         self.refresh_project_entries();
         self.merge_registry_projects();
         self.refresh_filter();
@@ -172,6 +177,7 @@ impl App {
         self.projects
             .sort_by_key(|project| project.name.to_lowercase());
         self.loading = false;
+        self.loading_since = None;
         self.query.clear();
         self.refresh_project_entries();
         self.merge_registry_projects();
@@ -980,6 +986,104 @@ impl App {
         self.viewport = (cols, rows);
     }
 
+    /// Mark the project scanner as active.
+    pub fn start_project_scan(&mut self) {
+        self.loading = true;
+        self.loading_since = Some(Instant::now());
+    }
+
+    /// Mark the project scanner as finished.
+    pub fn finish_project_scan(&mut self) {
+        self.loading = false;
+        self.loading_since = None;
+    }
+
+    /// Register an in-flight background job for the bottom-right wait indicator.
+    pub fn start_busy(&mut self, label: impl Into<String>) -> u64 {
+        self.push_busy(label, false)
+    }
+
+    /// Register an image download job, hidden once [`App::download`] reports bytes.
+    pub fn start_busy_download(&mut self, label: impl Into<String>) -> u64 {
+        self.push_busy(label, true)
+    }
+
+    fn push_busy(&mut self, label: impl Into<String>, is_download: bool) -> u64 {
+        self.busy_sequence = self.busy_sequence.wrapping_add(1);
+        let id = self.busy_sequence;
+        self.busy_jobs.push(BusyJob {
+            id,
+            label: label.into(),
+            started: Instant::now(),
+            is_download,
+        });
+        id
+    }
+
+    /// Remove a completed or failed background job.
+    pub fn finish_busy(&mut self, id: u64) {
+        self.busy_jobs.retain(|job| job.id != id);
+    }
+
+    /// Active wait / loading operations to render in the bottom-right corner.
+    pub fn wait_indicators(&self) -> Vec<WaitIndicator> {
+        let mut items = Vec::new();
+        if let Some(ssh) = &self.ssh_attach_in_flight {
+            items.push(WaitIndicator {
+                label: format!("preparing SSH attach to {}", ssh.vm),
+                started: Some(ssh.started),
+            });
+        }
+        if self.vm.state == VmUiState::Starting {
+            let label = self.vm.starting_label.clone().unwrap_or_else(|| {
+                self.active_vm_name().map_or_else(
+                    || "starting VM".to_string(),
+                    |vm| format!("starting VM {vm}"),
+                )
+            });
+            items.push(WaitIndicator {
+                label,
+                started: self.vm.starting_since,
+            });
+        }
+        for job in self.busy_jobs.iter().rev() {
+            if job.is_download && self.download.is_some() {
+                continue;
+            }
+            items.push(WaitIndicator {
+                label: job.label.clone(),
+                started: Some(job.started),
+            });
+        }
+        if let Some(form) = &self.clone_modal {
+            let name = form.name.trim();
+            let label = if name.is_empty() {
+                "cloning repository".to_string()
+            } else {
+                format!("cloning {name}")
+            };
+            items.push(WaitIndicator {
+                label,
+                started: self.clone_started,
+            });
+        }
+        if self.provision.is_none()
+            && let Some(pending) = &self.pending_launch
+        {
+            items.push(WaitIndicator {
+                label: format!("waiting to launch {} on {}", pending.spec.name, pending.vm),
+                started: Some(pending.since),
+            });
+        }
+        if self.loading {
+            items.push(WaitIndicator {
+                label: "scanning projects".to_string(),
+                started: self.loading_since,
+            });
+        }
+        items
+    }
+
     /// Whether the UI has an active spinner, download, provisioning progress,
     /// attached console, or toast that requires regular tick wakeups.
     pub fn needs_animation_tick(&self) -> bool {
@@ -992,6 +1096,8 @@ impl App {
             || self.session.is_some()
             || self.toast.is_some()
             || self.clone_modal.is_some()
+            || self.pending_launch.is_some()
+            || !self.busy_jobs.is_empty()
     }
 
     /// Advance one tick. Returns `true` when visible state changed and the
@@ -1003,7 +1109,9 @@ impl App {
             || self.provision.is_some()
             || self.vm.state == VmUiState::Starting
             || self.ssh_attach_in_flight.is_some()
-            || self.clone_modal.is_some();
+            || self.clone_modal.is_some()
+            || self.pending_launch.is_some()
+            || !self.busy_jobs.is_empty();
         if self.tick.is_multiple_of(40) {
             self.refresh_vms();
             changed = true;
@@ -1686,5 +1794,69 @@ mod tests {
             "unassigned"
         );
         assert!(app.project_guest_path(&demo).is_some());
+    }
+
+    #[test]
+    fn wait_indicators_and_animation_ticks_track_all_in_flight_work() {
+        let (_dir, mut app) = test_app();
+        // Initial startup scan is active.
+        assert!(app.needs_animation_tick());
+        assert!(
+            app.wait_indicators()
+                .iter()
+                .any(|item| item.label == "scanning projects")
+        );
+
+        app.finish_project_scan();
+        assert!(!app.needs_animation_tick());
+        assert!(app.wait_indicators().is_empty());
+
+        let job = app.start_busy("restarting VM rust");
+        assert!(app.needs_animation_tick());
+        assert!(app.poll());
+        assert_eq!(
+            app.wait_indicators()
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["restarting VM rust"]
+        );
+
+        let dl_job = app.start_busy_download("downloading VM images");
+        assert_eq!(app.wait_indicators().len(), 2);
+        app.set_download_progress(crate::vm::images::DownloadProgress {
+            asset: "kernel",
+            received: 512,
+            total: Some(1024),
+        });
+        assert_eq!(
+            app.wait_indicators().len(),
+            1,
+            "byte-level download progress hides the generic download wait box"
+        );
+        app.clear_download_progress();
+        app.finish_busy(dl_job);
+        app.finish_busy(job);
+        assert!(app.wait_indicators().is_empty());
+        assert!(!app.needs_animation_tick());
+
+        app.queue_auto_launch("rust", Harness::Opencode, Path::new("/missing/demo"), true);
+        app.config.launch.auto_start = true;
+        app.config.launch.default = Some("opencode".into());
+        app.queue_auto_launch("rust", Harness::Opencode, Path::new("/missing/demo"), true);
+        assert!(app.needs_animation_tick());
+        assert!(
+            app.wait_indicators()
+                .iter()
+                .any(|item| item.label.contains("waiting to launch"))
+        );
+        let plan = crate::agent::provision::ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        app.set_provision_progress(crate::agent::provision::ProvisionProgress::new(&plan));
+        assert!(
+            !app.wait_indicators()
+                .iter()
+                .any(|item| item.label.contains("waiting to launch")),
+            "provisioning bar supersedes the generic launch wait box"
+        );
     }
 }
