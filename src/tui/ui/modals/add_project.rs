@@ -12,7 +12,7 @@ use crate::tui::app::{
 };
 
 use super::super::ModalHits;
-use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::theme::{CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW, spinner};
 use super::super::widgets::{
     Chrome, Hint, chrome, field_hit, hint_line, render_scrolled, scroll_pane,
 };
@@ -201,7 +201,7 @@ pub(crate) fn render_add_project(
     }
     if let Some(busy) = &form.busy {
         lines.push(Line::from(Span::styled(
-            format!(" {busy} in progress…"),
+            format!(" {} {busy} in progress…", spinner(app.tick())),
             Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
         )));
     }

@@ -1,22 +1,30 @@
 //! Transient toast and progress notifications anchored to the screen corner.
 
+use std::time::Duration;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Modifier, Style};
+use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use unicode_width::UnicodeWidthStr;
 
-use crate::tui::app::{App, ToastLevel};
+use crate::tui::app::{App, ToastLevel, WaitIndicator};
 use crate::vm::images::DownloadProgress;
 
 use super::text::{truncate, wrap_text};
-use super::theme::{ACCENT, GREEN, ON_ACCENT, RED, YELLOW};
+use super::theme::{ACCENT, GREEN, ON_ACCENT, RED, YELLOW, spinner};
 use super::widgets::render_progress_bar;
 
 pub(crate) fn render_toast(frame: &mut Frame, app: &App, area: Rect) {
     let toast = render_toast_notification(frame, app, area);
     let mut bottom = toast.map_or(area.y + area.height, |rect| rect.y);
+    for wait in app.wait_indicators() {
+        let Some(rect) = render_wait_progress(frame, &wait, app.tick(), area, bottom) else {
+            break;
+        };
+        bottom = rect.y;
+    }
     if let Some(progress) = &app.provision
         && let Some(rect) = render_provision_progress(frame, progress, app.tick(), area, bottom)
     {
@@ -27,27 +35,25 @@ pub(crate) fn render_toast(frame: &mut Frame, app: &App, area: Rect) {
     }
 }
 
-/// Progress notification for the first boot's package installation.
-pub(crate) fn render_provision_progress(
+/// Shared bottom-right progress notification box: title + bar.
+#[allow(clippy::too_many_arguments)]
+fn render_corner_progress_box(
     frame: &mut Frame,
-    progress: &crate::agent::provision::ProvisionProgress,
-    tick: u64,
     area: Rect,
     bottom: u16,
+    min_width: u16,
+    color: Color,
+    label: &str,
+    fraction: Option<f64>,
+    tick: u64,
 ) -> Option<Rect> {
     let height = 4;
-    if bottom < area.y + height || area.width < 28 {
+    if bottom < area.y + height || area.width < min_width {
         return None;
     }
-    let label = format!(
-        " setting up {} · {} · {} ",
-        progress.harness_label(),
-        progress.stage_label(),
-        progress.eta_label()
-    );
     let width = (label.width() as u16 + 4)
         .min(area.width.saturating_sub(4))
-        .max(28);
+        .max(min_width);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(width + 2),
         y: bottom - height,
@@ -57,7 +63,7 @@ pub(crate) fn render_provision_progress(
     frame.render_widget(Clear, rect);
     let block = Block::default()
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(GREEN))
+        .border_style(Style::default().fg(color))
         .style(Style::default());
     let inner = block.inner(rect);
     frame.render_widget(block, rect);
@@ -70,14 +76,96 @@ pub(crate) fn render_provision_progress(
         .split(inner);
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            truncate(&label, inner.width as usize),
-            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            truncate(label, inner.width as usize),
+            Style::default().fg(color).add_modifier(Modifier::BOLD),
         )))
         .alignment(Alignment::Center),
         rows[0],
     );
-    render_progress_bar(frame, rows[1], Some(progress.fraction()), tick);
+    render_progress_bar(frame, rows[1], fraction, tick);
     Some(rect)
+}
+
+fn format_wait_elapsed(elapsed: Duration) -> String {
+    let secs = elapsed.as_secs();
+    if secs >= 60 {
+        format!(" · {}m {:02}s", secs / 60, secs % 60)
+    } else if secs >= 1 {
+        format!(" · {secs}s")
+    } else {
+        String::new()
+    }
+}
+
+/// Bottom-right spinner and sliding progress bar for an active wait operation.
+pub(crate) fn render_wait_progress(
+    frame: &mut Frame,
+    wait: &WaitIndicator,
+    tick: u64,
+    area: Rect,
+    bottom: u16,
+) -> Option<Rect> {
+    let elapsed = wait
+        .started
+        .map(|started| format_wait_elapsed(started.elapsed()))
+        .unwrap_or_default();
+    let label = format!(" {} {}{} ", spinner(tick), wait.label, elapsed);
+    if let Some(rect) =
+        render_corner_progress_box(frame, area, bottom, 24, YELLOW, &label, None, tick)
+    {
+        return Some(rect);
+    }
+    // Compact single-line fallback when vertical room above a toast is tight.
+    if bottom <= area.y || area.width < 20 {
+        return None;
+    }
+    let width = (label.width() as u16)
+        .min(area.width.saturating_sub(4))
+        .max(16);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(width + 2),
+        y: bottom - 1,
+        width,
+        height: 1,
+    };
+    frame.render_widget(Clear, rect);
+    frame.render_widget(
+        Paragraph::new(Line::from(Span::styled(
+            truncate(&label, rect.width as usize),
+            Style::default()
+                .fg(ON_ACCENT)
+                .bg(YELLOW)
+                .add_modifier(Modifier::BOLD),
+        ))),
+        rect,
+    );
+    Some(rect)
+}
+
+/// Progress notification for the first boot's package installation.
+pub(crate) fn render_provision_progress(
+    frame: &mut Frame,
+    progress: &crate::agent::provision::ProvisionProgress,
+    tick: u64,
+    area: Rect,
+    bottom: u16,
+) -> Option<Rect> {
+    let label = format!(
+        " setting up {} · {} · {} ",
+        progress.harness_label(),
+        progress.stage_label(),
+        progress.eta_label()
+    );
+    render_corner_progress_box(
+        frame,
+        area,
+        bottom,
+        28,
+        GREEN,
+        &label,
+        Some(progress.fraction()),
+        tick,
+    )
 }
 
 /// Draw the transient toast, returning its rectangle so a download
@@ -133,48 +221,13 @@ pub(crate) fn render_download_progress(
     area: Rect,
     bottom: u16,
 ) {
-    let height = 4;
-    if bottom < area.y + height || area.width < 24 {
-        return;
-    }
     let fraction = progress.fraction();
     let detail = match fraction {
         Some(fraction) => format!("{}%", (fraction * 100.0).floor() as u16),
         None => format!("{} MiB", progress.received / (1024 * 1024)),
     };
     let label = format!(" downloading {} · {detail} ", progress.asset);
-    let width = (label.width() as u16 + 4)
-        .min(area.width.saturating_sub(4))
-        .max(24);
-    let rect = Rect {
-        x: area.x + area.width.saturating_sub(width + 2),
-        y: bottom - height,
-        width,
-        height,
-    };
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(ACCENT))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-    if inner.width == 0 || inner.height == 0 {
-        return;
-    }
-    let rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
-        .split(inner);
-    frame.render_widget(
-        Paragraph::new(Line::from(Span::styled(
-            label,
-            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-        )))
-        .alignment(Alignment::Center),
-        rows[0],
-    );
-    render_progress_bar(frame, rows[1], fraction, tick);
+    render_corner_progress_box(frame, area, bottom, 24, ACCENT, &label, fraction, tick);
 }
 
 #[cfg(test)]
@@ -256,5 +309,94 @@ mod tests {
         app.clear_download_progress();
         let (text, _) = render(&app);
         assert!(!text.contains("downloading kernel"), "{text}");
+    }
+
+    #[test]
+    fn ssh_attach_shows_spinner_and_loading_bar_in_bottom_right() {
+        let (_dir, mut app) = app();
+        let path = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&path).unwrap();
+        app.projects[0].path = path.clone();
+        app.vms = vec![crate::vm::registry::VmSummary {
+            name: "rust".into(),
+            harness: crate::config::Harness::Shell,
+            primary: Some("demo".into()),
+            members: 1,
+            project: path.clone(),
+            workspace: path,
+            created_at: chrono::Utc::now(),
+            state: "running".into(),
+            vm_pid: None,
+            serial_log: None,
+            config_path: app.config.vms_dir.join("rust/vm.toml"),
+            vcpus: 2,
+            memory_mib: 2048,
+            error: None,
+        }];
+        assign_project(&mut app, "demo", "rust");
+
+        let effects = app.open_selected();
+        let request = match effects.as_slice() {
+            [crate::tui::app::Effect::AttachSsh { request, .. }] => *request,
+            other => panic!("expected AttachSsh, got {other:?}"),
+        };
+
+        let (text, _) = render(&app);
+        let rows: Vec<&str> = text.lines().collect();
+        let label_row = rows
+            .iter()
+            .position(|row| row.contains("preparing SSH attach to rust"))
+            .expect("SSH attach indicator is rendered");
+        assert!(
+            rows[label_row].contains(spinner(app.tick())),
+            "spinner is rendered:\n{text}"
+        );
+        assert!(
+            label_row > rows.len() / 2,
+            "anchored in the bottom half:\n{text}"
+        );
+        let col = rows[label_row]
+            .find("preparing SSH attach to rust")
+            .expect("label column");
+        assert!(col > 40, "anchored on the right side:\n{text}");
+        assert!(
+            rows[label_row + 1].contains('█') && rows[label_row + 1].contains('░'),
+            "loading bar is rendered below the label:\n{text}"
+        );
+
+        assert!(app.handle_ssh_ready(request, "rust".into(), None));
+        let (text, _) = render(&app);
+        assert!(!text.contains("preparing SSH attach to rust"), "{text}");
+    }
+
+    #[test]
+    fn vm_start_and_busy_jobs_render_loading_bars_and_clear() {
+        let (_dir, mut app) = app();
+        app.vm.state = crate::tui::app::VmUiState::Starting;
+        app.vm.starting_label = Some("starting VM rust".into());
+        let job = app.start_busy("restoring snap-1");
+
+        let (text, _) = render(&app);
+        assert!(text.contains("starting VM rust"), "{text}");
+        assert!(text.contains("restoring snap-1"), "{text}");
+        assert!(text.contains('█') && text.contains('░'), "{text}");
+
+        app.finish_busy(job);
+        app.fail_start("cancelled");
+        app.modal = None;
+        app.toast = None;
+        let (text, _) = render(&app);
+        assert!(!text.contains("starting VM rust"), "{text}");
+        assert!(!text.contains("restoring snap-1"), "{text}");
+    }
+
+    #[test]
+    fn compact_spinner_renders_when_vertical_room_is_tight() {
+        let (_dir, mut app) = app();
+        app.toast("line 1\nline 2\nline 3\nline 4", ToastLevel::Warn);
+        let _job = app.start_busy("stopping VM rust");
+        let (text, _) = render_sized(&app, 80, 11);
+        assert!(text.contains("stopping VM rust"), "{text}");
+        assert!(text.contains(spinner(app.tick())), "{text}");
     }
 }
