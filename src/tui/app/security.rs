@@ -98,6 +98,7 @@ impl App {
                 };
                 form.busy = Some("clone".into());
                 self.clone_modal = Some(form.clone());
+                self.clone_started = Some(std::time::Instant::now());
                 self.modal = Some(Modal::AddProject(form));
                 vec![Effect::CloneProject(plan)]
             }

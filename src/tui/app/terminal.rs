@@ -110,6 +110,7 @@ impl App {
             vm: vm.clone(),
             project: project.clone(),
             request,
+            started: Instant::now(),
         });
         self.vm.note = Some(format!("preparing SSH attach to {vm}"));
         vec![Effect::AttachSsh {
@@ -223,6 +224,8 @@ impl App {
         self.session_closed_reported = false;
         self.vm.state = VmUiState::Starting;
         self.vm.started_at = None;
+        self.vm.starting_label = Some(format!("attaching to VM {name}"));
+        self.vm.starting_since = Some(Instant::now());
         self.vm.note = Some(format!("attaching to VM {name}"));
         vec![Effect::AttachVm {
             vm: name.to_string(),
@@ -345,6 +348,8 @@ impl App {
         self.session_closed_reported = false;
         self.vm.state = VmUiState::Starting;
         self.vm.started_at = None;
+        self.vm.starting_label = Some(format!("starting VM {vm}"));
+        self.vm.starting_since = Some(Instant::now());
         self.vm.note = Some(format!(
             "booting Cloud Hypervisor VM {vm} for {}",
             project.display_path()
@@ -371,6 +376,8 @@ impl App {
     pub fn attach_console(&mut self, console: Box<dyn TerminalConsole>) {
         let vm_name = console.vm_name().to_string();
         self.vm.state = VmUiState::Running;
+        self.vm.starting_label = None;
+        self.vm.starting_since = None;
         self.vm.backend = "cloud-hypervisor";
         self.vm.note = Some(format!(
             "{} in {}",
@@ -417,6 +424,8 @@ impl App {
         self.clear_provision();
         self.vm.state = VmUiState::Failed;
         self.vm.started_at = None;
+        self.vm.starting_label = None;
+        self.vm.starting_since = None;
         self.vm.note = Some(error.clone());
         self.toast(format!("VM start failed: {error}"), ToastLevel::Error);
         self.modal = Some(Modal::Doctor(DoctorModal::with_error(
@@ -441,7 +450,6 @@ impl App {
         delete_files: bool,
     ) -> Vec<Effect> {
         let name = modal.vm.name.clone();
-        self.toast(format!("deleting VM {name}…"), ToastLevel::Info);
         vec![Effect::DeleteVm {
             vm: name,
             delete_files,

@@ -325,6 +325,24 @@ pub struct SshAttachRequest {
     pub vm: String,
     pub project: Option<PathBuf>,
     pub request: u64,
+    pub started: Instant,
+}
+
+/// One background worker job tracked while in flight.
+#[derive(Debug, Clone)]
+pub struct BusyJob {
+    pub id: u64,
+    pub label: String,
+    pub started: Instant,
+    /// Hidden once [`App::download`] starts streaming byte progress.
+    pub is_download: bool,
+}
+
+/// One active wait or loading operation rendered in the bottom-right corner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitIndicator {
+    pub label: String,
+    pub started: Option<Instant>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +377,8 @@ pub struct VmStatus {
     pub socket: Option<PathBuf>,
     pub note: Option<String>,
     pub started_at: Option<Instant>,
+    pub starting_label: Option<String>,
+    pub starting_since: Option<Instant>,
 }
 
 /// Last guest-reported health line from the serial log.
@@ -424,6 +444,8 @@ impl VmStatus {
             socket: None,
             note: None,
             started_at: None,
+            starting_label: None,
+            starting_since: None,
         }
     }
 
@@ -1463,6 +1485,7 @@ pub struct App {
     pub scroll_dragging: bool,
     pub should_quit: bool,
     pub loading: bool,
+    pub(super) loading_since: Option<Instant>,
     pub session_closed_reported: bool,
     pub viewport: (u16, u16),
     pub tick: u64,
@@ -1474,6 +1497,10 @@ pub struct App {
     /// Completion only updates that modal; replacing an unrelated modal would
     /// steal focus from whatever the user opened while the clone ran.
     pub(super) clone_modal: Option<AddProjectForm>,
+    pub(super) clone_started: Option<Instant>,
+    /// In-flight background jobs that are not represented by a dedicated field.
+    pub(super) busy_jobs: Vec<BusyJob>,
+    pub(super) busy_sequence: u64,
     /// Resolved guest mount paths per VM, refreshed outside the render path.
     pub(super) guest_paths: HashMap<String, HashMap<String, String>>,
     /// Cached per-VM profile lists so `draw()` never parses `vm.toml` on disk.

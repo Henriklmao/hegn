@@ -343,6 +343,7 @@ impl App {
                 }
                 form.busy = Some("clone".into());
                 self.clone_modal = Some(form.clone());
+                self.clone_started = Some(std::time::Instant::now());
                 self.modal = Some(Modal::AddProject(form));
                 vec![Effect::CloneProject(plan)]
             }
@@ -377,6 +378,7 @@ impl App {
 
     pub fn finish_clone(&mut self, path: PathBuf, report: project::RepoReport) {
         let tracked = self.clone_modal.take();
+        self.clone_started = None;
         let name = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -429,6 +431,7 @@ impl App {
 
     pub fn fail_clone(&mut self, err: String) {
         let tracked = self.clone_modal.take();
+        self.clone_started = None;
         let owns_modal = matches!(
             &self.modal,
             Some(Modal::AddProject(form)) if form.busy.as_deref() == Some("clone")
