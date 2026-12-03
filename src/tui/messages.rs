@@ -78,6 +78,8 @@ pub(super) enum ScanMessage {
     Provision(ProvisionProgress),
     ProvisionReady,
     ProvisionFailed(String),
+    /// A tracked background worker finished (or failed to start).
+    JobFinished(u64),
     Error(String),
 }
 
@@ -194,8 +196,9 @@ mod tests {
                 error: "sshd did not start".into(),
                 request: 1,
             },
+            ScanMessage::JobFinished(1),
         ];
-        assert_eq!(messages.len(), 20);
+        assert_eq!(messages.len(), 21);
 
         if let ScanMessage::Started {
             console,
@@ -234,6 +237,7 @@ mod tests {
             matches!(&messages[17], ScanMessage::Error(_)),
             matches!(&messages[18], ScanMessage::SshReady { .. }),
             matches!(&messages[19], ScanMessage::SshFailed { .. }),
+            matches!(&messages[20], ScanMessage::JobFinished(1)),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }

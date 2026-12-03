@@ -112,11 +112,8 @@ pub(super) fn run_loop(
             dirty = true;
         }
         for vm in auto_apply {
-            app.toast(
-                format!("applying VM {vm} for its first project…"),
-                ToastLevel::Info,
-            );
-            spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
+            let job = app.start_busy(format!("applying VM {vm}"));
+            spawn_apply_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             dirty = true;
         }
         if let Some(attach) = app.take_pending_attach() {
@@ -251,7 +248,7 @@ fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<S
             }
             ScanMessage::Error(err) => {
                 if app.loading {
-                    app.loading = false;
+                    app.finish_project_scan();
                     app.toast(format!("project scan failed: {err}"), ToastLevel::Error);
                 } else {
                     app.toast(err, ToastLevel::Error);
@@ -271,6 +268,7 @@ fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<S
             }
             ScanMessage::ProvisionReady => app.provision_ready(),
             ScanMessage::ProvisionFailed(err) => app.provision_failed(err),
+            ScanMessage::JobFinished(id) => app.finish_busy(id),
         }
     }
     (auto_apply, received_any)
@@ -834,5 +832,28 @@ mod tests {
         assert!(app.download.is_none(), "the doctor replaces progress");
         assert!(matches!(app.modal, Some(Modal::Doctor(_))));
         assert_eq!(toast(&app), ("images verified", ToastLevel::Info));
+    }
+
+    #[test]
+    fn drain_scan_clears_busy_jobs_on_job_finished() {
+        let (_dir, mut app) = test_app();
+        app.finish_project_scan();
+        let (tx, rx) = mpsc::channel();
+        let first = app.start_busy("restarting VM rust");
+        let second = app.start_busy("stopping VM go");
+        assert_eq!(app.wait_indicators().len(), 2);
+
+        tx.send(ScanMessage::JobFinished(first)).unwrap();
+        drain_scan(&mut app, &rx);
+        let remaining: Vec<String> = app
+            .wait_indicators()
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(remaining, vec!["stopping VM go"]);
+
+        tx.send(ScanMessage::JobFinished(second)).unwrap();
+        drain_scan(&mut app, &rx);
+        assert!(app.wait_indicators().is_empty());
     }
 }
