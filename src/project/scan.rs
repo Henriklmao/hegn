@@ -228,8 +228,8 @@ fn scan_git_config(repo: &Path, report: &mut RepoReport) {
                 "A clean/smudge/process filter executes commands while checking out files.",
             ));
         }
-        if ((section.starts_with("[include") && key == "path")
-            || (section.starts_with("[includeif") && key == "path"))
+        if (section.starts_with("[include") || section.starts_with("[includeif"))
+            && key == "path"
             && include_outside_repo(value, &root)
         {
             report.findings.push(finding(
