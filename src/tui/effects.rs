@@ -24,8 +24,8 @@ use crate::session::ssh::{SshIdentity, SshTarget, TitleGuard};
 use crate::tui::App;
 use crate::tui::app::{Effect, ToastLevel};
 use crate::tui::jobs::{
-    spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm, spawn_clone,
-    spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
+    CreateVmRequest, spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm,
+    spawn_clone, spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
     spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm, spawn_stop_vm,
     spawn_unassign_project,
 };
@@ -311,14 +311,13 @@ pub(super) fn handle_effects(
         match effect {
             Effect::Quit => app.should_quit = true,
             Effect::RefreshProjects => {
-                app.loading = true;
-                app.toast("refreshing projects…", ToastLevel::Info);
+                app.start_project_scan();
                 spawn_scan(app.config.clone(), scan_tx.clone());
             }
             Effect::RefreshVms => app.refresh_vms(),
             Effect::DownloadImages => {
-                app.toast("downloading VM images…", ToastLevel::Info);
-                spawn_image_download(app.config.clone(), scan_tx.clone(), Vec::new());
+                let job = app.start_busy_download("downloading VM images");
+                spawn_image_download(app.config.clone(), scan_tx.clone(), Vec::new(), Some(job));
             }
             Effect::SetupEnvironment => {
                 let actions = crate::diagnostics::doctor::setup_actions(&app.config);
@@ -387,8 +386,8 @@ pub(super) fn handle_effects(
                     }
                 }
                 if actions.download_images {
-                    app.toast("downloading VM images…", ToastLevel::Info);
-                    spawn_image_download(app.config.clone(), scan_tx.clone(), notes);
+                    let job = app.start_busy_download("downloading VM images");
+                    spawn_image_download(app.config.clone(), scan_tx.clone(), notes, Some(job));
                 } else {
                     let note = if notes.is_empty() {
                         "nothing to set up".to_string()
@@ -439,11 +438,9 @@ pub(super) fn handle_effects(
                 }
             }
             Effect::StartVm { vm, project } => {
-                app.toast(format!("starting VM {vm}…"), ToastLevel::Info);
                 spawn_start_vm(app.config.clone(), vm, project, scan_tx.clone());
             }
             Effect::AttachVm { vm } => {
-                app.toast(format!("attaching to VM {vm}…"), ToastLevel::Info);
                 spawn_attach_vm(app.config.clone(), vm, scan_tx.clone());
             }
             Effect::AttachSsh {
@@ -452,19 +449,25 @@ pub(super) fn handle_effects(
                 request,
             } => {
                 app.pending_launch = None;
-                app.toast(format!("preparing SSH attach to {vm}…"), ToastLevel::Info);
                 spawn_attach_ssh(app.config.clone(), vm, project, request, scan_tx.clone());
             }
             Effect::ApplyVm { vm } => {
-                app.toast(format!("restarting VM {vm}…"), ToastLevel::Info);
-                spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
+                let job = app.start_busy(format!("restarting VM {vm}"));
+                spawn_apply_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             }
             Effect::StopVm { vm } => {
-                app.toast(format!("stopping VM {vm}…"), ToastLevel::Info);
-                spawn_stop_vm(app.config.clone(), vm, scan_tx.clone());
+                let job = app.start_busy(format!("stopping VM {vm}"));
+                spawn_stop_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             }
             Effect::DeleteVm { vm, delete_files } => {
-                spawn_delete_vm(app.config.clone(), vm, delete_files, scan_tx.clone());
+                let job = app.start_busy(format!("deleting VM {vm}"));
+                spawn_delete_vm(
+                    app.config.clone(),
+                    vm,
+                    delete_files,
+                    scan_tx.clone(),
+                    Some(job),
+                );
             }
             Effect::CreateVm {
                 name,
@@ -473,15 +476,18 @@ pub(super) fn handle_effects(
                 memory_mib,
                 profiles,
             } => {
-                app.toast(format!("creating VM {name}…"), ToastLevel::Info);
+                let job = app.start_busy(format!("creating VM {name}"));
                 spawn_create_vm(
                     app.config.clone(),
-                    name,
-                    harness,
-                    vcpus,
-                    memory_mib,
-                    profiles,
+                    CreateVmRequest {
+                        name,
+                        harness,
+                        vcpus,
+                        memory_mib,
+                        profiles,
+                    },
                     scan_tx.clone(),
+                    Some(job),
                 );
             }
             Effect::AssignProject {
@@ -490,7 +496,7 @@ pub(super) fn handle_effects(
                 vm,
                 read_only,
             } => {
-                app.toast(format!("assigning {project} to {vm}…"), ToastLevel::Info);
+                let job = app.start_busy(format!("assigning {project} to {vm}"));
                 spawn_assign_project(
                     app.config.clone(),
                     project,
@@ -498,25 +504,29 @@ pub(super) fn handle_effects(
                     vm,
                     read_only,
                     scan_tx.clone(),
+                    Some(job),
                 );
             }
             Effect::UnassignProject { project } => {
-                app.toast(format!("detaching {project}…"), ToastLevel::Info);
-                spawn_unassign_project(app.config.clone(), project, scan_tx.clone());
+                let job = app.start_busy(format!("detaching {project}"));
+                spawn_unassign_project(app.config.clone(), project, scan_tx.clone(), Some(job));
             }
             Effect::SetVmPrimary { vm, project } => {
-                app.toast(format!("setting {project} as primary…"), ToastLevel::Info);
-                spawn_set_primary(app.config.clone(), vm, project, scan_tx.clone());
+                let job = app.start_busy(format!("setting {project} as primary"));
+                spawn_set_primary(app.config.clone(), vm, project, scan_tx.clone(), Some(job));
             }
             Effect::ForkWorkspace { parent, name, mode } => {
-                app.toast(format!("forking {parent}…"), ToastLevel::Info);
-                spawn_fork_workspace(app.config.clone(), parent, name, mode, scan_tx.clone());
+                let job = app.start_busy(format!("forking {parent}"));
+                spawn_fork_workspace(
+                    app.config.clone(),
+                    parent,
+                    name,
+                    mode,
+                    scan_tx.clone(),
+                    Some(job),
+                );
             }
             Effect::CloneProject(plan) => {
-                app.toast(
-                    format!("cloning {}…", crate::project::redact_clone_url(&plan.url)),
-                    ToastLevel::Info,
-                );
                 spawn_clone(plan, scan_tx.clone());
             }
             Effect::LaunchAgent { spec, vm, project } => {
@@ -610,11 +620,8 @@ pub(super) fn handle_effects(
                 Err(err) => app.toast(format!("delete project failed: {err:#}"), ToastLevel::Error),
             },
             Effect::RestoreSnapshot(snapshot) => {
-                app.toast(
-                    format!("restoring snapshot {}…", snapshot.name),
-                    ToastLevel::Info,
-                );
-                spawn_restore_snapshot(app.config.clone(), snapshot, scan_tx.clone());
+                let job = app.start_busy(format!("restoring {}", snapshot.name));
+                spawn_restore_snapshot(app.config.clone(), snapshot, scan_tx.clone(), Some(job));
             }
         }
     }
