@@ -112,9 +112,10 @@ automatic-resume path; `hegn open` and `hegn vm start` resume it the same way.
 `hegn vm list` and `hegn vm show` report the state as `suspended`.
 
 An ordinary stopped VM has no marker and `attach` still fails instead of booting
-it. If the checkpoint no longer matches the current config or membership, the
-restore is skipped and the VM cold-boots; `hegn vm apply <vm>` is the explicit
-way to restart with new settings.
+it. An explicit `hegn vm stop` also clears any stale marker, so a VM you stop
+yourself is never restarted by `attach`. If the checkpoint no longer matches the
+current config or membership, the restore is skipped and the VM cold-boots;
+`hegn vm apply <vm>` is the explicit way to restart with new settings.
 
 ---
 
