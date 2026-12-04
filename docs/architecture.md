@@ -291,7 +291,9 @@ record cannot be written, the VM is torn down rather than left unmanageable.
   present. A gone member is skipped with a warning, because a VM-level attach is
   read-only. `create`, `start` and `apply` remain strict.
 - `hegn open <project>` boots the VM if needed, waits for SSH readiness, then
-  attaches. `hegn attach` never boots, restarts or repairs a VM.
+  attaches. `hegn attach` restores a VM suspended by idle-suspend or
+  quit-with-snapshot, but never boots, restarts or repairs an ordinary stopped
+  VM without a `suspended.json` marker.
 - **SSH (default).** Requires a running VM, `guest_ip` and `ssh_user` in
   `session.json`, the `ssh` binary and the per-VM key. The target is
   `<ssh_user>@<guest_ip>:22` with a fixed argv: `-F /dev/null`,

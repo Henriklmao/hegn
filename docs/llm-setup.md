@@ -179,7 +179,7 @@ Then report back. Include the actual output of each gate:
 | `Landlock is not active` | kernel older than 6.2 or Landlock disabled | Use a newer kernel. Do not disable `landlock`. |
 | `/dev/kvm` missing or permission denied | virtualization off, or user not in `kvm` | Fix firmware or hypervisor settings, add the group, and log in again. |
 | Download refuses to run | no SHA-256 for a custom image | Restore the pinned images, or use `--allow-unverified` only when the user asks. |
-| Attach fails after a reboot | stale run directory | Run `hegn vm show <vm>`. Stop the VM and remove its run directory only if no VMM is running. |
+| Attach fails after a reboot | stale run directory or missing network marker | Run `hegn vm show <vm>`; if the marker shows `suspended`, `hegn attach` restores it. Re-run `hegn doctor --fix` for the network marker. Remove a run directory only if no VMM is running. |
 | `hegn check` exits `1` | command blocked by policy | Report the finding. Do not work around it or change `security`. |
 
 Exit codes: `hegn doctor` exits `1` when a required check fails. `hegn check`

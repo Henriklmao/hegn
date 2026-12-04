@@ -56,6 +56,11 @@ pub(super) enum ScanMessage {
         vm: String,
         note: String,
     },
+    /// Stopping `vm` failed; a pending quit is cancelled so the TUI stays open.
+    VmStopFailed {
+        vm: String,
+        error: String,
+    },
     Doctor {
         report: DoctorReport,
         note: Option<String>,
@@ -155,6 +160,10 @@ mod tests {
                 vm: "rust".into(),
                 note: "VM rust stopped".into(),
             },
+            ScanMessage::VmStopFailed {
+                vm: "rust".into(),
+                error: "snapshot failed".into(),
+            },
             ScanMessage::Error("unreadable state".into()),
             ScanMessage::Doctor {
                 report: DoctorReport {
@@ -198,7 +207,7 @@ mod tests {
             },
             ScanMessage::JobFinished(1),
         ];
-        assert_eq!(messages.len(), 21);
+        assert_eq!(messages.len(), 22);
 
         if let ScanMessage::Started {
             console,
@@ -224,20 +233,21 @@ mod tests {
             matches!(&messages[4], ScanMessage::ProjectAssigned { .. }),
             matches!(&messages[5], ScanMessage::VmApplied { .. }),
             matches!(&messages[6], ScanMessage::VmStopped { .. }),
-            matches!(&messages[7], ScanMessage::Error(_)),
-            matches!(&messages[8], ScanMessage::Doctor { .. }),
-            matches!(&messages[9], ScanMessage::DownloadProgress(_)),
-            matches!(&messages[10], ScanMessage::Provision(_)),
-            matches!(&messages[11], ScanMessage::ProvisionReady),
-            matches!(&messages[12], ScanMessage::ProvisionFailed(_)),
-            matches!(&messages[13], ScanMessage::CloneReady { .. }),
-            matches!(&messages[14], ScanMessage::CloneFailed(_)),
-            matches!(&messages[15], ScanMessage::SnapshotRestored { .. }),
-            matches!(&messages[16], ScanMessage::SnapshotRestoreFailed(_)),
-            matches!(&messages[17], ScanMessage::Error(_)),
-            matches!(&messages[18], ScanMessage::SshReady { .. }),
-            matches!(&messages[19], ScanMessage::SshFailed { .. }),
-            matches!(&messages[20], ScanMessage::JobFinished(1)),
+            matches!(&messages[7], ScanMessage::VmStopFailed { .. }),
+            matches!(&messages[8], ScanMessage::Error(_)),
+            matches!(&messages[9], ScanMessage::Doctor { .. }),
+            matches!(&messages[10], ScanMessage::DownloadProgress(_)),
+            matches!(&messages[11], ScanMessage::Provision(_)),
+            matches!(&messages[12], ScanMessage::ProvisionReady),
+            matches!(&messages[13], ScanMessage::ProvisionFailed(_)),
+            matches!(&messages[14], ScanMessage::CloneReady { .. }),
+            matches!(&messages[15], ScanMessage::CloneFailed(_)),
+            matches!(&messages[16], ScanMessage::SnapshotRestored { .. }),
+            matches!(&messages[17], ScanMessage::SnapshotRestoreFailed(_)),
+            matches!(&messages[18], ScanMessage::Error(_)),
+            matches!(&messages[19], ScanMessage::SshReady { .. }),
+            matches!(&messages[20], ScanMessage::SshFailed { .. }),
+            matches!(&messages[21], ScanMessage::JobFinished(1)),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }

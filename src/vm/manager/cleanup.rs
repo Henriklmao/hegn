@@ -7,7 +7,8 @@ use crate::network;
 use super::VmManager;
 use super::paths::VmPaths;
 use super::process::{
-    hegn_binary, process_matches, read_pid, terminate, terminate_autosave, terminate_relay,
+    hegn_binary, process_matches, read_pid, terminate, terminate_autosave, terminate_idle,
+    terminate_relay,
 };
 
 impl VmManager {
@@ -37,6 +38,13 @@ impl VmManager {
             && let Some(pid) = read_pid(&paths.autosave_pid)
         {
             terminate_autosave(pid, &binary);
+        }
+        // Same for the idle worker: a leftover one must not suspend the next
+        // boot of this VM name.
+        if let Ok(binary) = hegn_binary()
+            && let Some(pid) = read_pid(&paths.idle_pid)
+        {
+            terminate_idle(pid, &binary);
         }
         cleanup_files(&paths);
         network::release(&self.config, &self.vm.name);
@@ -96,9 +104,11 @@ pub(super) fn cleanup_files(paths: &VmPaths) {
         &paths.relay_pid,
         &paths.profile_virtiofs_pid,
         &paths.autosave_pid,
+        &paths.idle_pid,
         &paths.session,
         &paths.membership,
         &paths.cloud_init,
+        &paths.idle_log,
     ] {
         let _ = fs::remove_file(path);
     }
@@ -183,9 +193,11 @@ mod tests {
             &paths.relay_pid,
             &paths.profile_virtiofs_pid,
             &paths.autosave_pid,
+            &paths.idle_pid,
             &paths.session,
             &paths.membership,
             &paths.cloud_init,
+            &paths.idle_log,
             &paths.virtiofs_pid(0),
             &paths.virtiofs_pid(1),
         ] {
@@ -205,9 +217,11 @@ mod tests {
             &paths.relay_pid,
             &paths.profile_virtiofs_pid,
             &paths.autosave_pid,
+            &paths.idle_pid,
             &paths.session,
             &paths.membership,
             &paths.cloud_init,
+            &paths.idle_log,
             &paths.virtiofs_pid(0),
             &paths.virtiofs_pid(1),
         ] {

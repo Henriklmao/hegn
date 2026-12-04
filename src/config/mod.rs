@@ -26,7 +26,8 @@ pub use self::tools::{
     CLOUD_HYPERVISOR_FALLBACKS, CLOUD_HYPERVISOR_STATIC, QEMU_IMG_FALLBACKS, VIRTIOFSD_FALLBACKS,
 };
 pub use self::types::{
-    BackendKind, Harness, LocalEndpoint, NetworkMode, RootfsFormat, SecurityMode, VirtiofsSandbox,
+    BackendKind, Harness, LocalEndpoint, NetworkMode, QuitAction, RootfsFormat, SecurityMode,
+    VirtiofsSandbox,
 };
 pub use self::validate::{safe_package_name, safe_profile_name, validate_local_endpoints};
 
@@ -142,6 +143,17 @@ pub struct Config {
     /// Restore the newest automatic snapshot when starting a VM instead
     /// of cold booting it.
     pub auto_resume: bool,
+    /// Opt-in: suspend a VM that has been idle for `idle_timeout_secs` and
+    /// keep a restore checkpoint. Off by default.
+    pub suspend_on_idle: bool,
+    /// Seconds without guest activity before an idle VM is suspended.
+    /// Must be between 300 and 86400.
+    pub idle_timeout_secs: u64,
+    /// Host-reported guest CPU percentage at or below which a VM counts as
+    /// idle. Must be between 1 and 99.
+    pub idle_cpu_percent: u8,
+    /// What the TUI does when the user quits.
+    pub quit_action: QuitAction,
     pub security: SecurityMode,
 }
 
@@ -484,6 +496,35 @@ root_device = "/dev/vda"
         assert_eq!(config.rootfs_format, RootfsFormat::Raw);
         assert_eq!(config.root_device, "/dev/vda");
         assert_eq!(config.projects_root, Config::default().projects_root);
+    }
+
+    #[test]
+    fn idle_suspend_and_quit_settings_parse_from_toml() {
+        let (_dir, path) = temp_config(
+            r#"
+suspend_on_idle = true
+idle_timeout_secs = 1800
+idle_cpu_percent = 12
+quit_action = "suspend"
+"#,
+        );
+        let config = Config::load_from(&path).unwrap();
+        config.validate().unwrap();
+        assert!(config.suspend_on_idle);
+        assert_eq!(config.idle_timeout_secs, 1800);
+        assert_eq!(config.idle_cpu_percent, 12);
+        assert_eq!(config.quit_action, QuitAction::Suspend);
+    }
+
+    #[test]
+    fn config_without_idle_keys_keeps_the_defaults() {
+        let (_dir, path) = temp_config("vcpus = 4\n");
+        let config = Config::load_from(&path).unwrap();
+        config.validate().unwrap();
+        assert!(!config.suspend_on_idle);
+        assert_eq!(config.idle_timeout_secs, 900);
+        assert_eq!(config.idle_cpu_percent, 5);
+        assert_eq!(config.quit_action, QuitAction::Ask);
     }
 
     #[test]

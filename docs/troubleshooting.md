@@ -32,6 +32,36 @@ Start with **Doctor**: press `!` in the TUI (then `s` → `y` to auto-fix) or ru
 
 ---
 
+## A VM cold-boots after a host reboot
+
+A reboot stops every VM. To checkpoint running VMs during shutdown, install the systemd user unit:
+
+1. Run `hegn doctor --fix` (or `!` → `s` → `y` in the TUI).
+2. Enable lingering so the user manager still exists while you are logged out:
+   `loginctl enable-linger "$USER"` (may require admin).
+3. Confirm the `shutdown hook` line in `hegn doctor`; it should say the unit is installed.
+
+A cold boot can still be expected: automatic resume only restores the newest checkpoint whose
+**boot fingerprint** matches, and `snapshot_keep` may have pruned the right one. Seed invalidation
+(project membership, `hegn vm apply`, network mode, SSH user, …) also forces a cold boot. See
+[Snapshots](snapshots.md#checkpoint-on-host-shutdown).
+
+## Attach after a host reboot
+
+After a host reboot the network marker and TAP slice are gone, so a restore can
+fail even though the VM itself is healthy. Run `hegn doctor --fix` (or re-run
+`sudo hegn network setup --user "$USER" --persist`) before retrying.
+
+If the VM was checkpointed on host shutdown, suspended by idle-suspend, or
+suspended by quit-with-snapshot, `hegn attach` restores it from the checkpoint
+named in `suspended.json` (reasons `shutdown`, `idle` and `quit`). If that
+checkpoint no longer matches the current config or project membership, the guest
+cold-boots; run `hegn vm apply <vm>` after membership changes to make the next
+resume explicit. A VM stopped without a marker is not started by `attach`; use
+`hegn vm start <vm>`.
+
+---
+
 ## Permission denied after a `sudo` run
 
 Running `hegn` under `sudo` can leave root-owned files inside `~/.local/state/hegn`,
