@@ -218,6 +218,11 @@ pub enum Effect {
     StopVm {
         vm: String,
     },
+    /// Checkpoint the VM, stop it and record `suspended.json` so attach can
+    /// restore it. Used by the quit-with-snapshot path.
+    SuspendVm {
+        vm: String,
+    },
     DeleteVm {
         vm: String,
         delete_files: bool,

@@ -242,7 +242,7 @@ fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<S
             ScanMessage::VmStopFailed { vm, error } => {
                 app.refresh_vms();
                 app.refresh_guest_paths();
-                let message = format!("VM {vm} failed to stop: {error}");
+                let message = format!("VM {vm} failed to stop or suspend: {error}");
                 if app.take_pending_quit(&vm) {
                     app.show_error(
                         "Quit cancelled",
