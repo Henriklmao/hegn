@@ -8,10 +8,16 @@ use crate::vm::images::{self, AssetStatus};
 mod checks;
 mod permissions;
 mod setup;
+mod shutdown_hook;
 
 pub use checks::Check;
 pub use permissions::{RepairReport, repair as repair_permissions};
 pub use setup::{SetupActions, setup_actions};
+pub use shutdown_hook::{
+    InstallReport as ShutdownHookReport, Status as ShutdownHookStatus,
+    install as install_shutdown_hook, installed as shutdown_hook_installed,
+    remove as remove_shutdown_hook, status as shutdown_hook_status,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DoctorReport {
@@ -47,16 +53,34 @@ impl DoctorReport {
 /// belongs off the UI thread only when it becomes expensive; today it is a
 /// handful of version commands.
 pub fn run(config: &Config) -> DoctorReport {
+    run_with_status(config, &shutdown_hook::status())
+}
+
+/// Build the report from an already-probed shutdown-hook status, so tests can
+/// exercise the report without starting `systemctl`.
+fn run_with_status(config: &Config, hook: &shutdown_hook::Status) -> DoctorReport {
     let permissions = permissions::audit(config);
     let assets = images::status(config);
     let guard_ready = crate::network::guard_ready(config);
-    let checks = checks::host_checks(config, &permissions, guard_ready);
+    let checks = checks::host_checks(
+        config,
+        &permissions,
+        guard_ready,
+        hook.installed,
+        hook.linger,
+    );
 
     let ok = checks.iter().all(|check| !check.required || check.ok);
     DoctorReport {
         ok,
         checks,
-        setup: setup::setup_actions_with(config, &assets, guard_ready, permissions.ok()),
+        setup: setup::setup_actions_with(
+            config,
+            &assets,
+            guard_ready,
+            permissions.ok(),
+            hook.installed,
+        ),
         assets,
     }
 }
@@ -79,7 +103,13 @@ mod tests {
         config.rootfs_image = dir.path().join("missing-rootfs");
         config.cloud_hypervisor_bin = dir.path().join("missing-cloud-hypervisor");
         config.virtiofsd_bin = dir.path().join("missing-virtiofsd");
-        let report = run(&config);
+        let hook = shutdown_hook::status_from(
+            dir.path().join(shutdown_hook::UNIT_NAME),
+            false,
+            false,
+            false,
+        );
+        let report = run_with_status(&config, &hook);
         assert!(!report.ok);
         assert!(report.failures().any(|check| check.name == "kernel image"));
         assert!(

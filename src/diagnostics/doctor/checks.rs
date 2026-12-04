@@ -58,7 +58,16 @@ impl Check {
 }
 
 /// Run every individual host check, in report order.
-pub(super) fn host_checks(config: &Config, permissions: &Audit, guard_ready: bool) -> Vec<Check> {
+///
+/// The shutdown hook state comes from the caller's single `status()` probe so
+/// this module never runs `systemctl` itself.
+pub(super) fn host_checks(
+    config: &Config,
+    permissions: &Audit,
+    guard_ready: bool,
+    shutdown_hook_installed: bool,
+    shutdown_hook_linger: bool,
+) -> Vec<Check> {
     let mut checks = Vec::new();
     checks.push(match config.resolved_cloud_hypervisor() {
         Some(binary) => check_tool("cloud-hypervisor", &binary, &["--version"], true),
@@ -224,6 +233,10 @@ pub(super) fn host_checks(config: &Config, permissions: &Audit, guard_ready: boo
             .or_else(|_| std::env::var("EDITOR"))
             .unwrap_or_else(|_| "$EDITOR is unset".into()),
     ));
+    checks.push(shutdown_hook_check(
+        shutdown_hook_installed,
+        shutdown_hook_linger,
+    ));
     let data_root = dirs::data_dir().map(|root| root.join("hegn"));
     checks.extend(legacy_checks(
         config,
@@ -231,6 +244,28 @@ pub(super) fn host_checks(config: &Config, permissions: &Audit, guard_ready: boo
         &Config::config_path(),
     ));
     checks
+}
+
+/// The user unit that checkpoints VMs at host shutdown is optional: a missing
+/// hook only means a reboot cold-boots the VMs, which is the historical
+/// behaviour.
+fn shutdown_hook_check(installed: bool, linger: bool) -> Check {
+    if !installed {
+        return Check::new(
+            "shutdown hook",
+            false,
+            false,
+            "not installed; run `hegn doctor --fix` to checkpoint VMs on host shutdown",
+        );
+    }
+    let mut detail = "installed; runs `hegn __shutdown-checkpoint` at shutdown".to_string();
+    if !linger {
+        detail.push_str(
+            "; linger is off, so it only runs while a user session exists — run \
+             `loginctl enable-linger $USER`",
+        );
+    }
+    Check::new("shutdown hook", true, false, detail)
 }
 
 /// The OpenSSH client is mandatory for every attach and `open`.
@@ -1119,6 +1154,25 @@ fn check_tool(name: &str, binary: &Path, args: &[&str], required: bool) -> Check
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn shutdown_hook_is_optional_and_explains_linger() {
+        let missing = shutdown_hook_check(false, false);
+        assert!(!missing.ok);
+        assert!(!missing.required, "a missing hook never fails the report");
+        assert!(missing.detail.contains("hegn doctor --fix"));
+        assert!(missing.line().starts_with("! "));
+
+        let installed = shutdown_hook_check(true, true);
+        assert!(installed.ok);
+        assert!(!installed.required);
+        assert!(installed.detail.contains("__shutdown-checkpoint"));
+        assert!(!installed.detail.contains("linger is off"));
+
+        let no_linger = shutdown_hook_check(true, false);
+        assert!(no_linger.ok, "installed is a pass even without linger");
+        assert!(no_linger.detail.contains("loginctl enable-linger"));
+    }
 
     #[test]
     fn check_tool_accepts_a_working_executable() {

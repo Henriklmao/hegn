@@ -32,6 +32,22 @@ Start with **Doctor**: press `!` in the TUI (then `s` → `y` to auto-fix) or ru
 
 ---
 
+## A VM cold-boots after a host reboot
+
+A reboot stops every VM. To checkpoint running VMs during shutdown, install the systemd user unit:
+
+1. Run `hegn doctor --fix` (or `!` → `s` → `y` in the TUI).
+2. Enable lingering so the user manager still exists while you are logged out:
+   `loginctl enable-linger "$USER"` (may require admin).
+3. Confirm the `shutdown hook` line in `hegn doctor`; it should say the unit is installed.
+
+A cold boot can still be expected: automatic resume only restores the newest checkpoint whose
+**boot fingerprint** matches, and `snapshot_keep` may have pruned the right one. Seed invalidation
+(project membership, `hegn vm apply`, network mode, SSH user, …) also forces a cold boot. See
+[Snapshots](snapshots.md#checkpoint-on-host-shutdown).
+
+---
+
 ## Permission denied after a `sudo` run
 
 Running `hegn` under `sudo` can leave root-owned files inside `~/.local/state/hegn`,
