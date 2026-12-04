@@ -143,6 +143,12 @@ pub fn install_from_reader_with_progress(
         }
         on_progress(total);
         file.flush()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to secure {}", tmp.display()))?;
+        }
         file.sync_all()?;
         let actual = hex::encode(hasher.finalize());
         if !expected.is_empty() && actual != expected {
@@ -152,12 +158,6 @@ pub fn install_from_reader_with_progress(
             );
         }
         fs::rename(&tmp, dest).with_context(|| format!("failed to install {}", dest.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(dest, fs::Permissions::from_mode(0o600))
-                .with_context(|| format!("failed to secure {}", dest.display()))?;
-        }
         Ok(total)
     })();
 
@@ -252,6 +252,15 @@ pub fn download_to_with_progress(
         bail!("download of {url} failed with HTTP {status}");
     }
     let total = response.content_length();
+    if let Some(len) = total
+        && len > MAX_ASSET_BYTES
+    {
+        bail!(
+            "download of {url} advertises {} bytes, exceeding the {} MiB safety limit",
+            len,
+            MAX_ASSET_BYTES / (1024 * 1024)
+        );
+    }
     install_from_reader_with_progress(
         &mut response,
         dest,

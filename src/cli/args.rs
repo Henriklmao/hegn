@@ -59,7 +59,7 @@ pub enum Commands {
         /// Open the project in lazygit on the host instead of the VM.
         #[arg(long)]
         lazygit: bool,
-        /// Skip creating a transient git session branch.
+        /// Do not create a git session branch, even when `auto_branch` is enabled.
         #[arg(long)]
         no_branch: bool,
         /// Use the serial console instead of SSH.
@@ -79,8 +79,11 @@ pub enum Commands {
     /// VM pid and persistent serial log, and Ctrl-B detaches.
     #[command(visible_alias = "a")]
     Attach {
-        /// VM name, or a project that names its VM.
+        /// Project to attach to (guest working directory); names its VM.
         project: Option<String>,
+        /// VM to attach to; conflicts with `project`.
+        #[arg(long, value_name = "VM", conflicts_with = "project")]
+        vm: Option<String>,
         /// Use the serial console instead of SSH.
         #[arg(long)]
         serial: bool,
@@ -171,7 +174,8 @@ pub enum Commands {
     /// Check host prerequisites (KVM, Cloud Hypervisor, virtiofsd, assets, tools).
     Doctor {
         /// Perform hegn-owned setup: directories, default config, VM images and
-        /// the guarded network (prompts for sudo when needed).
+        /// the guarded network, including its boot service (prompts for sudo
+        /// when needed).
         #[arg(long)]
         fix: bool,
     },
@@ -217,6 +221,29 @@ pub enum ProjectCommands {
         /// Create a one-member VM named after the project without prompting.
         #[arg(long, conflicts_with = "vm")]
         solo: bool,
+    },
+    /// Clone a repository from HTTPS or SSH into projects_root.
+    ///
+    /// The clone disables hooks, fsmonitor, LFS smudging and local protocol
+    /// access, then scans the result. Findings can be kept, deleted or shown.
+    Clone {
+        /// HTTPS, ssh:// or user@host:path repository URL.
+        url: String,
+        /// Picker name (defaults to the last URL segment without .git).
+        #[arg(long)]
+        name: Option<String>,
+        /// Assign the cloned project to an existing VM.
+        #[arg(long, value_name = "VM", conflicts_with = "solo")]
+        vm: Option<String>,
+        /// Create a one-member VM named after the project without prompting.
+        #[arg(long, conflicts_with = "vm")]
+        solo: bool,
+        /// Abort and delete the clone on warnings or high findings (CI).
+        #[arg(long, conflicts_with = "yes")]
+        strict: bool,
+        /// Keep the clone non-interactively and print the report.
+        #[arg(long, conflicts_with = "strict")]
+        yes: bool,
     },
     /// Print project metadata, VM membership and git status.
     Info { project: String },
@@ -268,6 +295,14 @@ pub enum ProjectCommands {
     },
     /// Show a project that `project delete --keep-files` hid from the picker.
     Restore { project: String },
+    /// Create a git checkpoint branch for the project (CLI parity with `c`).
+    Checkpoint {
+        /// Project picker name or path.
+        project: String,
+        /// Label embedded in the `hegn/checkpoint-*` branch name.
+        #[arg(long, default_value = "manual")]
+        label: String,
+    },
 }
 
 /// CLI mirror of [`crate::project::ForkMode`], kept local so the argument
@@ -298,9 +333,15 @@ pub enum VmCommands {
         /// Extra apt package on top of the harness preset (repeatable).
         #[arg(long = "package", value_name = "PACKAGE", value_delimiter = ',')]
         packages: Vec<String>,
+        /// Named toolchain config on top of the harness profile (repeatable,
+        /// comma-separated).
+        #[arg(long = "profile", value_name = "SLUG", value_delimiter = ',')]
+        profiles: Vec<String>,
     },
     /// Show one VM, its state and its project members.
     Show { name: String },
+    /// List built-in and user toolchain configs.
+    Profiles,
     /// Print or edit a VM's vm.toml.
     Config {
         name: String,
@@ -326,7 +367,7 @@ pub enum VmCommands {
         #[arg(long)]
         yes: bool,
     },
-    /// Choose the member that /workspace points at.
+    /// Choose the VM's primary member.
     Primary { name: String, project: String },
     /// List a VM's project members and guest paths.
     Projects { name: String },
@@ -583,6 +624,17 @@ pub enum NetworkCommands {
         /// Print the script instead of applying it (does not require root).
         #[arg(long)]
         dry_run: bool,
+        /// Install and enable a systemd unit that reapplies the guard on boot.
+        #[arg(long)]
+        persist: bool,
+        /// Internal flag used by the root systemd boot unit so boot-time setup
+        /// uses only the frozen `--endpoint` list and never parses a
+        /// user-writable `config.toml`.
+        #[arg(long, hide = true)]
+        explicit_endpoints: bool,
+        /// Approved loopback TCP endpoint port (used with `--explicit-endpoints`).
+        #[arg(long = "endpoint", value_name = "PORT", hide = true)]
+        endpoints: Vec<u16>,
     },
     /// Reinstall the nftables rules and endpoint DNAT without touching the TAP
     /// pool (requires root).
@@ -723,11 +775,13 @@ mod tests {
         match cli.command {
             Some(Commands::Attach {
                 project,
+                vm,
                 serial,
                 no_bar,
                 command,
             }) => {
                 assert_eq!(project.as_deref(), Some("demo"));
+                assert!(vm.is_none());
                 assert!(!serial);
                 assert!(!no_bar);
                 assert!(command.is_none());
@@ -739,6 +793,24 @@ mod tests {
             Some(Commands::Attach { project, .. }) => assert!(project.is_none()),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn attach_accepts_a_vm_flag_and_rejects_a_project_conflict() {
+        let cli = Cli::try_parse_from(["hegn", "attach", "--vm", "main"]).unwrap();
+        match cli.command {
+            Some(Commands::Attach { project, vm, .. }) => {
+                assert!(project.is_none());
+                assert_eq!(vm.as_deref(), Some("main"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hegn", "a", "--vm", "main"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Attach { vm: Some(vm), .. }) if vm == "main"
+        ));
+        assert!(Cli::try_parse_from(["hegn", "attach", "demo", "--vm", "main"]).is_err());
     }
 
     #[test]
@@ -1091,13 +1163,33 @@ mod tests {
             .unwrap();
         match cli.command {
             Some(Commands::Network {
-                command: NetworkCommands::Setup { user, dry_run },
+                command:
+                    NetworkCommands::Setup {
+                        user,
+                        dry_run,
+                        persist,
+                        ..
+                    },
             }) => {
                 assert_eq!(user.as_deref(), Some("alice"));
                 assert!(dry_run);
+                assert!(!persist);
             }
             other => panic!("unexpected {other:?}"),
         }
+
+        let cli = Cli::try_parse_from(["hegn", "network", "setup", "--user", "alice", "--persist"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Network {
+                command: NetworkCommands::Setup {
+                    persist: true,
+                    dry_run: false,
+                    ..
+                }
+            })
+        ));
 
         let cli = Cli::try_parse_from(["hegn", "benchmark", "--clean"]).unwrap();
         assert!(matches!(
@@ -1145,6 +1237,7 @@ mod tests {
                         vcpus,
                         memory,
                         packages,
+                        profiles,
                     },
             }) => {
                 assert_eq!(name, "rust");
@@ -1159,6 +1252,7 @@ mod tests {
                         "fd-find".to_string()
                     ]
                 );
+                assert!(profiles.is_empty());
             }
             other => panic!("unexpected {other:?}"),
         }
@@ -1226,6 +1320,38 @@ mod tests {
                     delete_files: true
                 }
             }) if name == "rust"
+        ));
+    }
+
+    #[test]
+    fn parses_repeated_and_comma_separated_profiles() {
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "vm",
+            "create",
+            "rust",
+            "--profile",
+            "rust,svelte",
+            "--profile",
+            "ml",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command: VmCommands::Create { profiles, .. },
+            }) => assert_eq!(
+                profiles,
+                vec!["rust".to_string(), "svelte".to_string(), "ml".to_string()]
+            ),
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "profiles"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vm {
+                command: VmCommands::Profiles
+            })
         ));
     }
 

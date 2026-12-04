@@ -46,8 +46,20 @@ impl Config {
                 self.max_projects_per_vm
             );
         }
-        if self.vms_dir.as_os_str().is_empty() || !self.vms_dir.is_absolute() {
-            bail!("vms_dir must be an absolute path");
+        // hegn creates and writes into all of these. A relative path would be
+        // resolved against the process working directory, so `root.join(name)`
+        // could point at an unrelated directory (or `/` when run elsewhere).
+        for (name, path) in [
+            ("projects_root", &self.projects_root),
+            ("state_dir", &self.state_dir),
+            ("snapshots_dir", &self.snapshots_dir),
+            ("vms_dir", &self.vms_dir),
+            ("templates_dir", &self.templates_dir),
+            ("profiles_dir", &self.profiles_dir),
+        ] {
+            if path.as_os_str().is_empty() || !path.is_absolute() {
+                bail!("{name} must be an absolute path");
+            }
         }
         if !crate::vm::cloud_init::safe_token(&self.share_tag_prefix) {
             bail!("share_tag_prefix may only contain ASCII letters, digits, '-', '_' and '.'");
@@ -77,22 +89,6 @@ impl Config {
         }
         if self.guest_projects_base == "/" {
             bail!("guest_projects_base must not be the filesystem root");
-        }
-        // `/workspace` is the primary-project symlink created in every guest.
-        // Mounting member projects at or below it would shadow or collide with
-        // that symlink, so the directory is reserved.
-        let workspace = crate::security::WORKSPACE_GUEST_PATH;
-        if self.guest_projects_base == workspace
-            || self
-                .guest_projects_base
-                .strip_prefix(workspace)
-                .is_some_and(|rest| rest.starts_with('/'))
-        {
-            bail!(
-                "guest_projects_base {} is reserved for the primary /workspace symlink; \
-                 use /projects or another guest path",
-                self.guest_projects_base
-            );
         }
         if !self.root_device.starts_with("/dev/")
             || !self.root_device.bytes().all(|byte| {
@@ -200,6 +196,24 @@ pub fn safe_package_name(name: &str) -> bool {
         && !name.starts_with('-')
 }
 
+/// Validate a named toolchain config slug.
+///
+/// Slugs become file names below `profiles_dir/configs`, so only lowercase
+/// letters, digits and inner dashes are accepted.
+pub fn safe_profile_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || *byte == b'-')
+}
+
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
@@ -258,16 +272,15 @@ mod tests {
     }
 
     #[test]
-    fn guest_projects_base_reserves_the_workspace_symlink() {
+    fn guest_projects_base_accepts_ordinary_guest_paths() {
         let mut config = Config::default();
+        // `/workspace` carries no special meaning anymore; a base that still
+        // names it is just an unusual value and must keep working.
         for base in ["/workspace", "/workspace/foo", "/workspace/foo/bar"] {
             config.guest_projects_base = base.into();
-            let err = config.validate().unwrap_err().to_string();
-            assert!(err.contains("reserved"), "{base}: {err}");
-            assert!(err.contains("/workspace"), "{base}: {err}");
-            assert!(err.contains("primary"), "{base}: {err}");
+            assert!(config.validate().is_ok(), "{base} must remain valid");
         }
-        // safe_mount rejects a trailing slash before the reserved check runs.
+        // safe_mount rejects a trailing slash.
         config.guest_projects_base = "/workspace/".into();
         assert!(config.validate().is_err());
 
@@ -362,6 +375,25 @@ mod tests {
     }
 
     #[test]
+    fn profile_names_are_short_lowercase_and_path_safe() {
+        for name in ["rust", "rust-2024", "9zip", "a", &"a".repeat(32)] {
+            assert!(safe_profile_name(name), "{name:?} must be valid");
+        }
+        for name in [
+            "",
+            "Rust",
+            "-rust",
+            "rust_1",
+            "rust.toml",
+            "rust/path",
+            "a b",
+            &"a".repeat(33),
+        ] {
+            assert!(!safe_profile_name(name), "{name:?} must be rejected");
+        }
+    }
+
+    #[test]
     fn package_names_reject_shell_and_empty_values() {
         let longest = "x".repeat(64);
         for name in [
@@ -451,6 +483,41 @@ mod tests {
         assert!(config.validate().is_err(), "vms_dir must be absolute");
         config.vms_dir = PathBuf::from("/data/vms");
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn relative_directory_settings_are_rejected() {
+        type Set = fn(&mut Config, PathBuf);
+        let cases: [(&str, Set); 6] = [
+            ("projects_root", |config, path| config.projects_root = path),
+            ("state_dir", |config, path| config.state_dir = path),
+            ("snapshots_dir", |config, path| config.snapshots_dir = path),
+            ("vms_dir", |config, path| config.vms_dir = path),
+            ("templates_dir", |config, path| config.templates_dir = path),
+            ("profiles_dir", |config, path| config.profiles_dir = path),
+        ];
+        for (name, set) in cases {
+            let mut config = Config::default();
+            set(&mut config, PathBuf::from("relative/dir"));
+            let err = config.validate().unwrap_err().to_string();
+            assert_eq!(err, format!("{name} must be an absolute path"));
+        }
+
+        // A sibling-relative path and a raw `~` are relative as well. The
+        // loader expands the tilde before validating, so only a hand-built
+        // Config reaches this branch with the shorthand intact.
+        for shorthand in ["./projects", "~/Projects/hegn"] {
+            let mut config = Config::default();
+            config.projects_root = PathBuf::from(shorthand);
+            let err = config.validate().unwrap_err().to_string();
+            assert_eq!(err, "projects_root must be an absolute path");
+        }
+
+        // An empty path is a specific kind of relative path.
+        let mut config = Config::default();
+        config.state_dir = PathBuf::new();
+        let err = config.validate().unwrap_err().to_string();
+        assert_eq!(err, "state_dir must be an absolute path");
     }
 
     #[test]

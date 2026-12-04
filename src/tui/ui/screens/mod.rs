@@ -1,7 +1,6 @@
 //! Screen renderers, one module per dashboard panel, project view or VM view.
 
 pub(crate) mod dashboard;
-pub(crate) mod footer;
 pub(crate) mod git;
 pub(crate) mod health;
 pub(crate) mod project;

@@ -113,10 +113,14 @@ impl Profile {
     }
 
     /// A stable digest of everything that changes the guest-facing payload.
-    pub(super) fn manifest_id(&self, manifest: &str, env: &str) -> String {
+    pub(super) fn manifest_id(&self, profiles: &[String], manifest: &str, env: &str) -> String {
         use sha2::{Digest, Sha256};
         let mut hasher = Sha256::new();
         hasher.update(PROFILE_VERSION.to_le_bytes());
+        for profile in profiles {
+            hasher.update(profile.as_bytes());
+            hasher.update([0u8]);
+        }
         hasher.update(manifest.as_bytes());
         hasher.update(env.as_bytes());
         hex::encode(hasher.finalize())
@@ -185,9 +189,12 @@ mod tests {
     #[test]
     fn manifest_id_changes_with_the_payload() {
         let profile = Profile::default();
-        let a = profile.manifest_id("f\t0\t/x\t0600\n", "");
-        let b = profile.manifest_id("f\t1\t/x\t0600\n", "");
+        let a = profile.manifest_id(&[], "f\t0\t/x\t0600\n", "");
+        let b = profile.manifest_id(&[], "f\t1\t/x\t0600\n", "");
         assert_ne!(a, b);
+        let rust = profile.manifest_id(&["rust".into()], "", "");
+        let python = profile.manifest_id(&["python".into()], "", "");
+        assert_ne!(rust, python, "the config list changes the bundle id");
         assert_eq!(a.len(), 64);
     }
 }

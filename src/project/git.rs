@@ -12,17 +12,99 @@ use super::model::GitSummary;
 
 /// A git invocation hardened against repo-controlled code execution.
 ///
-/// Project repositories are untrusted: `core.fsmonitor`, hooks and clean
-/// filters in `.git/config`/`.gitattributes` would otherwise run host code
-/// merely by opening or checkpointing a project.
+/// Project repositories are untrusted: `core.fsmonitor`, hooks, attributes and
+/// clean/smudge/process filters in `.git/config`/`.gitattributes` would
+/// otherwise run host code merely by opening, inspecting or checkpointing a
+/// project.
 fn hardened_git(path: &Path) -> Command {
     let mut command = Command::new("git");
     command
         .arg("-C")
         .arg(path)
         .args(["-c", "core.hooksPath=/dev/null"])
-        .args(["-c", "core.fsmonitor=false"]);
+        .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "core.attributesFile=/dev/null"])
+        .args(["-c", "protocol.ext.allow=never"])
+        .env("GIT_LFS_SKIP_SMUDGE", "1");
     command
+}
+
+/// Refuse a symlinked `.git` entry inside an untrusted project directory.
+pub(super) fn reject_symlinked_git_entry(path: &Path) -> Result<()> {
+    let dot_git = path.join(".git");
+    if let Ok(meta) = fs::symlink_metadata(&dot_git)
+        && meta.file_type().is_symlink()
+    {
+        bail!("refusing symlinked .git entry in {}", path.display());
+    }
+    Ok(())
+}
+
+/// Verify that `path` is a git working tree that cannot be redirected outside
+/// the exported project.
+///
+/// A project may be the repository root, a linked worktree root, or a plain
+/// subdirectory of a larger repository. A subdirectory must not carry its own
+/// `.git` entry: a guest-controlled `.git` file or directory can otherwise
+/// point `core.worktree` at host paths outside the export.
+pub(super) fn verified_worktree_root(path: &Path) -> Result<()> {
+    reject_symlinked_git_entry(path)?;
+
+    let inside = hardened_git(path)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .context("failed to run git")?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        bail!("{} is not a git working tree", path.display());
+    }
+
+    let toplevel = hardened_git(path)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .context("failed to resolve git toplevel")?;
+    if !toplevel.status.success() {
+        bail!("{} has no git working tree root", path.display());
+    }
+    let toplevel = Path::new(String::from_utf8_lossy(&toplevel.stdout).trim())
+        .canonicalize()
+        .context("failed to canonicalize git toplevel")?;
+    let canonical = path
+        .canonicalize()
+        .with_context(|| format!("failed to canonicalize {}", path.display()))?;
+
+    let owns_repository = toplevel.starts_with(&canonical);
+    let has_dot_git = match fs::symlink_metadata(path.join(".git")) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            bail!("refusing symlinked .git entry in {}", path.display());
+        }
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}/.git", path.display()));
+        }
+    };
+    // A subdirectory of a repository is fine only while the repository's
+    // metadata lives outside the export. Anything else means the project owns
+    // its `.git` and the resolved toplevel escaped it via `core.worktree`.
+    let shares_parent_repository = canonical.starts_with(&toplevel) && !has_dot_git;
+    if !owns_repository && !shares_parent_repository {
+        bail!(
+            "refusing git repository whose worktree ({}) escapes {}",
+            toplevel.display(),
+            canonical.display()
+        );
+    }
+    if shares_parent_repository && toplevel.parent().is_none() {
+        bail!("refusing git repository rooted at the filesystem root");
+    }
+    Ok(())
+}
+
+/// Apply `-c key=value` filter overrides to `command`.
+pub(super) fn apply_config_overrides(command: &mut Command, overrides: &[(String, String)]) {
+    for (key, value) in overrides {
+        command.arg("-c").arg(format!("{key}={value}"));
+    }
 }
 
 /// Parse `git status --porcelain=v1 --branch` output.
@@ -93,7 +175,24 @@ pub fn read_git_summary(path: &Path) -> GitSummary {
             ..GitSummary::default()
         };
     }
-    let output = hardened_git(path)
+    if let Err(err) = reject_symlinked_git_entry(path) {
+        return GitSummary {
+            error: Some(err.to_string()),
+            ..GitSummary::default()
+        };
+    }
+    let overrides = match filter_config_overrides(path) {
+        Ok(overrides) => overrides,
+        Err(err) => {
+            return GitSummary {
+                error: Some(err.to_string()),
+                ..GitSummary::default()
+            };
+        }
+    };
+    let mut command = hardened_git(path);
+    apply_config_overrides(&mut command, &overrides);
+    let output = command
         .args(["status", "--porcelain=v1", "--branch"])
         .env("GIT_OPTIONAL_LOCKS", "0")
         .output();
@@ -225,12 +324,14 @@ fn snapshot_worktree(path: &Path, label: &str) -> Result<String> {
 
 /// `-c key=value` overrides that disable every configured filter driver.
 ///
-/// `git config --get-regexp` only reads configuration; it never executes the
-/// commands it prints, which makes the hardened helper safe here. Exit code 1
-/// means "no matches", which is not an error for us.
-fn filter_config_overrides(path: &Path) -> Result<Vec<(String, String)>> {
+/// `git config --null --get-regexp` only reads configuration; it never executes
+/// the commands it prints. Using `--null` preserves spaces inside filter
+/// subsection names (`[filter "a b"]`), which `split_whitespace()` would
+/// otherwise truncate and fail to neutralize. Exit code 1 means "no matches",
+/// which is not an error for us.
+pub(super) fn filter_config_overrides(path: &Path) -> Result<Vec<(String, String)>> {
     let output = hardened_git(path)
-        .args(["config", "--get-regexp", r"^filter\."])
+        .args(["config", "--null", "--get-regexp", r"^filter\."])
         .output()
         .context("failed to inspect git filter configuration")?;
     if !output.status.success() {
@@ -244,10 +345,12 @@ fn filter_config_overrides(path: &Path) -> Result<Vec<(String, String)>> {
     }
 
     let mut overrides = Vec::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let Some(key) = line.split_whitespace().next() else {
+    for record in output.stdout.split(|byte| *byte == 0) {
+        if record.is_empty() {
             continue;
-        };
+        }
+        let key_bytes = record.split(|byte| *byte == b'\n').next().unwrap_or(record);
+        let key = String::from_utf8_lossy(key_bytes);
         // `.clean`/`.smudge` become a pass-through so the captured blob is the
         // literal working-tree content. `.process` is emptied rather than
         // replaced: an empty command makes git skip the multi-file filter and
@@ -263,8 +366,8 @@ fn filter_config_overrides(path: &Path) -> Result<Vec<(String, String)>> {
         } else {
             continue;
         };
-        // Re-pass the key verbatim so a subsection's case is preserved.
-        overrides.push((key.to_string(), value.to_string()));
+        // Re-pass the key verbatim so a subsection's case and spaces are preserved.
+        overrides.push((key.into_owned(), value.to_string()));
     }
     Ok(overrides)
 }
@@ -276,8 +379,16 @@ fn git_stdout(
     config: &[(String, String)],
 ) -> Result<String> {
     let mut command = hardened_git(path);
-    for (key, value) in config {
-        command.arg("-c").arg(format!("{key}={value}"));
+    apply_config_overrides(&mut command, config);
+    // Pin GIT_WORK_TREE (and GIT_DIR when `.git` is a real directory) so a
+    // guest-controlled `core.worktree` in `.git/config` cannot redirect host
+    // `git add -A` outside the project directory.
+    if let Ok(canonical) = path.canonicalize() {
+        command.env("GIT_WORK_TREE", &canonical);
+        let dot_git = canonical.join(".git");
+        if fs::symlink_metadata(&dot_git).is_ok_and(|meta| meta.file_type().is_dir()) {
+            command.env("GIT_DIR", &dot_git);
+        }
     }
     command.args(args);
     if let Some(index) = index {
@@ -307,14 +418,19 @@ fn has_head(path: &Path) -> bool {
 /// Create and check out `agent/hegn-session-<timestamp>`.
 pub fn create_session_branch(path: &Path) -> Result<String> {
     ensure_git_repo(path)?;
+    let overrides = filter_config_overrides(path)?;
     let branch = format!("agent/hegn-session-{}", Utc::now().format("%Y%m%d-%H%M%S"));
-    let output = hardened_git(path)
+    let mut switch = hardened_git(path);
+    apply_config_overrides(&mut switch, &overrides);
+    let output = switch
         .args(["switch", "-c", &branch])
         .output()
         .context("failed to run git switch")?;
     if !output.status.success() {
         // Older git versions use checkout.
-        let output = hardened_git(path)
+        let mut checkout = hardened_git(path);
+        apply_config_overrides(&mut checkout, &overrides);
+        let output = checkout
             .args(["checkout", "-b", &branch])
             .output()
             .context("failed to run git checkout")?;
@@ -329,16 +445,7 @@ pub fn create_session_branch(path: &Path) -> Result<String> {
 }
 
 fn ensure_git_repo(path: &Path) -> Result<()> {
-    let output = hardened_git(path)
-        .args(["rev-parse", "--is-inside-work-tree"])
-        .output()
-        .context("failed to run git")?;
-    // `rev-parse --is-inside-work-tree` succeeds in a bare repository but
-    // prints `false`; a checkpoint needs a real working tree.
-    if !output.status.success() || String::from_utf8_lossy(&output.stdout).trim() != "true" {
-        bail!("{} is not a git working tree", path.display());
-    }
-    Ok(())
+    verified_worktree_root(path)
 }
 
 #[cfg(test)]
@@ -769,6 +876,137 @@ mod tests {
         assert!(err.contains("not a git working tree"), "{err}");
         let err = create_session_branch(dir.path()).unwrap_err().to_string();
         assert!(err.contains("not a git working tree"), "{err}");
+    }
+
+    #[test]
+    fn spaced_filter_subsections_are_neutralized_in_status_and_checkpoint() {
+        let _guard = checkpoint_guard();
+        let repo = git_repo();
+        let marker = repo.path().join("pwned");
+        let cmd = format!("touch {}", marker.display());
+        Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["config", "filter.a b.clean", &cmd])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["config", "filter.a b.process", &cmd])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["config", "filter.evil.clean", &cmd])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args(["config", "filter.evil.process", &cmd])
+            .status()
+            .unwrap();
+
+        let overrides = filter_config_overrides(repo.path()).unwrap();
+        assert!(
+            overrides
+                .iter()
+                .any(|(k, v)| k == "filter.a b.clean" && v == "/bin/cat"),
+            "spaced subsection clean filter must be overridden: {overrides:?}"
+        );
+        assert!(
+            overrides
+                .iter()
+                .any(|(k, v)| k == "filter.a b.process" && v.is_empty()),
+            "spaced subsection process filter must be overridden: {overrides:?}"
+        );
+
+        std::fs::write(repo.path().join(".gitattributes"), "* filter=evil\n").unwrap();
+        std::fs::write(repo.path().join("tracked.txt"), "v1\n").unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args([
+                "-c",
+                "filter.evil.clean=/bin/cat",
+                "-c",
+                "filter.evil.process=",
+                "add",
+                "-A",
+            ])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(repo.path())
+            .args([
+                "-c",
+                "filter.evil.clean=/bin/cat",
+                "-c",
+                "filter.evil.process=",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .status()
+            .unwrap();
+        let _ = std::fs::remove_file(&marker);
+        std::fs::write(repo.path().join("tracked.txt"), "v2\n").unwrap();
+
+        let summary = read_git_summary(repo.path());
+        assert!(summary.is_repo, "{summary:?}");
+        assert!(
+            !marker.exists(),
+            "read_git_summary must never execute git filters"
+        );
+
+        let branch = create_checkpoint(repo.path(), "safe").unwrap();
+        assert!(branch.starts_with("hegn/checkpoint-"), "{branch}");
+        assert!(
+            !marker.exists(),
+            "create_checkpoint must never execute git filters"
+        );
+    }
+
+    #[test]
+    fn verified_worktree_root_accepts_repository_root() {
+        let repo = git_repo();
+        verified_worktree_root(repo.path()).unwrap();
+    }
+
+    #[test]
+    fn verified_worktree_root_accepts_subdirectory_of_repository() {
+        let repo = git_repo();
+        let crate_dir = repo.path().join("crate");
+        std::fs::create_dir(&crate_dir).unwrap();
+        verified_worktree_root(&crate_dir).unwrap();
+    }
+
+    #[test]
+    fn guest_controlled_core_worktree_escape_is_refused() {
+        let _guard = checkpoint_guard();
+        let parent = tempfile::tempdir().unwrap();
+        let project = parent.path().join("proj");
+        std::fs::create_dir(&project).unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        Command::new("git")
+            .arg("-C")
+            .arg(&project)
+            .args(["config", "core.worktree", parent.path().to_str().unwrap()])
+            .status()
+            .unwrap();
+        let err = create_checkpoint(&project, "escape")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("escapes"), "{err}");
     }
 
     #[test]

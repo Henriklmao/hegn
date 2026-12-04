@@ -223,10 +223,10 @@ fn has_established_related(expr: &Value) -> bool {
     })
 }
 
-/// A rule consisting only of one `iifname == iface` match, a counter and a
-/// drop. Any additional match would narrow the drop and let traffic through
-/// that the guard must reject.
-fn is_bare_iface_drop(expr: &Value, iface: &str) -> bool {
+/// A rule consisting only of one `<meta_key> == iface` match, a counter and a
+/// drop. Any additional match (including a `limit` expression) would narrow the
+/// drop and let traffic through that the guard must reject.
+fn is_bare_meta_drop(expr: &Value, meta_key: &str, iface: &str) -> bool {
     let Some(items) = expr.as_array() else {
         return false;
     };
@@ -244,7 +244,7 @@ fn is_bare_iface_drop(expr: &Value, iface: &str) -> bool {
                 .and_then(|left| left.get("meta"))
                 .and_then(|meta| meta.get("key"))
                 .and_then(|key| key.as_str());
-            if key != Some("iifname")
+            if key != Some(meta_key)
                 || m.get("op").and_then(|op| op.as_str()) != Some("==")
                 || m.get("right").and_then(|right| right.as_str()) != Some(iface)
             {
@@ -256,6 +256,10 @@ fn is_bare_iface_drop(expr: &Value, iface: &str) -> bool {
         }
     }
     iface_match == 1 && counter && drop
+}
+
+fn is_bare_iface_drop(expr: &Value, iface: &str) -> bool {
+    is_bare_meta_drop(expr, "iifname", iface)
 }
 
 /// Render one set element. nft prints a single interval member as a `range`
@@ -355,9 +359,7 @@ fn parse_live_guard(raw: &str, endpoints: &[u16]) -> bool {
                 "input" => {
                     // `iifname @hegn_ifaces counter drop` is the host-input
                     // catch-all; endpoint DNAT accepts sit before it.
-                    if has_verdict(&expr, "drop")
-                        && match_text(&expr, "iifname").as_deref() == Some("@hegn_ifaces")
-                    {
+                    if is_bare_iface_drop(&expr, "@hegn_ifaces") {
                         has_input_drop = true;
                     }
                     input_rules.push((handle, expr));
@@ -380,6 +382,7 @@ fn parse_live_guard(raw: &str, endpoints: &[u16]) -> bool {
     let mut inbound_accept: Option<u64> = None;
     let mut inbound_drop: Option<u64> = None;
     let mut control_forward_drop: Option<u64> = None;
+    let mut control_inbound_drop: Option<u64> = None;
     for (handle, expr) in &forward_rules {
         let drop = has_verdict(expr, "drop");
         let accept = has_verdict(expr, "accept");
@@ -410,6 +413,10 @@ fn parse_live_guard(raw: &str, endpoints: &[u16]) -> bool {
             // drop may not carry an extra match that would let some of it pass.
             min_handle(&mut control_forward_drop, *handle);
         }
+        if is_bare_meta_drop(expr, "oifname", "@hegn_control_ifaces") {
+            // Forwarded traffic destined to a control TAP must never pass.
+            min_handle(&mut control_inbound_drop, *handle);
+        }
         if drop
             && find_match(expr, "nfproto")
                 .and_then(|(_, right)| right.as_str())
@@ -421,7 +428,10 @@ fn parse_live_guard(raw: &str, endpoints: &[u16]) -> bool {
         if drop && text.contains("private_v4") {
             min_handle(&mut private_drop, *handle);
         }
-        if drop && text.contains("hegn-egress-drop") {
+        if is_bare_iface_drop(expr, "@hegn_ifaces") {
+            // The egress catch-all must be an unconditional drop without a
+            // `limit` expression; otherwise packets past the burst rate fall
+            // through to `policy accept`.
             min_handle(&mut egress_drop, *handle);
         }
         if match_text(expr, "daddr").as_deref() == Some("10.213.0.0/24") {
@@ -515,6 +525,7 @@ fn parse_live_guard(raw: &str, endpoints: &[u16]) -> bool {
         .chain(ipv6_drop)
         .chain(private_drop)
         .chain(control_forward_drop)
+        .chain(control_inbound_drop)
         .collect();
     let early_drops_precede_accepts = first_accept.is_some_and(|accept| {
         early_drops.iter().all(|handle| *handle < accept)
@@ -537,6 +548,7 @@ fn parse_live_guard(raw: &str, endpoints: &[u16]) -> bool {
         && seen_control_sources.len() == CONTROL_TAP_POOL as usize
         && control_order
         && control_forward_drop.is_some()
+        && control_inbound_drop.is_some()
         && !unexpected_input_accept
         && !control_masquerade
 }
@@ -668,9 +680,14 @@ pub fn nft_rules(endpoints: &[u16]) -> String {
          \x20 chain forward {\n\
          \x20   type filter hook forward priority filter; policy accept;\n",
     );
-    // Control traffic is host-only: it is never forwarded and is never
-    // masqueraded, so a control guest has no egress whatsoever.
-    rules.push_str("\x20   iifname @hegn_control_ifaces counter drop\n");
+    // Control traffic is host-only: it is never forwarded (in either direction)
+    // and is never masqueraded, so a control guest has no egress and no LAN
+    // peer can route unsolicited packets onto a control TAP.
+    rules.push_str(
+        "\x20   iifname @hegn_control_ifaces counter drop\n\
+         \x20   oifname @hegn_control_ifaces counter drop\n\
+         \x20   ip daddr 10.214.0.0/24 counter drop\n",
+    );
     // Scope each guest to its own address. A pool-wide source check would let
     // one guest spoof another guest's `/30` address and inherit its slice.
     for index in 0..TAP_POOL {
@@ -687,8 +704,9 @@ pub fn nft_rules(endpoints: &[u16]) -> String {
          \x20   iifname @hegn_ifaces ip protocol tcp tcp dport { 80, 443 } accept\n\
          \x20   iifname @hegn_ifaces ip protocol tcp tcp dport 53 ip daddr @web_dns accept\n\
          \x20   iifname @hegn_ifaces ip protocol udp udp dport 53 ip daddr @web_dns accept\n\
-         \x20   iifname @hegn_ifaces counter limit rate 10/minute burst 20 packets \\\n\
-         \x20     log prefix \"hegn-egress-drop \" level warn drop\n\
+         \x20   iifname @hegn_ifaces limit rate 10/minute burst 20 packets \\\n\
+         \x20     log prefix \"hegn-egress-drop \" level warn\n\
+         \x20   iifname @hegn_ifaces counter drop\n\
          \x20   # No unsolicited inbound connections from the LAN or internet.\n\
          \x20   # Conntrack first un-NATs replies, so established traffic is allowed.\n\
          \x20   ip daddr 10.213.0.0/24 ct state established,related accept\n\
@@ -1056,23 +1074,32 @@ mod tests {
             "{rules}"
         );
         assert_eq!(rules.matches("masquerade").count(), 1, "{rules}");
-        assert!(!rules.contains("oifname"), "{rules}");
+        let postrouting = rules.split("chain postrouting").nth(1).unwrap();
+        assert!(!postrouting.contains("oifname"), "{postrouting}");
     }
 
     #[test]
     fn egress_drops_are_rate_limited_and_logged() {
         let rules = nft_rules(&[]);
         let log = rules
-            .find("log prefix \"hegn-egress-drop \" level warn drop")
+            .find("log prefix \"hegn-egress-drop \" level warn\n")
+            .unwrap();
+        let drop = rules[log..]
+            .find("iifname @hegn_ifaces counter drop\n")
+            .map(|offset| log + offset)
             .unwrap();
         let web = rules.find("tcp dport { 80, 443 } accept").unwrap();
         assert!(
-            web < log,
-            "the drop must come after the allow-list:\n{rules}"
+            web < log && log < drop,
+            "the rate-limited log must precede the unconditional drop after the allow-list:\n{rules}"
         );
         assert!(
-            rules.contains("counter limit rate 10/minute burst 20 packets"),
+            rules.contains("iifname @hegn_ifaces limit rate 10/minute burst 20 packets"),
             "{rules}"
+        );
+        assert!(
+            !rules.contains("level warn drop"),
+            "limit and drop must never share one rule (exceeding burst would skip drop):\n{rules}"
         );
     }
 
@@ -1186,6 +1213,16 @@ mod tests {
                 {"drop": null}
             ]),
         );
+        push(
+            &mut items,
+            "forward",
+            json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "oifname"}},
+                 "right": "@hegn_control_ifaces"}},
+                {"counter": null},
+                {"drop": null}
+            ]),
+        );
         for index in 0..TAP_POOL {
             push(
                 &mut items,
@@ -1262,9 +1299,19 @@ mod tests {
             &mut items,
             "forward",
             json!([
-                {"counter": null},
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}},
+                 "right": "@hegn_ifaces"}},
                 {"limit": {"rate": 10, "burst": 20}},
-                {"log": {"prefix": "hegn-egress-drop "}},
+                {"log": {"prefix": "hegn-egress-drop "}}
+            ]),
+        );
+        push(
+            &mut items,
+            "forward",
+            json!([
+                {"match": {"op": "==", "left": {"meta": {"key": "iifname"}},
+                 "right": "@hegn_ifaces"}},
+                {"counter": null},
                 {"drop": null}
             ]),
         );
@@ -1375,6 +1422,49 @@ mod tests {
 
         let exposed = live_fixture(&[11434, 1234]);
         assert!(parse_live_guard(&exposed.to_string(), &[1234, 11434, 1234]));
+    }
+
+    #[test]
+    fn live_guard_rejects_rate_limited_egress_drop() {
+        let mut fixture = live_fixture(&[]);
+        let items = fixture["nftables"].as_array_mut().unwrap();
+        // Replace the unconditional egress drop with a rate-limited drop (the
+        // nftables footgun where packets past burst skip the drop verdict).
+        for item in items.iter_mut() {
+            if let Some(rule) = item.get_mut("rule")
+                && rule["chain"] == "forward"
+                && is_bare_iface_drop(&rule["expr"], "@hegn_ifaces")
+            {
+                rule["expr"] = serde_json::json!([
+                    {"match": {"op": "==", "left": {"meta": {"key": "iifname"}},
+                     "right": "@hegn_ifaces"}},
+                    {"counter": null},
+                    {"limit": {"rate": 10, "burst": 20}},
+                    {"log": {"prefix": "hegn-egress-drop "}},
+                    {"drop": null}
+                ]);
+            }
+        }
+        assert!(
+            !parse_live_guard(&fixture.to_string(), &[]),
+            "a rate-limited egress drop must be rejected"
+        );
+    }
+
+    #[test]
+    fn live_guard_rejects_missing_control_inbound_drop() {
+        let mut fixture = live_fixture(&[]);
+        let items = fixture["nftables"].as_array_mut().unwrap();
+        items.retain(|item| {
+            !item.get("rule").is_some_and(|rule| {
+                rule["chain"] == "forward"
+                    && is_bare_meta_drop(&rule["expr"], "oifname", "@hegn_control_ifaces")
+            })
+        });
+        assert!(
+            !parse_live_guard(&fixture.to_string(), &[]),
+            "missing oifname @hegn_control_ifaces drop must be rejected"
+        );
     }
 
     #[test]

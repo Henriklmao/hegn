@@ -27,11 +27,58 @@ pub fn tail_bytes(path: &Path, lines: usize) -> Result<Vec<u8>> {
         bail!("{} is not a regular log file", path.display());
     }
     let len = metadata.len();
-    let start = len.saturating_sub(MAX_TAIL_BYTES);
-    file.seek(SeekFrom::Start(start))?;
-    let mut buf = Vec::new();
-    file.read_to_end(&mut buf)?;
-    Ok(tail_lines(&buf, lines))
+    if lines == 0 || len == 0 {
+        return Ok(Vec::new());
+    }
+    // Scan backwards from the end in 32 KiB chunks, stopping as soon as we
+    // have seen enough newlines or hit `MAX_TAIL_BYTES`. This avoids reading
+    // 4 MiB for small tails and strictly bounds memory on actively growing logs.
+    const CHUNK: u64 = 32 * 1024;
+    let floor = len.saturating_sub(MAX_TAIL_BYTES);
+    let mut pos = len;
+    let mut chunks: Vec<Vec<u8>> = Vec::new();
+    let mut newlines = 0usize;
+    let mut trailing_newline_checked = false;
+    while pos > floor {
+        let read_start = pos.saturating_sub(CHUNK).max(floor);
+        let want = (pos - read_start) as usize;
+        file.seek(SeekFrom::Start(read_start))?;
+        let mut buf = vec![0u8; want];
+        let mut filled = 0;
+        while filled < want {
+            let n = file.read(&mut buf[filled..])?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        buf.truncate(filled);
+        if buf.is_empty() {
+            break;
+        }
+        let scan_end = if !trailing_newline_checked {
+            trailing_newline_checked = true;
+            if buf.last() == Some(&b'\n') {
+                buf.len() - 1
+            } else {
+                buf.len()
+            }
+        } else {
+            buf.len()
+        };
+        newlines += buf[..scan_end].iter().filter(|&&b| b == b'\n').count();
+        chunks.push(buf);
+        pos = read_start;
+        if newlines >= lines {
+            break;
+        }
+    }
+    let total: usize = chunks.iter().map(Vec::len).sum();
+    let mut combined = Vec::with_capacity(total);
+    for chunk in chunks.into_iter().rev() {
+        combined.extend_from_slice(&chunk);
+    }
+    Ok(tail_lines(&combined, lines))
 }
 
 fn tail_lines(buf: &[u8], lines: usize) -> Vec<u8> {

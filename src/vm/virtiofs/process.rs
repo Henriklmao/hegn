@@ -56,6 +56,17 @@ impl VirtiofsProcess {
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.socket_path);
     }
+
+    /// Disarm drop-kill and return the underlying `Child` so the caller can
+    /// hand it to a background reaper without leaking a zombie process.
+    pub fn into_child(self) -> Child {
+        let mut this = std::mem::ManuallyDrop::new(self);
+        // Safety: `this` will not be dropped, so reading `child` out and
+        // dropping `socket_path` in place leaves no double-drop or leak.
+        let child = unsafe { std::ptr::read(&this.child) };
+        unsafe { std::ptr::drop_in_place(&mut this.socket_path) };
+        child
+    }
 }
 
 impl Drop for VirtiofsProcess {

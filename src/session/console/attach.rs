@@ -137,7 +137,8 @@ pub fn run_interactive_with_command(
     let mut vm_exited = false;
 
     let result = (|| -> Result<()> {
-        let mut out = std::io::stdout();
+        let stdout = std::io::stdout();
+        let mut out = std::io::BufWriter::with_capacity(64 * 1024, stdout.lock());
         if let Some(status) = &status {
             status.reserve_region(&mut out)?;
             status.paint(&mut out)?;
@@ -150,6 +151,9 @@ pub fn run_interactive_with_command(
             }
         }
 
+        let mut last_exit_probe = std::time::Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
         loop {
             let chunks = console.drain();
             let mut dirty = !chunks.is_empty();
@@ -157,9 +161,12 @@ pub fn run_interactive_with_command(
                 gate.feed(&chunk, status.as_ref().map(StatusBar::rows), &mut out)?;
             }
             out.flush()?;
-            if console.is_exited() {
-                vm_exited = true;
-                break;
+            if last_exit_probe.elapsed() >= Duration::from_millis(500) {
+                last_exit_probe = std::time::Instant::now();
+                if console.is_exited() {
+                    vm_exited = true;
+                    break;
+                }
             }
 
             if event::poll(Duration::from_millis(50))? {
@@ -221,7 +228,7 @@ pub fn run_interactive_with_command(
         println!("Serial console closed: the VM for {project} exited.");
     } else {
         println!(
-            "Detached from {project}. The VM keeps running; re-attach with `hegn attach {vm}`."
+            "Detached from {project}. The VM keeps running; re-attach with `hegn attach --vm {vm}`."
         );
     }
     if let Some(log) = &log {

@@ -68,7 +68,31 @@ fn signal_and_wait(pid: u32, still_running: impl Fn() -> bool) {
 }
 
 pub(super) fn read_pid(path: &Path) -> Option<u32> {
-    fs::read_to_string(path).ok()?.trim().parse().ok()
+    crate::shared::fs::read_to_string_bounded(path, 64)
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// Reap a detached child process in the background so long-lived callers
+/// (such as the TUI) do not accumulate zombie `<defunct>` children whose PIDs
+/// still answer `kill(pid, 0) == 0`.
+pub(super) fn reap_child(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name(format!("hegn-reap-{}", child.id()))
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+/// Resolve the configured `virtiofsd` binary to an absolute path when possible
+/// so `executable_matches` can verify `/proc/<pid>/exe` rather than falling
+/// back to spoofable `argv[0]`.
+pub(super) fn resolved_virtiofsd_bin(config: &crate::config::Config) -> PathBuf {
+    config
+        .resolved_virtiofsd()
+        .unwrap_or_else(|| config.virtiofsd_bin.clone())
 }
 
 pub(super) fn hegn_binary() -> Result<PathBuf> {

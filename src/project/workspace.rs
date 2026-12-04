@@ -580,9 +580,19 @@ impl<'a> WorkspaceService<'a> {
     }
 
     fn clone_repository(&self, source: &Path, target: &Path) -> Result<()> {
+        let overrides = super::git::filter_config_overrides(source)?;
         let mut command = git(None);
+        super::git::apply_config_overrides(&mut command, &overrides);
         command
-            .args(["clone", "--local", "--"])
+            .args([
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.required=false",
+            ])
+            .args(["clone", "--no-recurse-submodules", "--local", "--"])
             .arg(source)
             .arg(target);
         let output = command.output().with_context(|| {
@@ -614,7 +624,19 @@ impl<'a> WorkspaceService<'a> {
             remove_dir_best_effort(target);
         }
         let mut command = git(None);
-        command.args(["clone", "--"]).arg(source).arg(target);
+        super::git::apply_config_overrides(&mut command, &overrides);
+        command
+            .args([
+                "-c",
+                "filter.lfs.smudge=",
+                "-c",
+                "filter.lfs.process=",
+                "-c",
+                "filter.lfs.required=false",
+            ])
+            .args(["clone", "--no-recurse-submodules", "--"])
+            .arg(source)
+            .arg(target);
         let output = command.output().with_context(|| {
             format!(
                 "failed to run git clone from {} after a cross-device local clone",
@@ -646,6 +668,9 @@ fn git(current_dir: Option<&Path>) -> Command {
     command
         .args(["-c", "core.hooksPath=/dev/null"])
         .args(["-c", "core.fsmonitor=false"])
+        .args(["-c", "core.attributesFile=/dev/null"])
+        .args(["-c", "protocol.ext.allow=never"])
+        .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
@@ -666,15 +691,7 @@ fn run_git(current_dir: Option<&Path>, args: &[&str], what: &str) -> Result<Stri
 }
 
 fn require_git_working_tree(path: &Path) -> Result<()> {
-    let inside = run_git(
-        Some(path),
-        &["rev-parse", "--is-inside-work-tree"],
-        &format!("git rev-parse in {}", path.display()),
-    )?;
-    if inside != "true" {
-        bail!("{} is not a git working tree", path.display());
-    }
-    Ok(())
+    super::git::verified_worktree_root(path)
 }
 
 fn require_head_commit(path: &Path) -> Result<String> {
@@ -725,7 +742,9 @@ fn add_worktree(parent: &Path, target: &Path, name: &str) -> Result<()> {
     fs::create_dir_all(target_dir)
         .with_context(|| format!("failed to create {}", target_dir.display()))?;
 
+    let overrides = super::git::filter_config_overrides(parent)?;
     let mut command = git(Some(parent));
+    super::git::apply_config_overrides(&mut command, &overrides);
     command
         .args(["worktree", "add", "-b", name, "--"])
         .arg(target)
@@ -744,7 +763,9 @@ fn add_worktree(parent: &Path, target: &Path, name: &str) -> Result<()> {
 }
 
 fn git_worktree_remove(parent: &Path, target: &Path, force: bool) -> Result<()> {
+    let overrides = super::git::filter_config_overrides(parent)?;
     let mut command = git(Some(parent));
+    super::git::apply_config_overrides(&mut command, &overrides);
     command.args(["worktree", "remove"]);
     if force {
         command.arg("--force");

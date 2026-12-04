@@ -196,8 +196,7 @@ impl SshTarget {
         args.push("-i".into());
         args.push(self.key.clone().into_os_string());
 
-        let mut known_hosts = OsString::from("UserKnownHostsFile=");
-        known_hosts.push(self.known_hosts.as_os_str());
+        let known_hosts = format_ssh_known_hosts_option(&self.known_hosts);
         let options: [OsString; 16] = [
             "IdentitiesOnly=yes".into(),
             known_hosts,
@@ -248,7 +247,8 @@ impl SshTarget {
         }
     }
 
-    /// Forward only non-empty context so the guest never sees empty variables.
+    /// Forward only non-empty context and scrub inherited `HEGN_*` variables
+    /// from the host environment so stale values never leak into the guest.
     fn apply_env(&self, command: &mut Command) {
         for (name, value) in [
             ("HEGN_VM", &self.env.vm),
@@ -258,6 +258,8 @@ impl SshTarget {
         ] {
             if !value.is_empty() {
                 command.env(name, value);
+            } else {
+                command.env_remove(name);
             }
         }
     }
@@ -315,6 +317,30 @@ pub fn classify_stderr(stderr: &str) -> Option<ClassifiedError> {
     }
 }
 
+/// Format `UserKnownHostsFile=<path>` safely for OpenSSH's `ssh_config`
+/// option parser: escape `%` tokens (`%` -> `%%`) and quote paths containing
+/// whitespace, quote characters or backslashes so OpenSSH cannot split them
+/// into multiple paths or expand tokens.
+fn format_ssh_known_hosts_option(path: &Path) -> OsString {
+    if let Some(text) = path.to_str() {
+        let escaped = text.replace('%', "%%");
+        let needs_quotes = escaped
+            .chars()
+            .any(|c| c.is_whitespace() || c == '"' || c == '\'' || c == '\\');
+        if needs_quotes {
+            // Inside double quotes OpenSSH turns `\"` into a literal quote and
+            // `\\` into a literal backslash; single quotes are literal. Escape
+            // backslashes first so the quote escapes are not doubled again.
+            let quoted = escaped.replace('\\', "\\\\").replace('"', "\\\"");
+            return OsString::from(format!("UserKnownHostsFile=\"{quoted}\""));
+        }
+        return OsString::from(format!("UserKnownHostsFile={escaped}"));
+    }
+    let mut known_hosts = OsString::from("UserKnownHostsFile=");
+    known_hosts.push(path.as_os_str());
+    known_hosts
+}
+
 fn validate_user(user: &str) -> Result<(), SshError> {
     let invalid = user.is_empty()
         || user.starts_with('-')
@@ -360,6 +386,47 @@ mod tests {
             .into_iter()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[test]
+    fn known_hosts_option_quotes_and_escapes_the_path() {
+        let cases = [
+            (
+                "/tmp/hegn/known_hosts",
+                "UserKnownHostsFile=/tmp/hegn/known_hosts",
+            ),
+            (
+                "/tmp/known hosts",
+                "UserKnownHostsFile=\"/tmp/known hosts\"",
+            ),
+            (
+                "/tmp/it's/known_hosts",
+                "UserKnownHostsFile=\"/tmp/it's/known_hosts\"",
+            ),
+            (
+                "/tmp/known\"hosts",
+                "UserKnownHostsFile=\"/tmp/known\\\"hosts\"",
+            ),
+            (
+                "/tmp/known\\hosts",
+                "UserKnownHostsFile=\"/tmp/known\\\\hosts\"",
+            ),
+            (
+                "/tmp/50%/known_hosts",
+                "UserKnownHostsFile=/tmp/50%%/known_hosts",
+            ),
+            (
+                "/tmp/a b\"c\\d%/known_hosts",
+                "UserKnownHostsFile=\"/tmp/a b\\\"c\\\\d%%/known_hosts\"",
+            ),
+        ];
+        for (path, expected) in cases {
+            assert_eq!(
+                format_ssh_known_hosts_option(Path::new(path)),
+                OsString::from(expected),
+                "{path}"
+            );
+        }
     }
 
     #[test]

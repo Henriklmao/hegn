@@ -1,76 +1,107 @@
 # VM images
 
-hegn does not build its own guest image. It uses the **official Cloud Hypervisor
-images**: a Linux kernel and a cloud image of Ubuntu 22.04 (Jammy). Each download
-is checked with a SHA-256 hash before it is used.
-
-- [Where the pins come from](#where-the-pins-come-from)
-- [Commands](#commands)
-- [How downloads are checked](#how-downloads-are-checked)
-- [Automatic pin updates](#automatic-pin-updates)
-- [Guest login](#guest-login)
-
----
-
-## Where the pins come from
-
-The URLs and SHA-256 hashes of the kernel and the cloud image are pinned in
-`src/vm/images/assets.rs`. There is one set per architecture. You can override
-them in `config.toml` (see [Configuration](configuration.md)).
-
----
+hegn does not build a guest image. It downloads the upstream Cloud Hypervisor
+kernel and an Ubuntu 22.04 (Jammy) cloud image, pins each by URL and SHA-256,
+and verifies them before use.
 
 ## Commands
 
 ```bash
-hegn images status          # path, state, size
-hegn images download        # fetch missing images, verify, install atomically
-hegn images download --force
-hegn images verify          # re-hash installed files (exit 1 on mismatch)
+hegn images status          # path, existence and size of each image
+hegn images download        # fetch missing images, verify, install
+hegn images download --force   # replace installed images (after a verified download)
+hegn images verify          # re-hash installed images; exit 1 on mismatch or missing
 ```
 
-`hegn images download` only fetches images that are missing. Existing images are
-replaced only with `--force`. VMs that already have their own rootfs copy
-keep it. See [On-disk layout](projects-and-vms.md#on-disk-layout).
+All four accept `--json`.
 
----
+| Flag | Command | Effect |
+| --- | --- | --- |
+| `--force` | `download` | Replace existing image files. Without it, existing files are kept. |
+| `--allow-unverified` | `download` | Download even without a SHA-256 for the asset. Unsafe; use only when the user asks for custom, unhashed images. |
+
+## Pinned images
+
+Pins live in `src/vm/images/assets.rs`, one set per architecture.
+
+| | x86_64 | aarch64 |
+| --- | --- | --- |
+| Kernel | `vmlinux-x86_64` from `ch-release-v7.2.8-20261009` | `Image-arm64` from `ch-release-v7.2.8-20261009` |
+| Kernel SHA-256 | `edfeb8a8a6c04ff2979e9f1c700feaa29b8f564f952261834ef0b7d2e673a853` | `8f8f3d5a983809f87a4e1e9a13053a3361fda47ef04e09c771a41c5e037cb6c2` |
+| Rootfs | `jammy-server-cloudimg-amd64-custom-20241017-0.qcow2` | `jammy-server-cloudimg-arm64-custom-20220329-0.raw` |
+| Rootfs SHA-256 | `e05cb642d633e20e8e1390be23856744d3867744764bf3000ad0a9c22dd794e8` | `09b0d626d6cef8d0426aa47b8694194eb476e5696ff19d743e3cd4a175d00645` |
+| Rootfs format | qcow2 | raw |
+
+Kernel URLs point to `github.com/cloud-hypervisor/linux` releases. Rootfs URLs
+point to `ch-images.azureedge.net`. Only HTTPS URLs are accepted.
+
+Images are installed in `~/.local/share/hegn/images/`.
+
+### Using other images
+
+The URL, SHA-256 and path of each image can be set in `config.toml`:
+`kernel_url`, `kernel_sha256`, `kernel_image`, `rootfs_url`, `rootfs_sha256`,
+`rootfs_image` and `rootfs_format`. Environment overrides include
+`HEGN_KERNEL_IMAGE`, `HEGN_ROOTFS_IMAGE` and `HEGN_ROOTFS_FORMAT`. See
+[configuration.md](configuration.md).
+
+A custom rootfs must be a cloud-init image with an OpenSSH server, because
+`hegn attach` and `hegn open` connect over SSH.
 
 ## How downloads are checked
 
-- The file is streamed into a temporary file with `0600` permissions.
-- hegn computes the hash while it downloads.
-- The file is renamed into place only after the hash matches.
+- The file is streamed into a private temporary file (mode `0600`) next to the
+  destination. The SHA-256 is computed while it downloads.
+- The file is renamed into place only if the hash matches. A mismatch leaves no
+  usable file behind.
+- Downloads are refused without a configured SHA-256, unless
+  `--allow-unverified` is given.
+- Downloads larger than 4 GiB are refused.
+- Symlinks are never followed or replaced. Existing images are not replaced
+  without `--force`.
 
-If a custom configuration has no SHA-256 value, downloads refuse to run. Use
-`--allow-unverified` only if you really want that.
+`hegn images verify` re-hashes the installed files and reports each one as ok
+or failed.
 
----
+## Shared base and per-VM copies
 
-## Automatic pin updates
+The installed rootfs is a shared base image. On first start, each VM gets its
+own writable copy (a reflink where the filesystem supports it, otherwise a
+full copy). Later `download --force` runs replace only the shared base; existing
+VMs keep their copies.
 
-The `vm-images` GitHub Actions workflow runs every week. It finds the newest
-upstream kernel and cloud image, recalculates the hashes and opens a pull request
-with the new pins. hegn does not publish an image of its own.
+To reset one VM to a fresh copy of the base, run `hegn vm rebuild <vm>`. See
+[projects-and-vms.md](projects-and-vms.md#on-disk-layout) for the directory
+layout.
 
----
+## Updating the pins
+
+The `vm-images` GitHub Actions workflow
+(`.github/workflows/vm-images.yml`) runs every Monday at 04:17 UTC and on manual
+dispatch. It runs `scripts/update_vm_images.py` for both architectures and, if
+the pins changed, opens or updates the pull request `chore/vm-images`. The
+pull request changes only `src/vm/images/assets.rs`. Review it before merging;
+the new pins apply to users in the next release.
 
 ## Guest login
 
-hegn configures two ways into the guest:
+| Setting | Effect |
+| --- | --- |
+| Default user | `root` |
+| `guest_credential_hardening = true` | default user becomes `hegn` |
+| `ssh_user` in `vm.toml` | explicit choice: `root`, `hegn` or `ubuntu` |
 
-- **SSH** is the default for `hegn attach`, `hegn open`, `launch` and
-  `hegn vm shell`. Every VM gets its own Ed25519 client key under
-  `<vms_dir>/<vm>/ssh/` and its own `known_hosts`. cloud-init installs a
-  public-key-only sshd drop-in, authorizes the key for `ssh_user` and
-  regenerates the guest host keys on each run.
-- **The serial console** remains the boot, provisioning and recovery channel
-  (`hegn attach <vm> --serial`). The seed enables serial autologin there.
+Set `ssh_user` with `hegn vm config <vm>`. `ssh_user = "root"` is rejected when
+credential hardening is on.
 
-`ssh_user` defaults to `root`, or `hegn` when
-`guest_credential_hardening = true`. Setting it to `root` together with
-hardening is rejected. Only the chosen account receives the key. Password,
-keyboard-interactive, agent and TCP forwarding are disabled.
+- **SSH** (used by `hegn attach`, `hegn open`, `hegn launch` and
+  `hegn vm shell`): key-only. Each VM has its own Ed25519 key and `known_hosts`
+  in `<vms_dir>/<vm>/ssh/`. Only the selected account receives the key.
+  Password, keyboard-interactive, agent forwarding, TCP forwarding and tunnels
+  are disabled.
+- **Serial console** (`hegn attach --vm <vm> --serial`): recovery path. It logs
+  in automatically as `root`, or as `hegn` when hardening is on, whatever
+  `ssh_user` is set to. With hardening on, `sudo` asks for a password.
 
-The official cloud image already ships OpenSSH server and `ssh-keygen`; custom
-`rootfs_image` builds must include both. The host needs the OpenSSH client
-(`ssh`, `ssh-keygen`); `hegn doctor` checks it.
+The host needs the OpenSSH client (`ssh` and `ssh-keygen`). `hegn doctor`
+checks both.

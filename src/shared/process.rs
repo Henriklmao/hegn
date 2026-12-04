@@ -15,8 +15,13 @@ pub fn process_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
-    // Safety: kill(2) with signal 0 only probes for existence.
-    unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
+    // Safety: kill(2) with signal 0 only probes for existence. `EPERM` means
+    // the process exists but belongs to another user (e.g. root), so it is
+    // still alive.
+    if unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+        return true;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 /// Whether `pid` is alive *and* still runs the expected executable.

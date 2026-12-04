@@ -8,6 +8,12 @@ use ratatui::widgets::Paragraph;
 
 use crate::tui::app::{App, ScrollHit};
 
+mod hints;
+mod modal;
+
+pub(crate) use hints::{Hint, hint_bar};
+pub(crate) use modal::{Chrome, chrome, field, field_hit, hint_line};
+
 use super::text::fit_line;
 use super::theme::{ACCENT, BORDER, TEXT};
 
@@ -133,9 +139,11 @@ pub(crate) fn render_progress_bar(frame: &mut Frame, area: Rect, fraction: Optio
             (width as f64 * fraction.clamp(0.0, 1.0)).round() as usize,
         ),
         None => {
-            // Unknown length: slide a segment across the empty track.
+            // Unknown length: slide a segment across the empty track, keeping
+            // at least one active cell visible on every frame including tick 0.
             let segment = (width / 4).max(1);
-            let offset = (tick as usize / 2) % (width + segment);
+            let cycle = (width + segment).saturating_sub(1).max(1);
+            let offset = ((tick as usize / 2) % cycle) + 1;
             (offset.saturating_sub(segment).min(width), offset.min(width))
         }
     };

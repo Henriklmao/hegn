@@ -7,7 +7,7 @@ use crate::session::relay;
 use crate::vm::hypervisor::{CloudHypervisorClient, VmInfo, VmState};
 
 use super::VmManager;
-use super::process::{ensure_socket, hegn_binary, process_matches};
+use super::process::{ensure_socket, hegn_binary, is_socket, process_matches};
 use super::session::VmReport;
 use super::util::{endpoint_urls, profile_bundle_dir};
 
@@ -39,14 +39,18 @@ impl VmManager {
             .as_ref()
             .map(|session| session.virtiofs_pids.clone())
             .unwrap_or_default();
+        let virtiofsd_bin = self
+            .config
+            .resolved_virtiofsd()
+            .unwrap_or_else(|| self.config.virtiofsd_bin.clone());
         let virtiofs_running = !virtiofs_pids.is_empty()
             && virtiofs_pids
                 .iter()
-                .all(|pid| process_matches(*pid, &self.config.virtiofsd_bin));
+                .all(|pid| process_matches(*pid, &virtiofsd_bin));
         let profile_virtiofs_running = session
             .as_ref()
             .filter(|s| s.profile_virtiofs_pid != 0)
-            .map(|s| process_matches(s.profile_virtiofs_pid, &self.config.virtiofsd_bin))
+            .map(|s| process_matches(s.profile_virtiofs_pid, &virtiofsd_bin))
             .unwrap_or(false);
         let hegn = hegn_binary().ok();
         let relay_running = session
@@ -57,7 +61,7 @@ impl VmManager {
                     .is_some_and(|binary| relay::process_matches_relay(s.relay_pid, binary))
             })
             .unwrap_or(false);
-        let api_socket_exists = paths.api_socket.exists();
+        let api_socket_exists = is_socket(&paths.api_socket);
         let mut state = if api_socket_exists {
             "unknown"
         } else {
@@ -67,10 +71,7 @@ impl VmManager {
         let mut note = None;
 
         if api_socket_exists {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            match runtime.block_on(CloudHypervisorClient::new(&paths.api_socket).info()) {
+            match CloudHypervisorClient::new(&paths.api_socket).info_blocking() {
                 Ok(info) => {
                     state = match info.state {
                         VmState::Running => "running",
@@ -89,7 +90,7 @@ impl VmManager {
             state = "stopped".into();
             note = Some("session metadata exists but the API socket is gone".into());
         }
-        if self.unreadable_session() {
+        if session.is_none() && paths.session.exists() {
             state = "failed".into();
             note = Some(
                 "session metadata is unreadable or from an older hegn version; \
@@ -170,20 +171,13 @@ impl VmManager {
     /// Is the VM running or paused and answering the API?
     pub fn running(&self) -> bool {
         let paths = self.paths();
-        let runtime = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(runtime) => runtime,
-            Err(_) => return false,
-        };
-        runtime.block_on(async {
-            CloudHypervisorClient::new(&paths.api_socket)
-                .info()
-                .await
-                .map(|info| info.state.is_alive())
-                .unwrap_or(false)
-        })
+        if !is_socket(&paths.api_socket) {
+            return false;
+        }
+        CloudHypervisorClient::new(&paths.api_socket)
+            .info_blocking()
+            .map(|info| info.state.is_alive())
+            .unwrap_or(false)
     }
 }
 

@@ -45,6 +45,8 @@ pub(crate) struct MemberView {
 struct VmDetail {
     #[serde(flatten)]
     summary: crate::vm::VmSummary,
+    /// Named toolchain configs layered on top of the harness profile.
+    profiles: Vec<String>,
     /// Project membership list. Named `projects` because `VmSummary` already
     /// has a numeric `members` count.
     projects: Vec<MemberView>,
@@ -63,6 +65,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             vcpus,
             memory,
             packages,
+            profiles,
         } => {
             let store = VmStore::new(&config);
             if store.dir(&name)?.exists() {
@@ -87,7 +90,13 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                     vm.extra_packages.push(package);
                 }
             }
+            for profile in profiles {
+                vm.profiles.push(profile);
+            }
             vm.validate()?;
+            // Resolve the config list once so an unknown slug fails before the
+            // VM directory exists, with the available configs in the error.
+            crate::agent::profile::ProfileStore::new(&config).resolve(&vm)?;
             store.save(&vm)?;
             let path = store.config_path(&vm.name)?;
             if json {
@@ -97,6 +106,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                         "vm": vm.name,
                         "config": path,
                         "harness": vm.harness,
+                        "profiles": vm.profiles,
                         "vcpus": vm.vcpus,
                         "memory_mib": vm.memory_mib,
                         "extra_packages": vm.extra_packages,
@@ -107,10 +117,71 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                 println!("  config   {}", path.display());
                 println!("  harness  {}", vm.harness.label());
                 println!("  resources {} vCPU · {} MiB", vm.vcpus, vm.memory_mib);
+                if !vm.profiles.is_empty() {
+                    println!("  configs  {}", vm.profiles.join(", "));
+                }
                 if !vm.extra_packages.is_empty() {
                     println!("  packages {}", vm.extra_packages.join(", "));
                 }
                 println!("Next: hegn project assign <project> --vm {}", vm.name);
+            }
+            Ok(0)
+        }
+        VmCommands::Profiles => {
+            let store = crate::agent::profile::ProfileStore::new(&config);
+            let (entries, ignored) = store.list_configs_with_warnings()?;
+            let vms = registry.list().unwrap_or_default();
+            let used_by = |slug: &str| -> Vec<String> {
+                vms.iter()
+                    .filter(|vm| vm.profiles.iter().any(|used| used == slug))
+                    .map(|vm| vm.name.clone())
+                    .collect()
+            };
+            if json {
+                let rows: Vec<_> = entries
+                    .iter()
+                    .map(|entry| {
+                        serde_json::json!({
+                            "slug": entry.slug,
+                            "label": entry.label,
+                            "description": entry.description,
+                            "builtin": entry.builtin,
+                            "user_file": entry.user_file,
+                            "path": entry.path,
+                            "used_by": used_by(&entry.slug),
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "configs": rows,
+                        "invalid": ignored,
+                    }))?
+                );
+            } else {
+                println!(
+                    "{:<16} {:<8} {:<6} {:<24} PATH",
+                    "CONFIG", "KIND", "FILE", "USED BY"
+                );
+                for entry in &entries {
+                    let used = used_by(&entry.slug);
+                    println!(
+                        "{:<16} {:<8} {:<6} {:<24} {}",
+                        entry.slug,
+                        if entry.builtin { "builtin" } else { "user" },
+                        if entry.user_file { "yes" } else { "no" },
+                        if used.is_empty() {
+                            "-".to_string()
+                        } else {
+                            used.join(", ")
+                        },
+                        entry.path.display()
+                    );
+                }
+                for warning in &ignored {
+                    eprintln!("warning: {warning}");
+                }
             }
             Ok(0)
         }
@@ -119,6 +190,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let summary = registry.summary(vm.clone());
             let members = member_views(&config, &vm)?;
             let detail = VmDetail {
+                profiles: vm.profiles.clone(),
                 summary,
                 projects: members,
             };
@@ -128,6 +200,9 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                 println!("vm           {}", detail.summary.name);
                 println!("state        {}", detail.summary.state);
                 println!("harness      {}", detail.summary.harness.label());
+                if !detail.profiles.is_empty() {
+                    println!("configs      {}", detail.profiles.join(", "));
+                }
                 println!(
                     "resources    {} vCPU · {} MiB",
                     detail.summary.vcpus, detail.summary.memory_mib
@@ -266,8 +341,8 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             registry.store().save(&vm)?;
             if registry.manager(vm.clone())?.is_running() {
                 eprintln!(
-                    "warning: VM '{}' is running; run `hegn vm apply {}` before /workspace moves \
-                     to '{}'",
+                    "warning: VM '{}' is running; run `hegn vm apply {}` before the primary \
+                     member moves to '{}'",
                     vm.name, vm.name, entry.name
                 );
             }
@@ -325,7 +400,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let guest_path = guest_path_for(&config, &vm, &target)?;
             let spec = launch::resolve(&config, vm.harness, Some(launch::HARNESS), None)?;
             let manager = registry.manager(vm.clone())?;
-            let plan = ProvisionPlan::new(vm.harness, &vm.extra_packages).ok();
+            let plan = ProvisionPlan::for_vm(&config, &vm).ok();
             let started = !manager.is_running();
             let report = if started {
                 Some(manager.start()?)
@@ -661,16 +736,47 @@ pub(crate) fn prompt_yes(json: bool, question: &str) -> Result<bool> {
 /// The launch API has no dedicated cwd field yet: the typed command is the
 /// only channel the serial console offers. This helper keeps that wiring in one
 /// place instead of teaching each caller the shell quoting.
+///
+/// A project mount can be gone while the VM keeps running, and the serial
+/// console is also the recovery channel. The `cd` therefore never aborts the
+/// line: on failure it prints one `hegn:` warning to stderr and the command
+/// still runs from the current directory.
 pub(crate) fn guest_cwd_command(guest_path: &str, command: Option<&str>) -> String {
-    let quoted = shell_quote(guest_path);
+    let cd = guarded_guest_cd(guest_path);
     match command.map(str::trim).filter(|command| !command.is_empty()) {
-        Some(command) => format!("cd {quoted} && {command}"),
-        None => format!("cd {quoted}"),
+        Some(command) => format!("{cd}; {command}"),
+        None => cd,
     }
+}
+
+/// `cd` into `guest_path` that warns to stderr instead of failing the line.
+fn guarded_guest_cd(guest_path: &str) -> String {
+    format!(
+        "cd {} 2>/dev/null || {{ printf '%s\\n' {} >&2; }}",
+        shell_quote(guest_path),
+        shell_quote(&guest_path_unavailable(guest_path))
+    )
+}
+
+/// The one-line stderr message [`guarded_guest_cd`] prints.
+fn guest_path_unavailable(guest_path: &str) -> String {
+    format!("hegn: {guest_path} is not available")
+}
+
+/// Warning line for an SSH attach that has no project member to enter.
+pub(crate) fn no_primary_member_warning(vm: &str) -> String {
+    format!("hegn: {vm} has no primary member; starting in $HOME")
 }
 
 /// How long `hegn open`/`hegn vm shell` wait for a booted guest to accept SSH.
 pub(crate) const SSH_READY_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Directory a serial console starts in.
+///
+/// The guest login snippet enters the primary member, which is a project view
+/// meant for SSH logins. A serial console is the boot and recovery channel, so
+/// `attach --serial` types an explicit `cd` to the filesystem root here.
+pub(crate) const SERIAL_CONSOLE_CWD: &str = "/";
 
 /// Transport chosen by the `--serial` flag. SSH is the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,7 +880,7 @@ fn missing_ssh_fields(vm: &str) -> String {
 }
 
 fn ssh_record_hint(vm: &str) -> String {
-    format!("run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach {vm} --serial'")
+    format!("run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach --vm {vm} --serial'")
 }
 
 /// Guest session context forwarded over SSH.
@@ -840,8 +946,9 @@ pub(crate) fn ssh_target(
 /// The remote command for an SSH session, anchored in the guest project path.
 ///
 /// With a project path and no command the remote shell is replaced by an
-/// interactive login shell that starts in that directory. Without a path the
-/// raw command is passed through unchanged.
+/// interactive login shell that starts in that directory. A missing mount must
+/// not kill the session, so the guarded `cd` warns and the `exec` still runs.
+/// Without a path the raw command is passed through unchanged.
 pub(crate) fn ssh_session_command(
     guest_path: Option<&str>,
     command: Option<&str>,
@@ -850,8 +957,8 @@ pub(crate) fn ssh_session_command(
     match (guest_path, command) {
         (Some(path), Some(command)) => Some(guest_cwd_command(path, Some(command))),
         (Some(path), None) => Some(format!(
-            "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
-            shell_quote(path)
+            "{}; exec \"${{SHELL:-/bin/sh}}\" -l",
+            guarded_guest_cd(path)
         )),
         (None, Some(command)) => Some(command.to_string()),
         (None, None) => None,
@@ -882,7 +989,7 @@ pub(crate) fn ssh_failure_context(
 pub(crate) fn ssh_ready_context(vm: &str, result: std::result::Result<(), SshError>) -> Result<()> {
     result.with_context(|| {
         format!(
-            "VM '{vm}' is running, but SSH is not ready. Try 'hegn attach {vm} --serial', or run \
+            "VM '{vm}' is running, but SSH is not ready. Try 'hegn attach --vm {vm} --serial', or run \
              'hegn vm apply {vm}' and restart the VM."
         )
     })
@@ -984,15 +1091,81 @@ mod tests {
     fn guest_cwd_command_quotes_paths_and_keeps_the_command_verbatim() {
         assert_eq!(
             guest_cwd_command("/projects/demo", Some("opencode")),
-            "cd /projects/demo && opencode"
+            "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' >&2; }; \
+             opencode"
         );
         assert_eq!(
             guest_cwd_command("/projects/demo", Some("  ")),
-            "cd /projects/demo"
+            "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' >&2; }"
         );
         assert_eq!(
             guest_cwd_command("/projects/a b", Some("printf '%s' \"x\"")),
-            "cd '/projects/a b' && printf '%s' \"x\""
+            "cd '/projects/a b' 2>/dev/null || { printf '%s\\n' 'hegn: /projects/a b is not available' >&2; }; \
+             printf '%s' \"x\""
+        );
+    }
+
+    #[test]
+    fn guest_cwd_command_warns_and_runs_from_the_current_directory_when_the_cd_fails() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone");
+        let command = guest_cwd_command(&missing.display().to_string(), Some("pwd -P"));
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            format!("hegn: {} is not available", missing.display())
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            dir.path().canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    #[test]
+    fn guest_cwd_command_enters_the_mount_when_the_cd_succeeds() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let command = guest_cwd_command(&project.display().to_string(), Some("pwd -P"));
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{command}");
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim_end(),
+            project.canonicalize().unwrap().display().to_string()
+        );
+    }
+
+    #[test]
+    fn no_primary_member_warning_names_the_home_fallback() {
+        assert_eq!(
+            no_primary_member_warning("rust"),
+            "hegn: rust has no primary member; starting in $HOME"
         );
     }
 
@@ -1241,14 +1414,14 @@ mod tests {
         let err = endpoint_error(&record, &vm, &config);
         assert!(err.contains("control slot 0"), "{err}");
         assert!(err.contains("10.214.0.2"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
 
         record.guest_ip = Some(std::net::Ipv4Addr::new(10, 214, 0, 2));
         record.ssh_user = Some("ubuntu".into());
         let err = endpoint_error(&record, &vm, &config);
         assert!(err.contains("selects 'root'"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
 
         record.ssh_user = Some("nobody".into());
@@ -1268,7 +1441,7 @@ mod tests {
         record.ssh_user = Some("root".into());
         let err = endpoint_error(&record, &vm_without_slot, &config);
         assert!(err.contains("network_index is unset"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
     }
 
@@ -1286,17 +1459,75 @@ mod tests {
     fn ssh_session_command_anchors_the_guest_path_and_quotes_it() {
         assert_eq!(
             ssh_session_command(Some("/projects/a b"), Some("opencode")),
-            Some("cd '/projects/a b' && opencode".into())
+            Some(
+                "cd '/projects/a b' 2>/dev/null || { printf '%s\\n' 'hegn: /projects/a b is not available' \
+                 >&2; }; opencode"
+                    .into()
+            )
         );
         assert_eq!(
             ssh_session_command(Some("/projects/demo"), Some("  ")),
-            Some("cd /projects/demo && exec \"${SHELL:-/bin/sh}\" -l".into())
+            Some(
+                "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' \
+                 >&2; }; exec \"${SHELL:-/bin/sh}\" -l"
+                    .into()
+            )
         );
         assert_eq!(
             ssh_session_command(None, Some("opencode")),
             Some("opencode".into())
         );
         assert_eq!(ssh_session_command(None, None), None);
+    }
+
+    #[test]
+    fn ssh_session_command_starts_the_shell_when_the_cd_fails() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone");
+        let command = ssh_session_command(Some(&missing.display().to_string()), None).unwrap();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .env("SHELL", "/bin/true")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "{command}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr).trim_end(),
+            format!("hegn: {} is not available", missing.display())
+        );
+    }
+
+    #[test]
+    fn ssh_session_command_does_not_warn_when_the_mount_exists() {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        let command = ssh_session_command(Some(&project.display().to_string()), None).unwrap();
+        let output = Command::new("sh")
+            .arg("-c")
+            .arg(&command)
+            .env("SHELL", "/bin/true")
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{command}");
+        assert!(
+            output.stderr.is_empty(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
@@ -1365,7 +1596,7 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("SSH is not ready"), "{err}");
-        assert!(err.contains("hegn attach rust --serial"), "{err}");
+        assert!(err.contains("hegn attach --vm rust --serial"), "{err}");
         assert!(err.contains("hegn vm apply rust"), "{err}");
     }
 }

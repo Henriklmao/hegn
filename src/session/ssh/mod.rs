@@ -67,7 +67,7 @@ pub enum SshError {
 
     #[error(
         "VM '{vm}': ssh to {user}@{host} was refused. The VM may have been started before SSH \
-         support, or sshd is not ready. Try 'hegn attach {vm} --serial', or 'hegn vm apply {vm}' \
+         support, or sshd is not ready. Try 'hegn attach --vm {vm} --serial', or 'hegn vm apply {vm}' \
          and restart the VM."
     )]
     ConnectionRefused {
@@ -116,7 +116,7 @@ pub enum SshError {
     },
 
     #[error(
-        "VM '{vm}': ssh to {user}@{host} failed after connecting. Try 'hegn attach {vm} --serial', \
+        "VM '{vm}': ssh to {user}@{host} failed after connecting. Try 'hegn attach --vm {vm} --serial', \
          or run 'hegn vm apply {vm}' and restart the VM."
     )]
     TransportAfterConnect {

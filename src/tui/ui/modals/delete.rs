@@ -9,8 +9,8 @@ use ratatui::widgets::Paragraph;
 use crate::tui::app::{ActionId, App, DeleteProjectModal, DeleteVmModal, DeleteVmStage};
 
 use super::super::ModalHits;
-use super::super::screens::footer::FooterDef;
 use super::super::theme::{RED, YELLOW, centered};
+use super::super::widgets::Hint;
 use super::message::render_message;
 
 pub(crate) fn render_delete_vm(
@@ -19,29 +19,32 @@ pub(crate) fn render_delete_vm(
     modal: &DeleteVmModal,
     area: Rect,
 ) -> ModalHits {
-    let (body, color, buttons): (String, Color, &[FooterDef]) = match modal.stage {
-        DeleteVmStage::Confirm => (
-            format!(
-                "Delete VM '{}'?\n\nHarness: {}\nMembers: {}\n\nThe VM is stopped first. \
-                 External projects are unassigned, never deleted.",
-                modal.vm.name,
-                modal.vm.harness.label(),
-                modal.members
-            ),
-            YELLOW,
-            &[
-                FooterDef {
-                    key: "y",
-                    label: "Continue",
-                    action: ActionId::Confirm,
-                },
-                FooterDef {
-                    key: "n",
-                    label: "Cancel",
-                    action: ActionId::Cancel,
-                },
-            ],
-        ),
+    let (body, color, buttons): (String, Color, &[Hint<'_>]) = match modal.stage {
+        DeleteVmStage::Confirm => {
+            let detach = match modal.members {
+                0 => "No projects are assigned to it.".to_string(),
+                1 => "Its assigned project is detached in this step; files are never deleted."
+                    .to_string(),
+                members => format!(
+                    "All {members} assigned projects are detached in this step; files are never deleted."
+                ),
+            };
+            (
+                format!(
+                    "Delete VM '{}'?\n\nHarness: {}\nMembers: {}\n\n{}\n\
+                     The VM is stopped first.",
+                    modal.vm.name,
+                    modal.vm.harness.label(),
+                    modal.members,
+                    detach
+                ),
+                YELLOW,
+                &[
+                    Hint::new("y", "Continue", ActionId::Confirm, "hegn --help"),
+                    Hint::new("n", "Cancel", ActionId::Cancel, "hegn --help"),
+                ],
+            )
+        }
         DeleteVmStage::Files => (
             format!(
                 "Also delete the VM directory and its managed workspaces?\n\n{}\n\n\
@@ -51,21 +54,9 @@ pub(crate) fn render_delete_vm(
             ),
             RED,
             &[
-                FooterDef {
-                    key: "y",
-                    label: "Delete files",
-                    action: ActionId::Confirm,
-                },
-                FooterDef {
-                    key: "n",
-                    label: "Keep files",
-                    action: ActionId::KeepFiles,
-                },
-                FooterDef {
-                    key: "Esc",
-                    label: "Cancel",
-                    action: ActionId::Cancel,
-                },
+                Hint::new("y", "Delete files", ActionId::Confirm, "hegn --help"),
+                Hint::new("n", "Keep files", ActionId::KeepFiles, "hegn --help"),
+                Hint::new("Esc", "Cancel", ActionId::Cancel, "hegn --help"),
             ],
         ),
     };
@@ -156,21 +147,14 @@ pub(crate) fn render_delete_project(
         color,
         modal.scroll,
         &[
-            FooterDef {
-                key: "y",
-                label: "Remove, keep files",
-                action: ActionId::Confirm,
-            },
-            FooterDef {
-                key: "f",
-                label: "Delete files",
-                action: ActionId::DeleteProjectFiles,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Cancel,
-            },
+            Hint::new("y", "Remove, keep files", ActionId::Confirm, "hegn --help"),
+            Hint::new(
+                "f",
+                "Delete files",
+                ActionId::DeleteProjectFiles,
+                "hegn --help",
+            ),
+            Hint::new("Esc", "Cancel", ActionId::Cancel, "hegn --help"),
         ],
     );
     ModalHits {
@@ -259,9 +243,10 @@ mod tests {
         assert!(text.contains("delete VM"), "{text}");
         assert!(text.contains("Delete VM 'build'"), "{text}");
         assert!(
-            text.contains("External projects are unassigned, never deleted"),
+            text.contains("All 2 assigned projects are detached in this step"),
             "{text}"
         );
+        assert!(text.contains("files are never deleted"), "{text}");
         assert!(text.contains("<y> Continue"), "{text}");
         assert!(text.contains("<n> Cancel"), "{text}");
         assert!(

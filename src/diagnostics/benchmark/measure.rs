@@ -8,7 +8,7 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
-use crate::config::{Config, Harness};
+use crate::config::Config;
 use crate::project;
 use crate::vm::registry::{VmRegistry, same_project};
 
@@ -18,7 +18,7 @@ use super::report::{
     human_bytes, print_report,
 };
 use super::usage::{
-    Usage, cmdline_contains, matches_binary, process_alive, process_tree_usage, usage_excluding,
+    ProcessTree, Usage, cmdline_contains, matches_binary, process_alive, usage_excluding,
 };
 use super::{MIB, TEMP_PREFIX};
 
@@ -143,7 +143,7 @@ fn measure_project(config: &Config, project: &str, json: bool) -> Result<i32> {
     report.started = true;
     report.notes.push(format!(
         "VM '{}' started; measured right after the VMM socket came up, so guest RSS \
-         grows while the guest boots (attach with `hegn attach {}`, stop it with \
+         grows while the guest boots (attach with `hegn attach --vm {}`, stop it with \
          `hegn vm stop {}`)",
         vm.name, vm.name, vm.name
     ));
@@ -162,9 +162,10 @@ fn measure_temporary(config: &Config, json: bool) -> Result<i32> {
         template.as_deref(),
         config.harness,
     )?;
+    let benchmark_vm = crate::vm::config::VmConfig::from_config(config, &name, None);
     let meta = project::ProjectMeta {
         harness: Some(config.harness),
-        packages: packages_for(config.harness),
+        packages: packages_for(config, &benchmark_vm),
         template: template.map(|path| path.display().to_string()),
         ..project::ProjectMeta::default()
     };
@@ -255,8 +256,16 @@ fn measure_temporary(config: &Config, json: bool) -> Result<i32> {
     }
 }
 
-fn packages_for(harness: Harness) -> Vec<String> {
-    harness.packages().iter().map(|p| p.to_string()).collect()
+fn packages_for(config: &Config, vm: &crate::vm::config::VmConfig) -> Vec<String> {
+    crate::agent::provision::ProvisionPlan::for_vm(config, vm)
+        .map(|plan| plan.packages)
+        .unwrap_or_else(|_| {
+            vm.harness
+                .packages()
+                .iter()
+                .map(|p| p.to_string())
+                .collect()
+        })
 }
 
 /// Build the report for every running VM without printing anything.
@@ -410,6 +419,8 @@ fn session_costs(
     keep: impl Fn(&SessionFile, &Path) -> bool,
 ) -> Vec<SessionCost> {
     let mut costs = Vec::new();
+    let mut tree: Option<ProcessTree> = None;
+    let vm_bin = config.vm_binary();
     for path in session_candidates(config) {
         let raw = match fs::read_to_string(&path) {
             Ok(raw) => raw,
@@ -426,7 +437,7 @@ fn session_costs(
             }
         };
         let alive = process_alive(session.vm_pid)
-            && matches_binary(session.vm_pid, &config.vm_binary(), "cloud-hypervisor");
+            && matches_binary(session.vm_pid, &vm_bin, "cloud-hypervisor");
         if !alive {
             if keep(&session, &path) {
                 notes.push(format!(
@@ -440,8 +451,11 @@ fn session_costs(
         if !keep(&session, &path) {
             continue;
         }
+        let tree = tree.get_or_insert_with(ProcessTree::snapshot);
         let (vcpus, memory_mib) = vm_limits(&path, config);
-        costs.push(build_session(&session, config, vcpus, memory_mib, notes));
+        costs.push(build_session(
+            &session, config, tree, vcpus, memory_mib, notes,
+        ));
     }
     costs
 }
@@ -450,6 +464,7 @@ fn session_costs(
 fn build_session(
     session: &SessionFile,
     config: &Config,
+    tree: &ProcessTree,
     vcpus: u8,
     memory_mib: u32,
     notes: &mut Vec<String>,
@@ -479,7 +494,7 @@ fn build_session(
             ));
             continue;
         }
-        match process_tree_usage(pid) {
+        match tree.usage(pid) {
             Some((rss_bytes, virtual_bytes)) => processes.push(ProcessCost {
                 role: role.to_string(),
                 pid,
@@ -505,7 +520,7 @@ fn build_session(
             ));
             continue;
         }
-        match process_tree_usage(pid) {
+        match tree.usage(pid) {
             Some((rss_bytes, virtual_bytes)) => processes.push(ProcessCost {
                 role,
                 pid,
@@ -1025,7 +1040,8 @@ mod tests {
         };
 
         let mut notes = Vec::new();
-        let cost = build_session(&session, &config, 4, 512, &mut notes);
+        let tree = ProcessTree::snapshot();
+        let cost = build_session(&session, &config, &tree, 4, 512, &mut notes);
         assert_eq!(cost.vm, "demo");
         assert_eq!(cost.uptime_secs, Some(0), "future timestamps clamp to zero");
         assert_eq!(cost.guest_memory_bytes, 512 * MIB);

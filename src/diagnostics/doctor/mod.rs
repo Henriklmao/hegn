@@ -48,18 +48,16 @@ impl DoctorReport {
 /// handful of version commands.
 pub fn run(config: &Config) -> DoctorReport {
     let permissions = permissions::audit(config);
-    let checks = checks::host_checks(config, &permissions);
+    let assets = images::status(config);
+    let guard_ready = crate::network::guard_ready(config);
+    let checks = checks::host_checks(config, &permissions, guard_ready);
 
     let ok = checks.iter().all(|check| !check.required || check.ok);
     DoctorReport {
         ok,
         checks,
-        assets: images::status(config),
-        setup: setup::setup_actions_with(
-            config,
-            crate::network::guard_ready(config),
-            permissions.ok(),
-        ),
+        setup: setup::setup_actions_with(config, &assets, guard_ready, permissions.ok()),
+        assets,
     }
 }
 

@@ -8,7 +8,7 @@
 
 use std::fs;
 use std::os::unix::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
@@ -17,37 +17,41 @@ use super::open_rw;
 
 const QCOW2_MAGIC: u32 = 0x5146_49fb;
 const HEADER_BYTES: usize = 104;
+const INCOMPAT_DIRTY: u64 = 1 << 0;
 const INCOMPAT_CORRUPT: u64 = 1 << 1;
 const INCOMPAT_EXTERNAL_DATA: u64 = 1 << 2;
 const INCOMPAT_COMPRESSION_TYPE: u64 = 1 << 3;
 
-/// Absolute locations checked before falling back to `PATH`.
-const QEMU_IMG_CANDIDATES: [&str; 3] = [
-    "/usr/bin/qemu-img",
-    "/usr/local/bin/qemu-img",
-    "/usr/sbin/qemu-img",
-];
-
-/// Resolve `qemu-img` without trusting `PATH`.
-///
-/// An attacker-controlled `PATH` could run an arbitrary binary with hegn's
-/// privileges. Prefer the known system locations and only fall back to the
-/// bare name when none of them exists.
-fn qemu_img_binary() -> PathBuf {
-    QEMU_IMG_CANDIDATES
-        .iter()
-        .map(PathBuf::from)
-        .find(|candidate| candidate.is_file())
-        .unwrap_or_else(|| PathBuf::from("qemu-img"))
+/// Typed error so `grow()` only falls back to `qemu-img` for valid qcow2
+/// features that the narrow in-process resizer does not handle—never for
+/// corrupt, non-qcow2, or I/O errors.
+pub(super) enum GrowError {
+    Unsupported(anyhow::Error),
+    Fatal(anyhow::Error),
 }
 
-pub(super) fn qemu_img_resize(path: &Path, target: u64) -> Result<bool> {
-    let output = Command::new(qemu_img_binary())
-        .arg("resize")
+/// Resize with `qemu-img`, using `binary` when the caller already resolved it.
+///
+/// `None` resolves `qemu-img` through `PATH` and the common install locations
+/// via the shared tool resolver. Every candidate is validated as a real file;
+/// the resolved path is never a bare name.
+pub(super) fn qemu_img_resize(path: &Path, target: u64, binary: Option<&Path>) -> Result<bool> {
+    let resolved;
+    let binary = match binary {
+        Some(binary) => binary,
+        None => {
+            resolved = crate::config::resolve_qemu_img().context(
+                "qemu-img is not installed on PATH or in /usr/bin, /usr/local/bin, or /usr/sbin",
+            )?;
+            &resolved
+        }
+    };
+    let output = Command::new(binary)
+        .args(["resize", "-f", "qcow2", "--"])
         .arg(path)
         .arg(target.to_string())
         .output()
-        .context("qemu-img is not installed")?;
+        .context("failed to execute qemu-img")?;
     if !output.status.success() {
         bail!(
             "qemu-img resize failed: {}",
@@ -96,12 +100,8 @@ fn be_u64(buf: &[u8], offset: usize) -> u64 {
 
 fn read_header(file: &fs::File) -> Result<Header> {
     let mut buf = [0u8; HEADER_BYTES];
-    let read = file
-        .read_at(&mut buf, 0)
-        .context("failed to read the qcow2 header")?;
-    if read < 72 {
-        bail!("not a qcow2 image ({read} bytes)");
-    }
+    file.read_exact_at(&mut buf[..72], 0)
+        .context("not a qcow2 image (truncated header)")?;
     let magic = be_u32(&buf, 0);
     if magic != QCOW2_MAGIC {
         bail!("not a qcow2 image (magic 0x{magic:08x})");
@@ -110,11 +110,16 @@ fn read_header(file: &fs::File) -> Result<Header> {
     if !matches!(version, 2 | 3) {
         bail!("unsupported qcow2 version {version}");
     }
+    if version >= 3 {
+        file.read_exact_at(&mut buf[72..HEADER_BYTES], 72)
+            .context("truncated qcow2 v3 header")?;
+    }
     let header_length = if version >= 3 { be_u32(&buf, 100) } else { 72 };
     if !(72..=(1 << 20)).contains(&header_length) {
         bail!("unsupported qcow2 header length {header_length}");
     }
     let refcount_order = if version >= 3 { be_u32(&buf, 96) } else { 4 };
+    let incompatible_features = if version >= 3 { be_u64(&buf, 72) } else { 0 };
     Ok(Header {
         cluster_bits: be_u32(&buf, 20),
         size: be_u64(&buf, 24),
@@ -124,86 +129,156 @@ fn read_header(file: &fs::File) -> Result<Header> {
         refcount_table_offset: be_u64(&buf, 48),
         refcount_table_clusters: be_u32(&buf, 56),
         nb_snapshots: be_u32(&buf, 60),
-        incompatible_features: be_u64(&buf, 72),
+        incompatible_features,
         refcount_order,
         backing_file_offset: be_u64(&buf, 8),
     })
 }
 
-pub(super) fn grow_qcow2(path: &Path, target: u64) -> Result<bool> {
-    let file = open_rw(path)?;
-    let header = read_header(&file)?;
-    if header.backing_file_offset != 0 {
-        bail!("qcow2 images with a backing file are not resized in-process");
-    }
-    if header.crypt_method != 0 {
-        bail!("encrypted qcow2 images are not resized in-process");
-    }
-    if header.nb_snapshots != 0 {
-        bail!("qcow2 images with internal snapshots are not resized in-process");
-    }
+pub(super) fn grow_qcow2(path: &Path, target: u64) -> std::result::Result<bool, GrowError> {
+    let file = open_rw(path).map_err(GrowError::Fatal)?;
+    let header = read_header(&file).map_err(GrowError::Fatal)?;
+    let file_len = file
+        .metadata()
+        .context("failed to stat qcow2 image")
+        .map_err(GrowError::Fatal)?
+        .len();
     let incompatible = header.incompatible_features;
     // Cloud Hypervisor leaves the dirty flag set after a VM stops. The image is
-    // still writable and boots normally, so only a corrupt image is rejected.
+    // still writable and boots normally, so only corrupt or unknown features
+    // are rejected.
     if incompatible & INCOMPAT_CORRUPT != 0 {
-        bail!("qcow2 image is corrupt; refusing to resize it");
+        return Err(GrowError::Fatal(anyhow::anyhow!(
+            "qcow2 image is corrupt; refusing to resize it"
+        )));
+    }
+    if header.backing_file_offset != 0 {
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "qcow2 images with a backing file are not resized in-process"
+        )));
+    }
+    if header.crypt_method != 0 {
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "encrypted qcow2 images are not resized in-process"
+        )));
+    }
+    if header.nb_snapshots != 0 {
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "qcow2 images with internal snapshots are not resized in-process"
+        )));
     }
     if incompatible & INCOMPAT_EXTERNAL_DATA != 0 {
-        bail!("qcow2 images with external data files are not resized in-process");
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "qcow2 images with external data files are not resized in-process"
+        )));
     }
     if incompatible & INCOMPAT_COMPRESSION_TYPE != 0 {
-        bail!("qcow2 images with extended compression metadata are not resized in-process");
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "qcow2 images with extended compression metadata are not resized in-process"
+        )));
+    }
+    if incompatible & !INCOMPAT_DIRTY != 0 {
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "qcow2 image uses unsupported incompatible feature bits (0x{incompatible:x})"
+        )));
     }
     if !(9..=21).contains(&header.cluster_bits) {
-        bail!("invalid qcow2 cluster size (2^{})", header.cluster_bits);
+        return Err(GrowError::Fatal(anyhow::anyhow!(
+            "invalid qcow2 cluster size (2^{})",
+            header.cluster_bits
+        )));
     }
     let cluster_size = 1u64 << header.cluster_bits;
     if target <= header.size {
         return Ok(false);
     }
     if header.l1_size == 0 || header.l1_size as u64 > (1 << 24) {
-        bail!("unreasonable qcow2 L1 table size {}", header.l1_size);
+        return Err(GrowError::Fatal(anyhow::anyhow!(
+            "unreasonable qcow2 L1 table size {}",
+            header.l1_size
+        )));
     }
     let target = target
         .checked_add(cluster_size - 1)
         .map(|size| size & !(cluster_size - 1))
-        .context("rootfs size overflow")?;
+        .context("rootfs size overflow")
+        .map_err(GrowError::Fatal)?;
     let l2_entries = cluster_size / 8;
     let l2_coverage = l2_entries
         .checked_mul(cluster_size)
-        .context("qcow2 coverage overflow")?;
+        .context("qcow2 coverage overflow")
+        .map_err(GrowError::Fatal)?;
     let new_l1_size = target.div_ceil(l2_coverage);
     if new_l1_size > u32::MAX as u64 {
-        bail!("requested qcow2 size is too large");
+        return Err(GrowError::Fatal(anyhow::anyhow!(
+            "requested qcow2 size is too large"
+        )));
     }
 
     if new_l1_size <= header.l1_size as u64 {
         // The existing L1 table already covers the new space; only the header
         // size needs to change.
         file.write_all_at(&target.to_be_bytes(), 24)
-            .context("failed to update the qcow2 size")?;
+            .context("failed to update the qcow2 size")
+            .map_err(GrowError::Fatal)?;
         file.sync_all()
-            .with_context(|| format!("failed to sync {}", path.display()))?;
+            .with_context(|| format!("failed to sync {}", path.display()))
+            .map_err(GrowError::Fatal)?;
         return Ok(true);
     }
 
-    if new_l1_size * 8 > cluster_size {
-        bail!("new qcow2 L1 table does not fit in one cluster");
+    if new_l1_size.saturating_mul(8) > cluster_size {
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "new qcow2 L1 table does not fit in one cluster"
+        )));
     }
-    let (new_l1_cluster, refcount_entry_bytes) = allocate_l1_cluster(&file, &header, cluster_size)?;
-    let new_l1_offset = new_l1_cluster * cluster_size;
-    let old_l1_len = header.l1_size as usize * 8;
+    if header.l1_table_offset == 0
+        || header.l1_table_offset % cluster_size != 0
+        || header.refcount_table_offset == 0
+        || header.refcount_table_offset % cluster_size != 0
+    {
+        return Err(GrowError::Fatal(anyhow::anyhow!(
+            "qcow2 table offsets are zero or unaligned"
+        )));
+    }
+    let (new_l1_cluster, refcount_entry_bytes) =
+        allocate_l1_cluster(&file, &header, cluster_size, file_len)?;
+    let new_l1_offset = new_l1_cluster
+        .checked_mul(cluster_size)
+        .context("qcow2 L1 offset overflow")
+        .map_err(GrowError::Fatal)?;
+    let new_end = new_l1_offset
+        .checked_add(cluster_size)
+        .context("qcow2 image end overflow")
+        .map_err(GrowError::Fatal)?;
+    let old_l1_len = (header.l1_size as usize)
+        .checked_mul(8)
+        .filter(|len| *len <= cluster_size as usize)
+        .context("qcow2 old L1 table exceeds one cluster")
+        .map_err(GrowError::Fatal)?;
+    let old_l1_end = header
+        .l1_table_offset
+        .checked_add(old_l1_len as u64)
+        .context("qcow2 old L1 offset overflow")
+        .map_err(GrowError::Fatal)?;
+    if old_l1_end > file_len {
+        return Err(GrowError::Fatal(anyhow::anyhow!(
+            "qcow2 old L1 table extends past end of file"
+        )));
+    }
     let mut old_l1 = vec![0u8; old_l1_len];
     file.read_exact_at(&mut old_l1, header.l1_table_offset)
-        .context("failed to read the old qcow2 L1 table")?;
+        .context("failed to read the old qcow2 L1 table")
+        .map_err(GrowError::Fatal)?;
     let mut new_table = vec![0u8; cluster_size as usize];
     new_table[..old_l1_len].copy_from_slice(&old_l1);
     file.write_all_at(&new_table, new_l1_offset)
-        .context("failed to write the new qcow2 L1 table")?;
-    let new_end = new_l1_offset + cluster_size;
-    if file.metadata()?.len() < new_end {
+        .context("failed to write the new qcow2 L1 table")
+        .map_err(GrowError::Fatal)?;
+    if file_len < new_end {
         file.set_len(new_end)
-            .context("failed to extend the qcow2 image")?;
+            .context("failed to extend the qcow2 image")
+            .map_err(GrowError::Fatal)?;
     }
     write_refcount(
         &file,
@@ -211,7 +286,9 @@ pub(super) fn grow_qcow2(path: &Path, target: u64) -> Result<bool> {
         cluster_size,
         refcount_entry_bytes,
         new_l1_cluster,
-    )?;
+        new_end,
+    )
+    .map_err(GrowError::Fatal)?;
 
     // Layout matches the header: size (24), crypt method (32, untouched),
     // L1 size (36), L1 offset (40).
@@ -220,9 +297,11 @@ pub(super) fn grow_qcow2(path: &Path, target: u64) -> Result<bool> {
     header_update[12..16].copy_from_slice(&(new_l1_size as u32).to_be_bytes());
     header_update[16..24].copy_from_slice(&new_l1_offset.to_be_bytes());
     file.write_all_at(&header_update, 24)
-        .context("failed to update the qcow2 header")?;
+        .context("failed to update the qcow2 header")
+        .map_err(GrowError::Fatal)?;
     file.sync_all()
-        .with_context(|| format!("failed to sync {}", path.display()))?;
+        .with_context(|| format!("failed to sync {}", path.display()))
+        .map_err(GrowError::Fatal)?;
     Ok(true)
 }
 
@@ -236,44 +315,74 @@ fn allocate_l1_cluster(
     file: &fs::File,
     header: &Header,
     cluster_size: u64,
-) -> Result<(u64, usize)> {
+    file_len: u64,
+) -> std::result::Result<(u64, usize), GrowError> {
     let order = header.refcount_order;
     if !(3..=6).contains(&order) {
-        bail!("unsupported qcow2 refcount order {order}");
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "unsupported qcow2 refcount order {order}"
+        )));
     }
     let entry_bytes = (1usize << order) / 8;
-    let entries_per_block = cluster_size as usize / entry_bytes;
-    let table_entries =
-        header.refcount_table_clusters as usize * cluster_size as usize / size_of::<u64>();
-    let coverage = table_entries as u64 * entries_per_block as u64;
-    let cluster = file.metadata()?.len().div_ceil(cluster_size);
-    if cluster >= coverage {
-        bail!("qcow2 refcount table is full; cannot append an L1 table");
+    let entries_per_block = cluster_size / (entry_bytes as u64);
+    let table_bytes = (header.refcount_table_clusters as u64)
+        .checked_mul(cluster_size)
+        .context("qcow2 refcount table size overflow")
+        .map_err(GrowError::Fatal)?;
+    let table_end = header
+        .refcount_table_offset
+        .checked_add(table_bytes)
+        .context("qcow2 refcount table offset overflow")
+        .map_err(GrowError::Fatal)?;
+    if table_end > file_len {
+        return Err(GrowError::Fatal(anyhow::anyhow!(
+            "qcow2 refcount table extends past end of file"
+        )));
     }
-    let block_index = (cluster as usize) / entries_per_block;
-    if refcount_block_offset(file, header, block_index)? == 0 {
-        bail!("qcow2 refcount block is missing for cluster {cluster}");
+    let table_entries = table_bytes / (size_of::<u64>() as u64);
+    let coverage = table_entries.saturating_mul(entries_per_block);
+    let cluster = file_len.div_ceil(cluster_size);
+    if cluster >= coverage {
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "qcow2 refcount table is full; cannot append an L1 table"
+        )));
+    }
+    let block_index = cluster / entries_per_block;
+    let block_offset = refcount_block_offset(file, header, block_index, cluster_size, file_len)
+        .map_err(GrowError::Fatal)?;
+    if block_offset == 0 {
+        return Err(GrowError::Unsupported(anyhow::anyhow!(
+            "qcow2 refcount block is missing for cluster {cluster}"
+        )));
     }
     Ok((cluster, entry_bytes))
 }
 
-fn refcount_block_offset(file: &fs::File, header: &Header, block_index: usize) -> Result<u64> {
-    let mut buf = [0u8; 8];
-    file.read_exact_at(
-        &mut buf,
-        header.refcount_table_offset + block_index as u64 * 8,
-    )
-    .context("failed to read the qcow2 refcount table")?;
-    Ok(u64::from_be_bytes(buf) & 0x00ff_ffff_ffff_fe00)
-}
-
-fn read_refcount(block: &[u8], index: usize, entry_bytes: usize) -> u64 {
-    let start = index * entry_bytes;
-    let mut value = 0u64;
-    for byte in &block[start..start + entry_bytes] {
-        value = (value << 8) | *byte as u64;
+fn refcount_block_offset(
+    file: &fs::File,
+    header: &Header,
+    block_index: u64,
+    cluster_size: u64,
+    file_len: u64,
+) -> Result<u64> {
+    let entry_offset = block_index
+        .checked_mul(8)
+        .and_then(|delta| header.refcount_table_offset.checked_add(delta))
+        .context("qcow2 refcount table entry offset overflow")?;
+    let entry_end = entry_offset
+        .checked_add(8)
+        .context("qcow2 refcount table entry end overflow")?;
+    if entry_end > file_len {
+        bail!("qcow2 refcount table entry extends past end of file");
     }
-    value
+    let mut buf = [0u8; 8];
+    file.read_exact_at(&mut buf, entry_offset)
+        .context("failed to read the qcow2 refcount table")?;
+    let block_offset = u64::from_be_bytes(buf) & 0x00ff_ffff_ffff_fe00;
+    if block_offset != 0 && block_offset % cluster_size != 0 {
+        bail!("qcow2 refcount block offset 0x{block_offset:x} is not cluster-aligned");
+    }
+    Ok(block_offset)
 }
 
 fn write_refcount(
@@ -282,28 +391,36 @@ fn write_refcount(
     cluster_size: u64,
     entry_bytes: usize,
     cluster: u64,
+    file_len: u64,
 ) -> Result<()> {
-    let entries_per_block = cluster_size as usize / entry_bytes;
-    let block_index = cluster as usize / entries_per_block;
-    let entry = cluster as usize % entries_per_block;
-    let block_offset = refcount_block_offset(file, header, block_index)?;
+    let entries_per_block = cluster_size / (entry_bytes as u64);
+    let block_index = cluster / entries_per_block;
+    let entry = cluster % entries_per_block;
+    let block_offset = refcount_block_offset(file, header, block_index, cluster_size, file_len)?;
     if block_offset == 0 {
         bail!("qcow2 refcount block is missing for cluster {cluster}");
     }
-    let mut block = vec![0u8; cluster_size as usize];
-    file.read_exact_at(&mut block, block_offset)
-        .context("failed to read a qcow2 refcount block")?;
-    if read_refcount(&block, entry, entry_bytes) != 0 {
+    let entry_offset = entry
+        .checked_mul(entry_bytes as u64)
+        .and_then(|delta| block_offset.checked_add(delta))
+        .context("qcow2 refcount entry offset overflow")?;
+    let entry_end = entry_offset
+        .checked_add(entry_bytes as u64)
+        .context("qcow2 refcount entry end overflow")?;
+    if entry_end > file_len {
+        bail!("qcow2 refcount block extends past end of file");
+    }
+    let mut current = [0u8; 8];
+    file.read_exact_at(&mut current[..entry_bytes], entry_offset)
+        .context("failed to read a qcow2 refcount entry")?;
+    if current[..entry_bytes].iter().any(|byte| *byte != 0) {
         bail!("qcow2 cluster {cluster} is already allocated");
     }
-    let start = entry * entry_bytes;
-    for byte in &mut block[start..start + entry_bytes] {
-        *byte = 0;
-    }
     // Refcounts are big-endian like every other qcow2 integer.
-    block[start + entry_bytes - 1] = 1;
-    file.write_all_at(&block, block_offset)
-        .context("failed to update a qcow2 refcount block")?;
+    current[..entry_bytes].fill(0);
+    current[entry_bytes - 1] = 1;
+    file.write_all_at(&current[..entry_bytes], entry_offset)
+        .context("failed to update a qcow2 refcount entry")?;
     Ok(())
 }
 
@@ -368,20 +485,19 @@ mod tests {
     }
 
     #[test]
-    fn qemu_img_resolver_avoids_a_hijacked_path() {
-        let resolved = qemu_img_binary();
-        let installed = QEMU_IMG_CANDIDATES
-            .iter()
-            .map(PathBuf::from)
-            .find(|candidate| candidate.is_file());
-        match installed {
-            Some(expected) => assert_eq!(resolved, expected),
-            None => assert_eq!(resolved, PathBuf::from("qemu-img")),
-        }
-        assert!(
-            resolved.is_absolute() || resolved == Path::new("qemu-img"),
-            "only the documented fallback may be relative"
-        );
+    fn qemu_img_resize_uses_the_resolved_binary() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("invoked");
+        let binary = dir.path().join("qemu-img");
+        fs::write(&binary, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        let disk = dir.path().join("disk.qcow2");
+        fs::write(&disk, b"disk").unwrap();
+
+        assert!(qemu_img_resize(&disk, 1024, Some(&binary)).unwrap());
+        assert!(marker.is_file(), "the resolved qemu-img was not executed");
     }
 
     #[test]

@@ -33,44 +33,44 @@ pub fn setup_script(user: &str, endpoints: &[u16]) -> Result<String> {
     );
     script.push_str(&format!("uid=$(id -u {user})\n"));
     // A TAP's owner can attach to it and inject traffic without
-    // CAP_NET_ADMIN, so ownership must be reconciled on every setup run. The
-    // check is fail-safe: `ip tuntap show` output is free-form, and if it does
-    // not prove that the requested user owns the device we recreate it instead
-    // of keeping a foreign owner.
-    let user_pattern = user.replace('.', "\\.");
-    script.push_str(&format!(
-        "hegn_owner_re=\"(^|[^[:alnum:]_.-])({user_pattern}|$uid)([^[:alnum:]_.-]|\\$)\"\n"
-    ));
+    // CAP_NET_ADMIN, so ownership must be reconciled on every setup run. Check
+    // sysfs per-interface (`tun_flags` proves it is a tun/tap device and
+    // `owner` holds the numeric owner UID) rather than `ip tuntap show`, which
+    // ignores `dev <name>` and dumps every TAP on the host.
     script.push_str(
         "sysctl -q -w net.ipv4.ip_forward=1\n\
          install -d -m 0755 /run/hegn\n",
     );
+    let route_localnet = if endpoints.is_empty() { 0 } else { 1 };
     for index in 0..TAP_POOL {
         let tap = tap_name(index);
         let addr = host_ip(index);
         let tap_mac = mac(index);
         script.push_str(&format!(
-            "if ip link show dev {tap} >/dev/null 2>&1; then\n\
-             \x20 if ! ip tuntap show dev {tap} 2>/dev/null | grep -Eq \"$hegn_owner_re\"; then\n\
+            "if [ -e \"/sys/class/net/{tap}\" ]; then\n\
+             \x20 if [ ! -e \"/sys/class/net/{tap}/tun_flags\" ] || \\\n\
+             \x20    [ \"$(cat \"/sys/class/net/{tap}/owner\" 2>/dev/null || true)\" != \"$uid\" ]; then\n\
              \x20   ip link del dev {tap}\n\
              \x20 fi\n\
              fi\n\
-             if ! ip link show dev {tap} >/dev/null 2>&1; then\n\
+             if [ ! -e \"/sys/class/net/{tap}\" ]; then\n\
              \x20 ip tuntap add dev {tap} mode tap user {user}\n\
              fi\n\
              ip link set dev {tap} address {tap_mac}\n\
              ip addr replace {addr}/30 dev {tap}\n\
              ip link set {tap} up\n"
         ));
-        if !endpoints.is_empty() {
-            // Required for DNAT to 127.0.0.1: without it the kernel drops the
-            // translated packet as a martian destination. Scoped to this TAP,
-            // and the input chain still only accepts DNATed endpoint traffic.
-            script.push_str(&format!(
-                "sysctl -q -w net.ipv4.conf.{tap}.route_localnet=1\n"
-            ));
-        }
     }
+    // DNAT to 127.0.0.1 needs route_localnet on each data TAP; reset it to 0
+    // when endpoints are absent so removing the last endpoint closes the hole.
+    script.push_str("sysctl -q -w");
+    for index in 0..TAP_POOL {
+        script.push_str(&format!(
+            " net.ipv4.conf.{}.route_localnet={route_localnet}",
+            tap_name(index)
+        ));
+    }
+    script.push('\n');
     // The control pool is always present: SSH attach needs it even for
     // `network = "off"`. It is a host-only `/30` link, so it deliberately does
     // not get `route_localnet` (there is no DNAT on this family). Ownership is
@@ -81,12 +81,13 @@ pub fn setup_script(user: &str, endpoints: &[u16]) -> Result<String> {
         let addr = control_host_ip(index);
         let tap_mac = control_mac(index);
         script.push_str(&format!(
-            "if ip link show dev {tap} >/dev/null 2>&1; then\n\
-             \x20 if ! ip tuntap show dev {tap} 2>/dev/null | grep -Eq \"$hegn_owner_re\"; then\n\
+            "if [ -e \"/sys/class/net/{tap}\" ]; then\n\
+             \x20 if [ ! -e \"/sys/class/net/{tap}/tun_flags\" ] || \\\n\
+             \x20    [ \"$(cat \"/sys/class/net/{tap}/owner\" 2>/dev/null || true)\" != \"$uid\" ]; then\n\
              \x20   ip link del dev {tap}\n\
              \x20 fi\n\
              fi\n\
-             if ! ip link show dev {tap} >/dev/null 2>&1; then\n\
+             if [ ! -e \"/sys/class/net/{tap}\" ]; then\n\
              \x20 ip tuntap add dev {tap} mode tap user {user}\n\
              fi\n\
              ip link set dev {tap} address {tap_mac}\n\
@@ -206,7 +207,11 @@ mod tests {
     #[test]
     fn route_localnet_is_only_enabled_with_endpoints() {
         let plain = setup_script("alice", &[]).unwrap();
-        assert!(!plain.contains("route_localnet"), "{plain}");
+        assert!(!plain.contains("route_localnet=1"), "{plain}");
+        assert!(
+            plain.contains("net.ipv4.conf.hegn0.route_localnet=0"),
+            "{plain}"
+        );
 
         let exposed = setup_script("alice", &[11434]).unwrap();
         assert!(
@@ -548,17 +553,13 @@ mod tests {
     fn setup_script_embeds_only_the_validated_user_name() {
         let user = "_alice-1";
         let script = setup_script(user, &[]).unwrap();
-        // One `id -u` lookup, one ownership-regex occurrence and the owner on
-        // every `ip tuntap add` line for both TAP families.
+        // One `id -u` lookup and the owner on every `ip tuntap add` line for
+        // both TAP families (ownership checks compare numeric `$uid` in sysfs).
         assert_eq!(
             script.matches(user).count(),
-            2 + (TAP_POOL + CONTROL_TAP_POOL) as usize,
+            1 + (TAP_POOL + CONTROL_TAP_POOL) as usize,
             "the user name belongs only on the validated ownership lines"
         );
-        // A dot is the only regex metacharacter `safe_user` allows; it must be
-        // escaped so the ownership probe cannot match a foreign user.
-        let dotted = setup_script("alice.b", &[]).unwrap();
-        assert!(dotted.contains("(alice\\.b|$uid)"), "{dotted}");
         for index in 0..TAP_POOL {
             assert!(script.contains(&format!(
                 "ip tuntap add dev {} mode tap user {user}",
@@ -670,15 +671,18 @@ mod tests {
         let script = setup_script("alice", &[]).unwrap();
         assert!(script.contains("uid=$(id -u alice)\n"), "{script}");
         assert!(
-            script
-                .contains("hegn_owner_re=\"(^|[^[:alnum:]_.-])(alice|$uid)([^[:alnum:]_.-]|\\$)\""),
-            "{script}"
+            !script.contains("ip tuntap show"),
+            "`ip tuntap show` ignores `dev <name>` and must not be used:\n{script}"
         );
         for index in 0..TAP_POOL {
             let tap = tap_name(index);
             assert!(
-                script.contains(&format!("ip tuntap show dev {tap} 2>/dev/null | grep -Eq")),
-                "missing ownership probe for {tap}:\n{script}"
+                script.contains(&format!("/sys/class/net/{tap}/tun_flags")),
+                "missing tun_flags probe for {tap}:\n{script}"
+            );
+            assert!(
+                script.contains(&format!("/sys/class/net/{tap}/owner")),
+                "missing sysfs owner probe for {tap}:\n{script}"
             );
             assert!(
                 script.contains(&format!("ip link del dev {tap}\n")),
@@ -688,8 +692,12 @@ mod tests {
         for index in 0..CONTROL_TAP_POOL {
             let tap = control_tap_name(index);
             assert!(
-                script.contains(&format!("ip tuntap show dev {tap} 2>/dev/null | grep -Eq")),
-                "missing ownership probe for {tap}:\n{script}"
+                script.contains(&format!("/sys/class/net/{tap}/tun_flags")),
+                "missing tun_flags probe for {tap}:\n{script}"
+            );
+            assert!(
+                script.contains(&format!("/sys/class/net/{tap}/owner")),
+                "missing sysfs owner probe for {tap}:\n{script}"
             );
             assert!(
                 script.contains(&format!("ip link del dev {tap}\n")),

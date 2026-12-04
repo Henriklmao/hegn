@@ -37,8 +37,10 @@ impl SetupActions {
 /// What a first launch or the doctor modal can fix automatically.
 pub fn setup_actions(config: &Config) -> SetupActions {
     let permissions = super::permissions::audit(config);
+    let assets = images::status(config);
     setup_actions_with(
         config,
+        &assets,
         crate::network::guard_ready(config),
         permissions.ok(),
     )
@@ -46,6 +48,7 @@ pub fn setup_actions(config: &Config) -> SetupActions {
 
 pub(super) fn setup_actions_with(
     config: &Config,
+    assets: &[AssetStatus],
     network_ready: bool,
     permissions_ok: bool,
 ) -> SetupActions {
@@ -59,7 +62,7 @@ pub(super) fn setup_actions_with(
             || !config.logs_dir().is_dir(),
         init_config: !Config::config_path().exists(),
         init_profiles: crate::agent::profile::ProfileStore::new(config).needs_templates(),
-        download_images: images::status(config).iter().any(AssetStatus::missing),
+        download_images: assets.iter().any(AssetStatus::missing),
         // Every mode needs the one-time setup: `off` still gets control TAPs
         // for SSH, guarded additionally needs the data TAPs and egress rules.
         configure_network: !network_ready,
@@ -139,11 +142,11 @@ mod tests {
         ] {
             config.network = mode;
             assert!(
-                setup_actions_with(&config, false, true).configure_network,
+                setup_actions_with(&config, &[], false, true).configure_network,
                 "{mode:?} needs network setup"
             );
             assert!(
-                !setup_actions_with(&config, true, true).configure_network,
+                !setup_actions_with(&config, &[], true, true).configure_network,
                 "{mode:?} is ready"
             );
         }

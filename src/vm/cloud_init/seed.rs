@@ -6,7 +6,7 @@
 //! `network-config` into it.
 
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
@@ -27,8 +27,11 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Increment when the seed's user-data changes so existing VMs re-run
 /// cloud-init on their next boot. Version 13 added the per-VM SSH user, the
-/// authorized key, host-key rotation and the guest identity files.
-pub const SEED_VERSION: u32 = 13;
+/// authorized key, host-key rotation and the guest identity files. The
+/// previous version dropped the `/workspace` symlink and changed the
+/// login-shell fallback. Version 15 owns a marked block in `/etc/fstab`,
+/// unmounts stale members and fails loudly on mount errors.
+pub const SEED_VERSION: u32 = 15;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -123,8 +126,15 @@ fn validate_identity_text(label: &str, value: &str) -> Result<()> {
     if value.len() > 4096 {
         anyhow::bail!("{label} for the cloud-init identity is too long");
     }
-    if value.chars().any(char::is_control) {
-        anyhow::bail!("{label} for the cloud-init identity must not contain control characters");
+    // Reject control chars, Unicode line/paragraph separators (U+2028/U+2029,
+    // which PyYAML/YAML 1.1 treats as line breaks inside block scalars), and
+    // any non-ASCII-space whitespace.
+    if value.chars().any(|c| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || (c.is_whitespace() && c != ' ')
+    }) {
+        anyhow::bail!(
+            "{label} for the cloud-init identity must not contain control or line-break characters"
+        );
     }
     Ok(())
 }
@@ -188,31 +198,17 @@ pub fn write_seed(
         instance_id,
         identity,
     );
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("failed to create cloud-init seed {}", path.display()))?;
-    // An existing seed may predate the private-file invariant. Tighten it on
-    // the open descriptor, so a concurrently replaced path cannot redirect it.
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))
-        .with_context(|| format!("failed to secure cloud-init seed {}", path.display()))?;
-    file.set_len(SEED_BYTES)
-        .with_context(|| format!("failed to size cloud-init seed {}", path.display()))?;
-    file.seek(SeekFrom::Start(0))?;
-
+    // Build the 4 MiB FAT volume in memory to avoid hundreds of unbuffered
+    // 512-byte syscalls, then install it atomically via a private sibling temp
+    // file so a crash or concurrent reader never sees a half-written seed.
+    let mut image = std::io::Cursor::new(vec![0u8; SEED_BYTES as usize]);
     fatfs::format_volume(
-        &mut file,
+        &mut image,
         FormatVolumeOptions::new().volume_label(*b"CIDATA     "),
     )
     .with_context(|| format!("failed to format cloud-init seed {}", path.display()))?;
-
     {
-        let fs = FileSystem::new(&mut file, FsOptions::new())
+        let fs = FileSystem::new(&mut image, FsOptions::new())
             .with_context(|| format!("failed to open cloud-init seed {}", path.display()))?;
         let root = fs.root_dir();
         write_file(&root, "user-data", &user_data)?;
@@ -223,7 +219,44 @@ pub fn write_seed(
             write_file(&root, "network-config", &network_config(network))?;
         }
     }
-    file.sync_all()?;
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!("refusing symlinked cloud-init seed {}", path.display());
+    }
+    let parent = path
+        .parent()
+        .with_context(|| format!("cloud-init seed {} has no parent", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("cloud-init.img");
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    let temp = parent.join(format!(".{name}.{}.{stamp}.tmp", std::process::id()));
+    let write_result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temp)
+            .with_context(|| format!("failed to create cloud-init seed {}", temp.display()))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to secure cloud-init seed {}", temp.display()))?;
+        file.write_all(image.get_ref())
+            .with_context(|| format!("failed to write cloud-init seed {}", temp.display()))?;
+        file.sync_all()?;
+        std::fs::rename(&temp, path)
+            .with_context(|| format!("failed to install cloud-init seed {}", path.display()))?;
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    write_result?;
     Ok(())
 }
 
@@ -440,16 +473,24 @@ mod tests {
         let (user_data, meta_data, network) = read_seed(&path);
         assert!(user_data.contains("autologin root"), "{user_data}");
         assert!(
-            user_data.contains("mount -t virtiofs 'hegn-prj-0' '/projects/parser'"),
+            user_data.contains("mount -t virtiofs hegn-prj-0 /projects/parser"),
             "{user_data}"
         );
         assert!(
-            user_data.contains("mount -t virtiofs -o ro 'hegn-prj-1' '/projects/cli'"),
+            user_data.contains("mount -t virtiofs -o ro hegn-prj-1 /projects/cli"),
             "{user_data}"
         );
         assert!(
-            user_data.contains("ln -sfn '/projects/parser' '/workspace'"),
-            "{user_data}"
+            user_data.contains("  - if [ -L /workspace ]; then rm -f /workspace; fi\n"),
+            "the legacy symlink cleanup must be in runcmd: {user_data}"
+        );
+        assert!(
+            !user_data.contains("ln -sfn"),
+            "the seed must not create a /workspace symlink: {user_data}"
+        );
+        assert!(
+            !user_data.contains("      directory = /workspace\n"),
+            "safe.directory must not list /workspace: {user_data}"
         );
         assert!(
             user_data.contains("directory = /projects/parser"),
@@ -459,7 +500,6 @@ mod tests {
             user_data.contains("directory = /projects/cli"),
             "{user_data}"
         );
-        assert!(user_data.contains("directory = /workspace"), "{user_data}");
         assert!(user_data.contains("hegn-health v3"), "{user_data}");
         assert!(
             user_data.contains("mounts=$mounts_ok/$mounts_total"),
@@ -547,7 +587,7 @@ mod tests {
     }
 
     #[test]
-    fn login_shell_starts_in_the_primary_workspace() {
+    fn login_shell_enters_the_primary_project_only_from_home() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
@@ -569,7 +609,21 @@ mod tests {
             user_data.contains("  - path: /etc/profile.d/hegn-workspace.sh"),
             "{user_data}"
         );
-        assert!(user_data.contains("cd '/workspace'"), "{user_data}");
+        assert!(
+            user_data.contains("if mountpoint -q /projects/parser 2>/dev/null; then"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("hegn: /projects/parser is not mounted; staying in $HOME"),
+            "{user_data}"
+        );
+        assert!(user_data.contains("cd /projects/parser"), "{user_data}");
+        assert!(!user_data.contains("cd '/workspace'"), "{user_data}");
+        assert_eq!(
+            user_data.matches("/workspace").count(),
+            2,
+            "only the guarded cleanup line may mention /workspace: {user_data}"
+        );
     }
 
     #[test]
@@ -593,7 +647,7 @@ mod tests {
         let (user_data, _, _) = read_seed(&path);
         assert!(user_data.contains("mounts_total=2"), "{user_data}");
         assert!(
-            user_data.contains("for target in '/projects/parser' '/projects/cli'"),
+            user_data.contains("for target in /projects/parser /projects/cli"),
             "{user_data}"
         );
         assert!(
@@ -674,7 +728,7 @@ mod tests {
         .unwrap();
         let (user_data, _, _) = read_seed(&path);
         assert!(
-            user_data.contains("'hegn-profile', '/run/hegn/profile'"),
+            user_data.contains("mount -t virtiofs hegn-profile /run/hegn/profile"),
             "{user_data}"
         );
         assert!(
@@ -860,7 +914,7 @@ mod tests {
                 "{bad:?}"
             );
         }
-        for bad in ["/work space", "/workspace;reboot", "/workspace/../etc"] {
+        for bad in ["/work space", "/data;reboot", "/data/../etc"] {
             let mounts = vec![MountSpec {
                 tag: "hegn-prj-0".into(),
                 guest_path: bad.into(),
@@ -981,7 +1035,7 @@ mod tests {
 
     #[test]
     fn safe_mounts_reject_metacharacters_and_relative_paths() {
-        for good in ["/workspace", "/home/user/.config", "/a", "/opt/x-y_z"] {
+        for good in ["/data", "/home/user/.config", "/a", "/opt/x-y_z"] {
             assert!(safe_mount(good), "{good:?} must be a safe mount");
         }
         for bad in [
@@ -989,11 +1043,11 @@ mod tests {
             "/",
             "/..",
             "/.",
-            "/workspace/",
-            "/workspace//etc",
-            "/workspace/..",
-            "/workspace/../etc",
-            "/workspace/.",
+            "/data/",
+            "/data//etc",
+            "/data/..",
+            "/data/../etc",
+            "/data/.",
             "relative/path",
             "~/.config",
             "/work space",
@@ -1291,6 +1345,69 @@ mod tests {
             );
             assert!(!path.exists(), "no seed may be written for {key:?}");
         }
+    }
+
+    #[test]
+    fn seed_version_is_fifteen_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 15);
+        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let id = instance_id(
+            &mounts(),
+            "/projects/parser",
+            &plan,
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        );
+        assert!(id.starts_with("hegn-demo-v15-"), "{id}");
+    }
+
+    #[test]
+    fn the_written_seed_owns_the_fstab_block_and_has_no_workspace_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cloud-init.img");
+        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        write_seed(
+            &path,
+            &mounts(),
+            "/projects/parser",
+            "hegn-demo",
+            &plan,
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        )
+        .unwrap();
+        let (user_data, _, _) = read_seed(&path);
+        assert!(
+            user_data.contains("cat >> \"$tmp\" <<'HEGN_FSTAB'"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("# >>> hegn mounts\n      hegn-prj-0 /projects/parser virtiofs"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("      # <<< hegn mounts\n"),
+            "{user_data}"
+        );
+        assert!(
+            !user_data.contains("mkdir -p -- /projects/parser || true"),
+            "mount target creation must not be silenced: {user_data}"
+        );
+        assert!(
+            !user_data.contains("ln -sfn"),
+            "no /workspace symlink may be created: {user_data}"
+        );
+        assert_eq!(
+            user_data.matches("/workspace").count(),
+            2,
+            "only the guarded cleanup line may mention /workspace: {user_data}"
+        );
     }
 
     #[test]

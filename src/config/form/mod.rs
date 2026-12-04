@@ -1,4 +1,4 @@
-//! Interactive settings editor behind the `F4`/`F5` configuration modal.
+//! Interactive settings editor behind the palette's configuration modal.
 //!
 //! The modal edits a working copy of the global `config.toml` or an VM's
 //! `hegn.toml`. Nothing touches disk until the user saves, and every change is

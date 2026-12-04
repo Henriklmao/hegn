@@ -79,11 +79,11 @@ pub(super) fn validate_guest_path(target: &str) -> Result<()> {
         "/etc/",
         "/usr/local/",
         "/opt/",
-        "/workspace/",
+        "/projects/",
     ];
     if !ALLOWED_ROOTS.iter().any(|root| target.starts_with(root)) {
         bail!(
-            "guest target {target:?} must stay under /root, /home, /etc, /usr/local, /opt or /workspace"
+            "guest target {target:?} must stay under /root, /home, /etc, /usr/local, /opt or /projects"
         );
     }
     Ok(())
@@ -180,6 +180,7 @@ mod tests {
             "/root/x y",
             "/root/x;reboot",
             "/root/x\nYAML",
+            "/projectspace/x",
         ] {
             assert!(
                 validate_guest_path(bad).is_err(),
@@ -199,7 +200,8 @@ mod tests {
             "/etc/profile.d/hegn.sh",
             "/usr/local/bin/tool",
             "/opt/vendor/tool",
-            "/workspace/project",
+            "/projects/project",
+            "/projects/parser/x",
         ] {
             assert!(
                 validate_guest_path(good).is_ok(),

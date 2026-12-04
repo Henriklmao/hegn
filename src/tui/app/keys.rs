@@ -1,13 +1,12 @@
 //! Keyboard handling for the dashboard, the project and VM screens, the
 //! embedded terminal and every modal.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::config::Harness;
 use crate::config::form::FormOutcome;
-use crate::project::{self, Project, ProjectMeta, ProjectRegistry};
 
 use super::*;
 
@@ -76,17 +75,19 @@ impl App {
                 Vec::new()
             }
             KeyCode::Char('/') => {
+                self.focus = Focus::Projects;
                 self.searching = true;
                 Vec::new()
             }
-            KeyCode::Char('?') | KeyCode::F(1) => {
+            KeyCode::Char('?') => {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
-            KeyCode::F(3) => {
-                self.modal = Some(Modal::Doctor(DoctorModal::new(
-                    crate::diagnostics::doctor::run(&self.config),
-                )));
+            KeyCode::Char('P') => self.open_project_config(),
+            KeyCode::Char(',') => self.open_global_config(),
+            KeyCode::Char('!') => self.handle_action(ActionId::Doctor),
+            KeyCode::Char(' ') => {
+                self.open_palette();
                 Vec::new()
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -105,15 +106,28 @@ impl App {
                 self.select_next(-5);
                 Vec::new()
             }
+            KeyCode::Tab => {
+                self.focus_next();
+                Vec::new()
+            }
+            KeyCode::BackTab => {
+                self.focus_prev();
+                Vec::new()
+            }
+            KeyCode::Enter | KeyCode::Char('o') if self.focus == Focus::Vms => {
+                let Some(vm) = self.selected_dashboard_vm().map(|vm| vm.name.clone()) else {
+                    self.toast("no VM selected", ToastLevel::Warn);
+                    return Vec::new();
+                };
+                self.open_vm_screen(vm)
+            }
             KeyCode::Enter | KeyCode::Char('o') => self.open_selected(),
-            KeyCode::Char('c') => {
-                self.modal = Some(Modal::CreateProject(CreateProjectForm::new(
-                    self.config.harness,
-                )));
+            KeyCode::Char('c') | KeyCode::Right => {
+                self.open_add_project(AddTab::New);
                 Vec::new()
             }
             KeyCode::Char('h') | KeyCode::Left => {
-                self.modal = Some(Modal::ImportProject(ImportProjectForm::new()));
+                self.open_add_project(AddTab::Link);
                 Vec::new()
             }
             KeyCode::Char('e') => self.effect_for_selected(Effect::OpenEditor),
@@ -135,21 +149,14 @@ impl App {
             }
             KeyCode::Char('a') => self.assign_selected_project(),
             KeyCode::Char('f') => self.fork_selected_project(),
+            KeyCode::Char('D') if self.focus == Focus::Vms => self.confirm_delete_vm(),
             KeyCode::Char('D') => self.confirm_detach_project(),
-            KeyCode::Char('b') | KeyCode::Char('1') => {
-                if self.selected_project().is_some() {
-                    self.open_project_section(Focus::Vm)
-                } else {
-                    Vec::new()
-                }
+            KeyCode::Char(number @ '1'..='4') => {
+                self.focus_pane(number as u8 - b'0');
+                Vec::new()
             }
-            KeyCode::Char('2') => self.open_project_section(Focus::Snapshots),
-            KeyCode::Char('3') => self.open_project_section(Focus::Health),
-            KeyCode::Char('4') => self.open_project_section(Focus::Git),
             KeyCode::Char('S') => self.stop_selected_vm(),
             KeyCode::Char('A') => self.apply_selected_vm(),
-            KeyCode::F(4) => self.open_global_config(),
-            KeyCode::F(5) => self.open_vm_config(),
             KeyCode::Char('t') => {
                 if self.session.is_some() {
                     self.show_session_project();
@@ -164,7 +171,7 @@ impl App {
     }
 
     pub(super) fn open_selected_projects_vm(&mut self) -> Vec<Effect> {
-        let Some(project) = self.selected_project().map(|project| project.path.clone()) else {
+        let Some(project) = self.active_project().map(|project| project.path.clone()) else {
             self.toast("no project selected", ToastLevel::Warn);
             return Vec::new();
         };
@@ -198,11 +205,25 @@ impl App {
     }
 
     pub(super) fn open_create_vm_form(&mut self) {
-        self.modal = Some(Modal::CreateVm(CreateVmForm::new(
+        let form = self.create_vm_form();
+        self.modal = Some(Modal::CreateVm(form));
+    }
+
+    pub(super) fn create_vm_form(&mut self) -> CreateVmForm {
+        let mut form = CreateVmForm::new(
             self.config.harness,
             self.config.vcpus,
             self.config.memory_mib,
-        )));
+        );
+        if let Ok((entries, ignored)) =
+            crate::agent::profile::ProfileStore::new(&self.config).list_configs_with_warnings()
+        {
+            form.load_configs(&entries);
+            for warning in ignored {
+                self.toast(warning, ToastLevel::Warn);
+            }
+        }
+        form
     }
 
     pub(super) fn effect_for_selected(
@@ -220,37 +241,31 @@ impl App {
             self.leave_project();
             return Vec::new();
         }
-        if key.code == KeyCode::F(2) {
-            return self.attach_console_external();
-        }
-        if key.code == KeyCode::F(6) {
-            return self.open_project_config();
-        }
         // Left leaves the project unless the guest is actively receiving text.
         if key.code == KeyCode::Left && self.terminal_mode == TerminalMode::Normal {
             self.leave_project();
             return Vec::new();
         }
-        if self.terminal_mode != TerminalMode::Insert
+        if !self.terminal_focus
+            && self.terminal_mode == TerminalMode::Normal
             && let KeyCode::Char(number @ '1'..='4') = key.code
         {
-            let section = match number {
-                '1' => ProjectSection::Vm,
-                '2' => ProjectSection::Snapshots,
-                '3' => ProjectSection::Health,
-                _ => ProjectSection::Git,
-            };
-            self.focus = section.focus();
-            if self.project_view != ProjectView::Compact {
-                self.project_view = ProjectView::Section;
-                self.terminal_focus = false;
+            self.focus_pane(number as u8 - b'0');
+            return Vec::new();
+        }
+        if !self.terminal_focus
+            && self.terminal_mode != TerminalMode::Insert
+            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
+        {
+            if key.code == KeyCode::BackTab {
+                self.focus_prev();
+            } else {
+                self.focus_next();
             }
             return Vec::new();
         }
-        if self.terminal_mode != TerminalMode::Insert
-            && matches!(key.code, KeyCode::Tab | KeyCode::BackTab)
-        {
-            self.focus_next();
+        if key.code == KeyCode::Char(' ') && !self.terminal_focus {
+            self.open_palette();
             return Vec::new();
         }
         if self.terminal_focus {
@@ -258,7 +273,7 @@ impl App {
         }
 
         if key.code == KeyCode::Esc {
-            if self.project_view == ProjectView::Section {
+            if self.project_view == ProjectView::Focus {
                 self.project_view = ProjectView::Split;
                 self.terminal_focus = false;
             } else {
@@ -269,9 +284,10 @@ impl App {
 
         match key.code {
             KeyCode::Tab | KeyCode::BackTab => {
-                self.focus_next();
-                if self.project_view == ProjectView::Section {
-                    self.project_section();
+                if key.code == KeyCode::BackTab {
+                    self.focus_prev();
+                } else {
+                    self.focus_next();
                 }
                 Vec::new()
             }
@@ -295,7 +311,8 @@ impl App {
             KeyCode::Enter if matches!(self.focus, Focus::Vm | Focus::Projects) => {
                 self.attach_project_vm()
             }
-            KeyCode::Char('i') | KeyCode::Char('a') | KeyCode::Char('t') => self.open_terminal(),
+            KeyCode::Char('i') | KeyCode::Char('t') => self.focus_project_terminal(),
+            KeyCode::Char('a') => self.open_terminal(),
             KeyCode::Char('L') => self.request_launch(None),
             KeyCode::Char('n') if self.focus == Focus::Snapshots => {
                 self.handle_action(ActionId::NewSnapshot)
@@ -307,25 +324,42 @@ impl App {
             KeyCode::Char('d') if self.focus == Focus::Vm => self.confirm_detach_project(),
             KeyCode::Char('D') => self.confirm_delete_vm(),
             KeyCode::Char('v') => self.open_selected_projects_vm(),
+            KeyCode::Char('e') if self.focus == Focus::Vm => self.open_vm_config(),
             KeyCode::Char('e') => self.effect_for_open_project(Effect::OpenEditor),
             KeyCode::Char('g') => self.effect_for_open_project(Effect::OpenLazygit),
+            KeyCode::Char('c') if self.focus == Focus::Git => self.git_checkpoint(),
             KeyCode::Char('r') => {
                 self.refresh_snapshots();
                 self.refresh_project_entries();
                 vec![Effect::RefreshProjects, Effect::RefreshVms]
             }
-            KeyCode::F(4) => self.open_global_config(),
-            KeyCode::F(5) => self.open_vm_config(),
-            KeyCode::Char('?') | KeyCode::F(1) => {
+            KeyCode::Char('?') => {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
+            KeyCode::Char('P') => self.open_project_config(),
+            KeyCode::Char(',') => self.open_global_config(),
+            KeyCode::Char('!') => self.handle_action(ActionId::Doctor),
             KeyCode::Char('q') => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.leave_project();
+                Vec::new()
             }
             _ => Vec::new(),
         }
+    }
+
+    /// Focus the terminal pane in normal mode; starting a console is left to
+    /// the explicit insert path so navigation never turns into a typing trap.
+    pub(super) fn focus_project_terminal(&mut self) -> Vec<Effect> {
+        let effects = if self.session.is_none() {
+            self.open_terminal()
+        } else {
+            Vec::new()
+        };
+        self.project_view = ProjectView::Split;
+        self.terminal_focus = true;
+        self.terminal_mode = TerminalMode::Normal;
+        effects
     }
 
     pub(super) fn handle_vm_key(&mut self, key: KeyEvent) -> Vec<Effect> {
@@ -333,11 +367,9 @@ impl App {
             self.leave_vm();
             return Vec::new();
         }
-        if key.code == KeyCode::F(2) {
-            return self.attach_console_external();
-        }
-        if key.code == KeyCode::F(5) {
-            return self.open_vm_config();
+        if key.code == KeyCode::Char(' ') {
+            self.open_palette();
+            return Vec::new();
         }
         if key.code == KeyCode::Left {
             self.leave_vm();
@@ -354,7 +386,11 @@ impl App {
             return Vec::new();
         }
         if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.focus_next();
+            if key.code == KeyCode::BackTab {
+                self.focus_prev();
+            } else {
+                self.focus_next();
+            }
             return Vec::new();
         }
         if key.code == KeyCode::Esc {
@@ -386,8 +422,8 @@ impl App {
                 self.open_project_via_path(path)
             }
             KeyCode::Enter if self.focus == Focus::Snapshots => self.confirm_restore_snapshot(),
-            KeyCode::Enter if self.focus == Focus::Tools => self.attach_active_vm(),
-            KeyCode::Char('s') => self.attach_active_vm(),
+            KeyCode::Enter if self.focus == Focus::Tools => self.attach_active_vm_ssh(),
+            KeyCode::Char('s') => self.attach_active_vm_ssh(),
             KeyCode::Char('S') => self.stop_selected_vm(),
             KeyCode::Char('A') => self.apply_selected_vm(),
             KeyCode::Char('p') => self.set_selected_primary(),
@@ -408,26 +444,22 @@ impl App {
                 self.refresh_snapshots();
                 vec![Effect::RefreshVms, Effect::RefreshProjects]
             }
-            KeyCode::F(4) => self.open_global_config(),
-            KeyCode::Char('?') | KeyCode::F(1) => {
+            KeyCode::Char('?') => {
                 self.modal = Some(Modal::Help(HelpState::default()));
                 Vec::new()
             }
+            KeyCode::Char(',') => self.open_global_config(),
+            KeyCode::Char('!') => self.handle_action(ActionId::Doctor),
             KeyCode::Char('q') => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+                self.leave_vm();
+                Vec::new()
             }
             _ => Vec::new(),
         }
     }
 
     fn open_project_via_path(&mut self, path: PathBuf) -> Vec<Effect> {
-        let project = Project::load(path.clone());
-        if !self.projects.iter().any(|candidate| candidate.path == path) {
-            self.projects.push(project);
-        }
-        let _ = self.store.touch(&path);
-        self.enter_project(path);
+        self.open_project_path(path);
         self.attach_project_vm()
     }
 
@@ -523,10 +555,30 @@ impl App {
         Vec::new()
     }
 
+    /// Drop a detached project from the member list before the background
+    /// worker reports back, so a second keypress cannot re-prompt for the same
+    /// project from a stale row.
+    pub(super) fn forget_detached_member(&mut self, project: &str) {
+        let Some(index) = self
+            .vm_members
+            .iter()
+            .position(|member| member.name == project)
+        else {
+            return;
+        };
+        self.vm_members.remove(index);
+        if index < self.vm_member_selected {
+            self.vm_member_selected -= 1;
+        }
+        if self.vm_member_selected >= self.vm_members.len() {
+            self.vm_member_selected = self.vm_members.len().saturating_sub(1);
+        }
+    }
+
     pub(super) fn handle_project_terminal_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.code == KeyCode::Esc {
             match self.terminal_mode {
-                TerminalMode::Insert => {
+                TerminalMode::Insert | TerminalMode::Raw => {
                     self.terminal_mode = TerminalMode::Normal;
                     self.toast("normal mode — press i or a to type", ToastLevel::Info);
                 }
@@ -536,11 +588,6 @@ impl App {
         }
 
         match self.terminal_mode {
-            TerminalMode::Raw => {
-                if let Some(bytes) = encode_key(key) {
-                    self.write_bytes(&bytes);
-                }
-            }
             TerminalMode::Normal => match key.code {
                 KeyCode::Char('i') | KeyCode::Char('a') => {
                     self.terminal_mode = TerminalMode::Insert;
@@ -566,7 +613,7 @@ impl App {
                 }
                 _ => {}
             },
-            TerminalMode::Insert => match key.code {
+            TerminalMode::Insert | TerminalMode::Raw => match key.code {
                 KeyCode::Enter => {
                     return self.submit_input();
                 }
@@ -690,6 +737,63 @@ impl App {
                 Vec::new()
             }
             Modal::Error { .. } => Vec::new(),
+            Modal::Palette(mut palette) => {
+                match key.code {
+                    KeyCode::Esc => return Vec::new(),
+                    KeyCode::Enter => {
+                        let actions = palette.actions();
+                        if let Some(entry) = actions.get(palette.cursor).copied() {
+                            return self.handle_action(entry.action);
+                        }
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::Up => {
+                        palette.cursor = palette.cursor.saturating_sub(1);
+                        if palette.cursor < palette.scroll {
+                            palette.scroll = palette.cursor;
+                        }
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::Down => {
+                        let len = palette.actions().len();
+                        if len > 0 && palette.cursor + 1 < len {
+                            palette.cursor += 1;
+                        }
+                        if palette.cursor >= palette.scroll + 10 {
+                            palette.scroll = palette.cursor.saturating_sub(9);
+                        }
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::PageDown => {
+                        palette.cursor =
+                            (palette.cursor + 10).min(palette.actions().len().saturating_sub(1));
+                        palette.scroll = palette.scroll.saturating_add(10);
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::PageUp => {
+                        palette.cursor = palette.cursor.saturating_sub(10);
+                        palette.scroll = palette.scroll.saturating_sub(10);
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::Backspace => {
+                        palette.query.pop();
+                        palette.cursor = 0;
+                        palette.scroll = 0;
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    KeyCode::Char(c)
+                        if !key.modifiers.contains(KeyModifiers::CONTROL)
+                            && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    {
+                        palette.query.push(c);
+                        palette.cursor = 0;
+                        palette.scroll = 0;
+                        self.modal = Some(Modal::Palette(palette));
+                    }
+                    _ => self.modal = Some(Modal::Palette(palette)),
+                }
+                Vec::new()
+            }
             Modal::Confirm(prompt) => self.handle_confirm_key(key, prompt),
             Modal::Config(mut form) => match form.handle_key(key) {
                 FormOutcome::Stay => {
@@ -742,9 +846,12 @@ impl App {
                 }
             },
             Modal::DetachProject(modal) => match key.code {
-                KeyCode::Char('y') => vec![Effect::UnassignProject {
-                    project: modal.project,
-                }],
+                KeyCode::Char('y') => {
+                    self.forget_detached_member(&modal.project);
+                    vec![Effect::UnassignProject {
+                        project: modal.project,
+                    }]
+                }
                 KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('q') => Vec::new(),
                 KeyCode::Char('j') | KeyCode::Down => {
                     self.modal = Some(Modal::DetachProject(modal));
@@ -810,9 +917,9 @@ impl App {
                         form.cycle_focus(false);
                         self.modal = Some(Modal::CreateVm(form));
                     }
-                    KeyCode::Char(' ') if form.focus == CreateVmFocus::Packages => {
-                        if let Some(package) = form.packages.get_mut(form.package_cursor) {
-                            package.selected = !package.selected;
+                    KeyCode::Char(' ') if form.focus == CreateVmFocus::Configs => {
+                        if let Some(config) = form.configs.get_mut(form.config_cursor) {
+                            config.selected = !config.selected;
                         }
                         self.modal = Some(Modal::CreateVm(form));
                     }
@@ -953,56 +1060,8 @@ impl App {
                 }
             },
             Modal::Security(prompt) => self.handle_security_key(key, prompt),
-            Modal::ImportProject(mut form) => {
-                if key.code == KeyCode::Esc {
-                    return Vec::new();
-                }
-                match key.code {
-                    KeyCode::Tab | KeyCode::BackTab => {
-                        form.cycle_focus();
-                        self.modal = Some(Modal::ImportProject(form));
-                    }
-                    KeyCode::Enter => return self.submit_import_project(form),
-                    _ => {
-                        self.edit_import_form(&mut form, key);
-                        self.modal = Some(Modal::ImportProject(form));
-                    }
-                }
-                Vec::new()
-            }
-            Modal::CreateProject(mut form) => {
-                if key.code == KeyCode::Esc {
-                    return Vec::new();
-                }
-                match key.code {
-                    KeyCode::Tab => {
-                        form.cycle_focus(false);
-                        self.modal = Some(Modal::CreateProject(form));
-                    }
-                    KeyCode::BackTab => {
-                        form.cycle_focus(true);
-                        self.modal = Some(Modal::CreateProject(form));
-                    }
-                    KeyCode::Enter if form.focus == CreateFocus::Create => {
-                        return self.submit_create_project(form);
-                    }
-                    KeyCode::Enter => {
-                        form.cycle_focus(false);
-                        self.modal = Some(Modal::CreateProject(form));
-                    }
-                    KeyCode::Char(' ') if form.focus == CreateFocus::Packages => {
-                        if let Some(pkg) = form.packages.get_mut(form.package_cursor) {
-                            pkg.selected = !pkg.selected;
-                        }
-                        self.modal = Some(Modal::CreateProject(form));
-                    }
-                    _ => {
-                        self.edit_create_form(&mut form, key);
-                        self.modal = Some(Modal::CreateProject(form));
-                    }
-                }
-                Vec::new()
-            }
+            Modal::AddProject(form) => self.handle_add_project_key(key, form),
+            Modal::CloneReport(modal) => self.handle_clone_report_key(key, modal),
         }
     }
 
@@ -1019,11 +1078,11 @@ impl App {
             harness: form.harness,
             vcpus: form.vcpus,
             memory_mib: form.memory_mib,
-            packages: form.selected_packages(),
+            profiles: form.selected_configs(),
         }]
     }
 
-    fn submit_assign_project(&mut self, form: AssignProjectForm) -> Vec<Effect> {
+    pub(super) fn submit_assign_project(&mut self, form: AssignProjectForm) -> Vec<Effect> {
         let Some(candidate) = form.selected().map(str::to_string) else {
             let mut form = form;
             form.error = Some("no candidate to assign".into());
@@ -1111,189 +1170,25 @@ impl App {
                 }
                 _ => {}
             },
-            CreateVmFocus::Packages => match key.code {
+            CreateVmFocus::Configs => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
-                    form.package_cursor = form
-                        .package_cursor
+                    form.config_cursor = form
+                        .config_cursor
                         .checked_sub(1)
-                        .unwrap_or(form.packages.len().saturating_sub(1));
+                        .unwrap_or(form.configs.len().saturating_sub(1));
                 }
                 KeyCode::Down | KeyCode::Char('j') => {
-                    form.package_cursor = (form.package_cursor + 1) % form.packages.len().max(1);
+                    form.config_cursor = (form.config_cursor + 1) % form.configs.len().max(1);
                 }
                 KeyCode::Char(' ') => {
-                    if let Some(package) = form.packages.get_mut(form.package_cursor) {
-                        package.selected = !package.selected;
+                    if let Some(config) = form.configs.get_mut(form.config_cursor) {
+                        config.selected = !config.selected;
                     }
                 }
                 _ => {}
             },
             CreateVmFocus::Create => {}
         }
-    }
-
-    pub(super) fn edit_create_form(&self, form: &mut CreateProjectForm, key: KeyEvent) {
-        match form.focus {
-            CreateFocus::Name => match key.code {
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
-                {
-                    form.name.push(c)
-                }
-                KeyCode::Backspace => {
-                    form.name.pop();
-                }
-                _ => {}
-            },
-            CreateFocus::Harness => {
-                let harnesses = Harness::ALL;
-                let index = harnesses
-                    .iter()
-                    .position(|h| *h == form.harness)
-                    .unwrap_or(0);
-                match key.code {
-                    KeyCode::Left => {
-                        form.harness = harnesses[(index + harnesses.len() - 1) % harnesses.len()];
-                    }
-                    KeyCode::Right | KeyCode::Char(' ') => {
-                        form.harness = harnesses[(index + 1) % harnesses.len()];
-                    }
-                    _ => {}
-                }
-            }
-            CreateFocus::Packages => match key.code {
-                KeyCode::Up | KeyCode::Char('k') => {
-                    form.package_cursor = form
-                        .package_cursor
-                        .checked_sub(1)
-                        .unwrap_or(form.packages.len().saturating_sub(1));
-                }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    form.package_cursor = (form.package_cursor + 1) % form.packages.len().max(1);
-                }
-                KeyCode::Char(' ') => {
-                    if let Some(pkg) = form.packages.get_mut(form.package_cursor) {
-                        pkg.selected = !pkg.selected;
-                    }
-                }
-                _ => {}
-            },
-            CreateFocus::Create => {
-                if key.code == KeyCode::Char(' ') {
-                    // Submit is handled on Enter; space is harmless here.
-                }
-            }
-        }
-    }
-
-    pub(super) fn submit_create_project(&mut self, form: CreateProjectForm) -> Vec<Effect> {
-        let templates = self.config.templates_dir.join("AGENTS.md");
-        let template = templates.is_file().then_some(templates.as_path());
-        match project::create_project(
-            &self.config.projects_root,
-            &form.name,
-            template,
-            form.harness,
-        ) {
-            Ok(path) => {
-                let meta = ProjectMeta {
-                    packages: form.selected_packages(),
-                    template: template.map(|path| path.display().to_string()),
-                    ..ProjectMeta::default()
-                };
-                if let Err(err) = project::write_meta(&path, &meta) {
-                    self.toast(
-                        format!("project created, metadata failed: {err}"),
-                        ToastLevel::Warn,
-                    );
-                }
-                let loaded = Project::load(path.clone());
-                self.add_project(loaded);
-                // Register the new project so it can be assigned to a VM.
-                if let Ok(mut registry) = ProjectRegistry::load(&self.config.state_dir)
-                    && let Ok(canonical) = path.canonicalize()
-                {
-                    let _ = registry.upsert(crate::project::ProjectEntry {
-                        name: form.name.trim().to_string(),
-                        path: canonical,
-                        vm: None,
-                        read_only: false,
-                        kind: crate::project::ProjectKind::External,
-                        parent: None,
-                        managed: false,
-                        hidden: false,
-                        created_at: chrono::Utc::now(),
-                    });
-                    self.refresh_project_entries();
-                }
-                self.toast(format!("created {}", path.display()), ToastLevel::Info);
-            }
-            Err(err) => {
-                let mut form = form;
-                form.error = Some(err.to_string());
-                self.modal = Some(Modal::CreateProject(form));
-            }
-        }
-        Vec::new()
-    }
-
-    pub(super) fn edit_import_form(&self, form: &mut ImportProjectForm, key: KeyEvent) {
-        let field = match form.focus {
-            ImportFocus::Path => &mut form.path,
-            ImportFocus::Name => &mut form.name,
-        };
-        match key.code {
-            KeyCode::Char(c)
-                if !key.modifiers.contains(KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(KeyModifiers::ALT) =>
-            {
-                if field.len() < 4096 {
-                    field.push(c);
-                }
-            }
-            KeyCode::Backspace => {
-                field.pop();
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                field.clear();
-            }
-            _ => {}
-        }
-    }
-
-    pub(super) fn submit_import_project(&mut self, form: ImportProjectForm) -> Vec<Effect> {
-        let path = form.path.trim();
-        if path.is_empty() {
-            let mut form = form;
-            form.error = Some("enter the path of an existing directory".into());
-            self.modal = Some(Modal::ImportProject(form));
-            return Vec::new();
-        }
-        let name = {
-            let name = form.name.trim();
-            (!name.is_empty()).then_some(name)
-        };
-        match self.config.import_project(Path::new(path), name) {
-            Ok(link) => {
-                let loaded = Project::load(link.clone());
-                let target = link
-                    .canonicalize()
-                    .map(|path| path.display().to_string())
-                    .unwrap_or_else(|_| link.display().to_string());
-                self.add_project(loaded);
-                self.toast(
-                    format!("imported {} → {target}", link.display()),
-                    ToastLevel::Info,
-                );
-            }
-            Err(err) => {
-                let mut form = form;
-                form.error = Some(err.to_string());
-                self.modal = Some(Modal::ImportProject(form));
-            }
-        }
-        Vec::new()
     }
 }
 
@@ -1322,8 +1217,10 @@ mod tests {
     fn search_mode_edits_filter_and_escape_leaves_it() {
         let (_dir, mut app) = test_app();
         app.set_projects(vec![fake_project("alpha"), fake_project("beta")]);
+        app.focus = Focus::Vms;
         app.handle_key(key(KeyCode::Char('/')));
         assert!(app.searching);
+        assert_eq!(app.focus, Focus::Projects);
         app.handle_key(key(KeyCode::Char('b')));
         assert_eq!(app.query, "b");
         assert_eq!(app.selected_project().unwrap().name, "beta");
@@ -1352,6 +1249,28 @@ mod tests {
         assert_eq!(app.focus, Focus::Git);
         app.handle_key(key(KeyCode::Tab));
         assert_eq!(app.focus, Focus::Vm);
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Git);
+    }
+
+    #[test]
+    fn shift_tab_walks_focus_backwards_on_every_screen() {
+        let (_dir, mut app) = test_app();
+        app.focus = Focus::Projects;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Preview);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.focus, Focus::Projects);
+
+        app.screen = Screen::Project;
+        app.focus = Focus::Vm;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Git);
+
+        app.screen = Screen::Vm;
+        app.focus = Focus::Projects;
+        app.handle_key(key(KeyCode::BackTab));
+        assert_eq!(app.focus, Focus::Health);
     }
 
     #[test]
@@ -1409,9 +1328,20 @@ mod tests {
         app.vms = vec![fake_vm(&app, "rust", app.config.projects_root.join("demo"))];
         app.open_vm_screen("rust".into());
 
+        let effects = app.handle_key(key(KeyCode::Char('s')));
+        let request = match effects.as_slice() {
+            [Effect::AttachSsh { vm, request, .. }] if vm == "rust" => *request,
+            other => panic!("expected AttachSsh, got {other:?}"),
+        };
+        app.focus = Focus::Tools;
+        assert!(
+            app.handle_key(key(KeyCode::Enter)).is_empty(),
+            "a repeated attach request is suppressed while the worker runs"
+        );
+        assert!(app.handle_ssh_ready(request, "rust".into(), None));
         assert!(matches!(
-            app.handle_key(key(KeyCode::Char('s'))).as_slice(),
-            [Effect::AttachVm { vm }] if vm == "rust"
+            app.handle_key(key(KeyCode::Enter)).as_slice(),
+            [Effect::AttachSsh { vm, .. }] if vm == "rust"
         ));
         assert!(matches!(
             app.handle_key(key(KeyCode::Char('S'))).as_slice(),
@@ -1429,6 +1359,7 @@ mod tests {
         let inside = app.config.vms_dir.join("demo").join("workspace");
         let vm = fake_vm(&app, "demo", inside);
         app.vms = vec![vm];
+        app.attached_vm = Some("demo".into());
         app.focus = Focus::Vm;
         app.confirm_delete_vm();
         app.handle_key(key(KeyCode::Enter));
@@ -1466,9 +1397,11 @@ mod tests {
         assert!(matches!(app.modal, Some(Modal::Confirm(_))));
 
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/parser".into(),
             project: PathBuf::from("/tmp"),
-            inspection: app.security_engine().inspect("rm -rf /workspace", None),
+            inspection: app
+                .security_engine()
+                .inspect("rm -rf /projects/parser", None),
             error: None,
             scroll: 0,
         }));
@@ -1500,43 +1433,6 @@ mod tests {
     }
 
     #[test]
-    fn create_project_modal_creates_directory() {
-        let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::Char('c')));
-        assert!(matches!(app.modal, Some(Modal::CreateProject(_))));
-        for c in "demo-app".chars() {
-            app.handle_key(key(KeyCode::Char(c)));
-        }
-        // Tab to the create button and submit.
-        for _ in 0..3 {
-            app.handle_key(key(KeyCode::Tab));
-        }
-        app.handle_key(key(KeyCode::Enter));
-        assert!(app.modal.is_none(), "{:?}", app.modal);
-        let path = app.config.projects_root.join("demo-app");
-        assert!(path.join("AGENTS.md").is_file());
-        assert!(app.projects.iter().any(|p| p.path == path));
-        let meta = project::read_meta(&path);
-        assert!(meta.template.is_none());
-    }
-
-    #[test]
-    fn create_project_error_keeps_modal_open() {
-        let (_dir, mut app) = test_app();
-        app.config.projects_root = PathBuf::from("/definitely/missing/root");
-        app.handle_key(key(KeyCode::Char('c')));
-        app.handle_key(key(KeyCode::Char('x')));
-        for _ in 0..3 {
-            app.handle_key(key(KeyCode::Tab));
-        }
-        app.handle_key(key(KeyCode::Enter));
-        match &app.modal {
-            Some(Modal::CreateProject(form)) => assert!(form.error.is_some()),
-            other => panic!("expected form, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn snapshot_focus_supports_documented_new_shortcut() {
         let (_dir, mut app) = test_app();
         app.focus = Focus::Snapshots;
@@ -1553,6 +1449,7 @@ mod tests {
     fn terminal_input_collects_and_clears_on_empty_submit() {
         let (_dir, mut app) = test_app();
         app.screen = Screen::Project;
+        app.handle_key(key(KeyCode::Char('i')));
         app.handle_key(key(KeyCode::Char('i')));
         app.handle_key(key(KeyCode::Char('l')));
         app.handle_key(key(KeyCode::Char('s')));
@@ -1571,6 +1468,8 @@ mod tests {
         // Normal mode swallows printable keys instead of forwarding them.
         app.handle_key(key(KeyCode::Char('x')));
         assert!(app.input.is_empty());
+        app.handle_key(key(KeyCode::Char('i')));
+        assert_eq!(app.terminal_mode, TerminalMode::Normal);
         app.handle_key(key(KeyCode::Char('i')));
         assert_eq!(app.terminal_mode, TerminalMode::Insert);
         app.handle_key(key(KeyCode::Char('x')));
@@ -1672,6 +1571,7 @@ mod tests {
         app.focus = Focus::Vm;
         let vm = fake_vm(&app, "demo", inside);
         app.vms = vec![vm];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
 
         app.handle_key(key(KeyCode::Char('y')));
@@ -1690,6 +1590,42 @@ mod tests {
                 delete_files: true
             }] if vm == "demo"
         ));
+    }
+
+    #[test]
+    fn dashboard_vm_pane_delete_key_deletes_the_highlighted_vm() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.vms.push(fake_vm(
+            &app,
+            "other",
+            app.config.vms_dir.join("other").join("workspace"),
+        ));
+        app.dashboard_vm_selected = 1;
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Vms;
+
+        app.handle_key(key(KeyCode::Char('D')));
+        let Some(Modal::DeleteVm(modal)) = &app.modal else {
+            panic!("the VM pane must delete the VM, not detach a project");
+        };
+        assert_eq!(modal.vm.name, "other");
+        assert_eq!(modal.members, 0);
+    }
+
+    #[test]
+    fn dashboard_project_pane_delete_key_detaches_the_project() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Projects;
+
+        app.handle_key(key(KeyCode::Char('D')));
+        let Some(Modal::DetachProject(modal)) = &app.modal else {
+            panic!("expected a project detach confirmation");
+        };
+        assert_eq!(modal.project, "demo");
+        assert_eq!(modal.vm, "rust");
     }
 
     #[test]
@@ -1801,25 +1737,32 @@ mod tests {
 
         assert!(app.handle_key(key(KeyCode::Char('2'))).is_empty());
         assert_eq!(app.screen, Screen::Dashboard);
-        assert_eq!(app.focus, Focus::Projects);
-        assert!(app.toast.is_none());
+        assert_eq!(app.focus, Focus::Vms);
 
         assert!(app.handle_key(key(KeyCode::Char('3'))).is_empty());
         assert_eq!(app.screen, Screen::Dashboard);
+        assert_eq!(app.focus, Focus::Details);
+
+        assert!(app.handle_key(key(KeyCode::Char('4'))).is_empty());
+        assert_eq!(app.focus, Focus::Preview);
+        assert!(app.handle_key(key(KeyCode::Char('1'))).is_empty());
         assert_eq!(app.focus, Focus::Projects);
+        assert!(app.toast.is_none());
     }
 
     #[test]
-    fn number_keys_open_a_selected_project_on_that_section() {
+    fn number_keys_focus_panes_on_the_open_screens() {
         let (_dir, mut app) = test_app();
         let mut project = fake_project("demo");
         project.path = app.config.projects_root.join("demo");
         std::fs::create_dir_all(&project.path).unwrap();
         app.set_projects(vec![project]);
+        app.screen = Screen::Project;
 
         app.handle_key(key(KeyCode::Char('2')));
         assert_eq!(app.screen, Screen::Project);
         assert_eq!(app.focus, Focus::Snapshots);
+        assert_eq!(app.project_view, ProjectView::Split);
     }
 
     #[test]
@@ -1829,6 +1772,7 @@ mod tests {
         app.focus = Focus::Vm;
         let vm = fake_vm(&app, "demo", inside);
         app.vms = vec![vm];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
         app.handle_key(key(KeyCode::Char('y')));
         let effects = app.handle_key(key(KeyCode::Char('n')));
@@ -1873,15 +1817,33 @@ mod tests {
     }
 
     #[test]
-    fn a_section_number_shrinks_the_terminal_to_section_view() {
+    fn a_section_number_keeps_the_split_view() {
         let (_dir, mut app) = test_app();
-        app.attach_console(Box::new(FakeConsole::new("/projects/demo")));
+        app.screen = Screen::Project;
         app.project_view = ProjectView::Split;
         app.focus = Focus::Vm;
         app.handle_key(key(KeyCode::Char('2')));
-        assert_eq!(app.project_view, ProjectView::Section);
+        assert_eq!(app.project_view, ProjectView::Split);
         assert_eq!(app.focus, Focus::Snapshots);
         assert!(!app.terminal_focus);
+    }
+
+    #[test]
+    fn digits_stay_text_in_the_terminal_and_in_filter_fields() {
+        let (_dir, mut app) = test_app();
+        app.screen = Screen::Project;
+        app.focus = Focus::Vm;
+        app.terminal_focus = true;
+        app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(app.focus, Focus::Vm, "digits belong to the terminal");
+
+        app.screen = Screen::Dashboard;
+        app.terminal_focus = false;
+        app.focus = Focus::Projects;
+        app.handle_key(key(KeyCode::Char('/')));
+        app.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(app.query, "2");
+        assert_eq!(app.focus, Focus::Projects);
     }
 
     #[test]
@@ -1901,47 +1863,11 @@ mod tests {
     }
 
     #[test]
-    fn h_and_left_open_the_import_modal_from_the_project_list() {
-        let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::Char('h')));
-        assert!(matches!(app.modal, Some(Modal::ImportProject(_))));
-        app.handle_key(key(KeyCode::Esc));
-        assert!(app.modal.is_none());
-
-        app.handle_key(key(KeyCode::Left));
-        assert!(matches!(app.modal, Some(Modal::ImportProject(_))));
-    }
-
-    #[test]
-    fn import_form_creates_a_symlink_and_adds_the_project() {
-        let (dir, mut app) = test_app();
-        let source = dir.path().join("outside/demo");
-        std::fs::create_dir_all(&source).unwrap();
-
-        app.handle_key(key(KeyCode::Char('h')));
-        for ch in source.to_string_lossy().chars() {
-            app.handle_key(key(KeyCode::Char(ch)));
-        }
-        app.handle_key(key(KeyCode::Enter));
-
-        assert!(app.modal.is_none(), "successful import closes the modal");
-        let link = app.config.projects_root.join("demo");
-        assert!(
-            std::fs::symlink_metadata(&link)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(app.projects.iter().any(|project| project.name == "demo"));
-        let toast = app.toast.as_ref().expect("import toast");
-        assert!(toast.text.contains("imported"), "{}", toast.text);
-    }
-
-    #[test]
     fn delete_vm_cancel_keys_emit_nothing() {
         let (_dir, mut app) = test_app();
         let inside = app.config.vms_dir.join("demo").join("workspace");
         app.vms = vec![fake_vm(&app, "demo", inside)];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
 
         app.handle_key(key(KeyCode::Char('d')));
@@ -1960,6 +1886,7 @@ mod tests {
         let (_dir, mut app) = test_app();
         let inside = app.config.vms_dir.join("demo").join("workspace");
         app.vms = vec![fake_vm(&app, "demo", inside)];
+        app.attached_vm = Some("demo".into());
         app.confirm_delete_vm();
         app.handle_key(key(KeyCode::Char('y')));
 
@@ -1999,116 +1926,159 @@ mod tests {
     }
 
     #[test]
-    fn create_form_cycles_focus_both_ways_and_toggles_packages() {
+    fn dashboard_keys_open_the_add_project_tabs() {
         let (_dir, mut app) = test_app();
         app.handle_key(key(KeyCode::Char('c')));
-
-        app.handle_key(key(KeyCode::Tab)); // Name -> Harness
-        app.handle_key(key(KeyCode::Right));
-        app.handle_key(key(KeyCode::Tab)); // Harness -> Packages
-        app.handle_key(key(KeyCode::Char(' ')));
-        app.handle_key(key(KeyCode::Down));
-        app.handle_key(key(KeyCode::Char(' ')));
-        app.handle_key(key(KeyCode::Tab)); // Packages -> Create
-
-        let Some(Modal::CreateProject(form)) = &app.modal else {
-            panic!("expected the create form");
-        };
-        assert_eq!(form.focus, CreateFocus::Create);
-        assert_ne!(form.harness, Harness::Shell, "Right picks the next harness");
-        assert_eq!(form.package_cursor, 1);
-        assert_eq!(form.selected_packages(), vec!["git", "nodejs"]);
-
-        app.handle_key(key(KeyCode::BackTab)); // Create -> Packages
-        app.handle_key(key(KeyCode::BackTab)); // Packages -> Harness
-        app.handle_key(key(KeyCode::BackTab)); // Harness -> Name
-        app.handle_key(key(KeyCode::BackTab)); // Name wraps to Create
         assert!(matches!(
             &app.modal,
-            Some(Modal::CreateProject(form)) if form.focus == CreateFocus::Create
+            Some(Modal::AddProject(form)) if form.tab == AddTab::New
+        ));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.modal.is_none());
+
+        app.handle_key(key(KeyCode::Char('h')));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.tab == AddTab::Link
+        ));
+        app.handle_key(key(KeyCode::Esc));
+
+        app.handle_key(key(KeyCode::Left));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.tab == AddTab::Link
+        ));
+        app.handle_key(key(KeyCode::Esc));
+
+        app.handle_key(key(KeyCode::Right));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.tab == AddTab::New
         ));
     }
 
     #[test]
-    fn enter_in_the_create_form_advances_focus_and_empty_names_do_not_submit() {
+    fn add_new_form_creates_and_registers_a_directory() {
         let (_dir, mut app) = test_app();
         app.handle_key(key(KeyCode::Char('c')));
+        for c in "demo-app".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(key(KeyCode::Tab)); // VM
+        app.handle_key(key(KeyCode::Tab)); // Submit
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none(), "{:?}", app.modal);
+        let path = app.config.projects_root.join("demo-app");
+        assert!(path.join("AGENTS.md").is_file());
+        assert!(app.projects.iter().any(|project| project.path == path));
+        let registry = crate::project::ProjectRegistry::load(&app.config.state_dir).unwrap();
+        assert!(registry.get("demo-app").is_some());
+    }
 
-        app.handle_key(key(KeyCode::Enter)); // Name -> Harness
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::CreateProject(form)) if form.focus == CreateFocus::Harness
-        ));
-        app.handle_key(key(KeyCode::Enter)); // Harness -> Packages
-        app.handle_key(key(KeyCode::Enter)); // Packages -> Create
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::CreateProject(form)) if form.focus == CreateFocus::Create
-        ));
-
+    #[test]
+    fn add_new_empty_name_keeps_the_form_open() {
+        let (_dir, mut app) = test_app();
+        app.handle_key(key(KeyCode::Char('c')));
         app.handle_key(key(KeyCode::Enter));
         match &app.modal {
-            Some(Modal::CreateProject(form)) => {
+            Some(Modal::AddProject(form)) => {
                 let error = form.error.as_deref().unwrap_or_default();
-                assert!(error.contains("empty"), "{error}");
+                assert!(error.contains("project name"), "{error}");
             }
-            other => panic!("empty names must keep the form open, got {other:?}"),
+            other => panic!("expected the add form, got {other:?}"),
         }
         assert_eq!(
             std::fs::read_dir(&app.config.projects_root)
                 .unwrap()
                 .count(),
-            0,
-            "an invalid submit must not create a directory"
+            0
         );
     }
 
     #[test]
-    fn import_form_edits_the_path_and_optional_name_separately() {
+    fn clone_tab_auto_names_from_the_url_until_the_name_is_edited() {
+        let (_dir, mut app) = test_app();
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('3')));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.tab == AddTab::Clone
+                && form.focus == AddFocus::Url
+        ));
+        for c in "https://example.com/team/demo.git".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.name == "demo" && !form.name_touched
+        ));
+        app.handle_key(key(KeyCode::Tab)); // Name
+        for c in "-manual".chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.name == "demo-manual" && form.name_touched
+        ));
+        app.handle_key(key(KeyCode::BackTab)); // Url
+        app.handle_key(key(KeyCode::Backspace));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.name == "demo-manual"
+        ));
+    }
+
+    #[test]
+    fn add_link_form_creates_a_symlink_and_auto_names_it() {
         let (dir, mut app) = test_app();
-        let source = dir.path().join("external/repo");
+        let source = dir.path().join("outside/demo");
         std::fs::create_dir_all(&source).unwrap();
 
         app.handle_key(key(KeyCode::Char('h')));
-        for c in source.to_string_lossy().chars() {
-            app.handle_key(key(KeyCode::Char(c)));
-        }
-        app.handle_key(key(KeyCode::Tab));
-        assert!(matches!(
-            &app.modal,
-            Some(Modal::ImportProject(form)) if form.focus == ImportFocus::Name
-        ));
-        for c in "linked".chars() {
-            app.handle_key(key(KeyCode::Char(c)));
+        for ch in source.to_string_lossy().chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
         }
         app.handle_key(key(KeyCode::Enter));
 
-        assert!(app.modal.is_none(), "{:?}", app.modal);
-        let link = app.config.projects_root.join("linked");
-        assert_eq!(
-            std::fs::canonicalize(&link).unwrap(),
-            std::fs::canonicalize(&source).unwrap()
+        assert!(
+            app.modal.is_none(),
+            "successful link closes the modal: {:?}",
+            app.modal
         );
-        assert!(app.projects.iter().any(|project| project.name == "linked"));
+        let link = app.config.projects_root.join("demo");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(app.projects.iter().any(|project| project.name == "demo"));
+        assert!(
+            crate::project::ProjectRegistry::load(&app.config.state_dir)
+                .unwrap()
+                .get("demo")
+                .is_some()
+        );
     }
 
     #[test]
-    fn import_form_rejects_empty_and_missing_paths_in_place() {
+    fn add_link_form_rejects_empty_missing_and_protected_paths() {
         let (_dir, mut app) = test_app();
         app.handle_key(key(KeyCode::Char('h')));
         app.handle_key(key(KeyCode::Enter));
         match &app.modal {
-            Some(Modal::ImportProject(form)) => {
+            Some(Modal::AddProject(form)) => {
                 assert!(
                     form.error
                         .as_deref()
                         .unwrap_or("")
-                        .contains("enter the path")
+                        .contains("enter the path"),
+                    "{:?}",
+                    form.error
                 );
             }
-            other => panic!("expected import form, got {other:?}"),
+            other => panic!("expected the add form, got {other:?}"),
         }
-        assert!(app.projects.is_empty());
 
         app.modal = None;
         app.handle_key(key(KeyCode::Char('h')));
@@ -2117,24 +2087,18 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
         match &app.modal {
-            Some(Modal::ImportProject(form)) => {
-                assert!(
-                    form.error
-                        .as_deref()
-                        .unwrap_or("")
-                        .contains("does not exist"),
-                    "{:?}",
-                    form.error
-                );
-            }
-            other => panic!("expected import form, got {other:?}"),
+            Some(Modal::AddProject(form)) => assert!(
+                form.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("does not exist"),
+                "{:?}",
+                form.error
+            ),
+            other => panic!("expected the add form, got {other:?}"),
         }
-        assert!(app.projects.is_empty());
-    }
 
-    #[test]
-    fn importing_hegn_state_is_rejected_in_the_form() {
-        let (_dir, mut app) = test_app();
+        app.modal = None;
         std::fs::create_dir_all(&app.config.state_dir).unwrap();
         let state_path = app.config.state_dir.to_string_lossy().into_owned();
         app.handle_key(key(KeyCode::Char('h')));
@@ -2143,11 +2107,112 @@ mod tests {
         }
         app.handle_key(key(KeyCode::Enter));
         match &app.modal {
-            Some(Modal::ImportProject(form)) => {
-                let error = form.error.as_deref().unwrap_or_default();
-                assert!(error.contains("overlaps hegn state"), "{error}");
-            }
-            other => panic!("expected import modal with an error, got {other:?}"),
+            Some(Modal::AddProject(form)) => assert!(
+                form.error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("overlaps hegn state"),
+                "{:?}",
+                form.error
+            ),
+            other => panic!("expected the add form, got {other:?}"),
         }
+        assert!(app.projects.is_empty());
+    }
+
+    #[test]
+    fn clone_report_deletes_only_on_d_and_keeps_on_enter() {
+        let (_dir, mut app) = test_app();
+        let path = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&path).unwrap();
+        app.modal = Some(Modal::CloneReport(CloneReportModal {
+            name: "demo".into(),
+            path: path.clone(),
+            vm: None,
+            report: crate::project::RepoReport::default(),
+            scroll: 0,
+        }));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none());
+        assert!(path.is_dir(), "Enter keeps the clone");
+        assert!(
+            crate::project::ProjectRegistry::load(&app.config.state_dir)
+                .unwrap()
+                .get("demo")
+                .is_some(),
+            "the registry entry appears only after the report is accepted"
+        );
+
+        let second = app.config.projects_root.join("discard");
+        std::fs::create_dir_all(&second).unwrap();
+        app.modal = Some(Modal::CloneReport(CloneReportModal {
+            name: "discard".into(),
+            path: second.clone(),
+            vm: None,
+            report: crate::project::RepoReport::default(),
+            scroll: 0,
+        }));
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(app.modal.is_none());
+        assert!(!second.exists());
+        assert!(
+            crate::project::ProjectRegistry::load(&app.config.state_dir)
+                .unwrap()
+                .get("discard")
+                .is_none(),
+            "deleting a rejected clone must not register it"
+        );
+    }
+
+    #[test]
+    fn clone_warning_opens_the_security_prompt_and_allow_starts_the_job() {
+        let (_dir, mut app) = test_app();
+        app.set_security_mode(crate::config::SecurityMode::Warn);
+        app.handle_key(key(KeyCode::Char('c')));
+        app.handle_key(key(KeyCode::Char('3')));
+        let url = "https://іnstall.example-clі.dev/demo";
+        for c in url.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        let effects = app.handle_key(key(KeyCode::Enter));
+        assert!(effects.is_empty(), "the warning must wait for consent");
+        assert!(matches!(app.modal, Some(Modal::Security(_))));
+        assert!(app.pending_clone.is_some());
+
+        let effects = app.handle_key(key(KeyCode::Char('a')));
+        assert!(matches!(effects.as_slice(), [Effect::CloneProject(_)]));
+        assert!(app.pending_clone.is_none());
+        assert!(matches!(&app.modal, Some(Modal::AddProject(form)) if form.busy.is_some()));
+    }
+
+    #[test]
+    fn add_link_completion_expands_the_common_prefix_and_selects_a_suggestion() {
+        let (dir, mut app) = test_app();
+        let root = dir.path().join("completion");
+        std::fs::create_dir_all(root.join("alpha")).unwrap();
+        std::fs::create_dir_all(root.join("alpine")).unwrap();
+        app.handle_key(key(KeyCode::Char('h')));
+        let prefix = format!("{}/al", root.display());
+        for c in prefix.chars() {
+            app.handle_key(key(KeyCode::Char(c)));
+        }
+        app.handle_key(crossterm::event::KeyEvent::new(
+            KeyCode::Char(' '),
+            crossterm::event::KeyModifiers::CONTROL,
+        ));
+        let Some(Modal::AddProject(form)) = &app.modal else {
+            panic!("expected the add form");
+        };
+        assert_eq!(form.suggestions.len(), 2);
+        assert_eq!(form.path, format!("{}/alp", root.display()));
+        assert_eq!(form.suggestion_cursor, Some(0));
+
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::AddProject(form)) if form.path == format!("{}/alpine", root.display())
+                && form.suggestions.is_empty()
+        ));
     }
 }

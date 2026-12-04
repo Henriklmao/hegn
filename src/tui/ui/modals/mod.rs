@@ -7,32 +7,26 @@ use ratatui::layout::Rect;
 use crate::tui::app::{ActionId, App, Modal};
 
 use super::ModalHits;
-use super::screens::footer::FooterDef;
 use super::theme::{RED, YELLOW};
+use super::widgets::Hint;
 
+mod add_project;
 mod assign;
 mod config;
-mod create;
 mod create_vm;
 mod delete;
 mod doctor;
 mod fork;
 mod help;
-mod import;
 mod message;
+mod palette;
 mod security;
 
 pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) -> ModalHits {
     match modal {
+        Modal::Palette(state) => palette::render_palette(frame, app, state, area),
         Modal::Config(form) => config::render_config_form(frame, app, form, area),
-        Modal::Help(help) => {
-            let (footer, scroll) = help::render_help(frame, app, help, area);
-            ModalHits {
-                footer,
-                scroll,
-                ..ModalHits::default()
-            }
-        }
+        Modal::Help(help) => help::render_help(frame, app, help, area),
         Modal::Doctor(modal) => {
             let (footer, scroll) = doctor::render_doctor(frame, app, modal, area);
             ModalHits {
@@ -65,11 +59,7 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 message,
                 RED,
                 *scroll,
-                &[FooterDef {
-                    key: "Esc",
-                    label: "Close",
-                    action: ActionId::Close,
-                }],
+                &[Hint::new("Esc", "Close", ActionId::Close, "hegn --help")],
             );
             ModalHits {
                 footer,
@@ -91,16 +81,8 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 YELLOW,
                 prompt.scroll,
                 &[
-                    FooterDef {
-                        key: "y",
-                        label: "Confirm",
-                        action: ActionId::Confirm,
-                    },
-                    FooterDef {
-                        key: "n",
-                        label: "Cancel",
-                        action: ActionId::Cancel,
-                    },
+                    Hint::new("y", "Confirm", ActionId::Confirm, "hegn --help"),
+                    Hint::new("n", "Cancel", ActionId::Cancel, "hegn --help"),
                 ],
             );
             ModalHits {
@@ -109,40 +91,15 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 ..ModalHits::default()
             }
         }
-        Modal::CreateProject(form) => {
-            let (footer, scroll) = create::render_create_form(frame, app, form, area);
-            ModalHits {
-                footer,
-                scroll,
-                ..ModalHits::default()
-            }
-        }
-        Modal::CreateVm(form) => {
-            let (footer, scroll) = create_vm::render_create_vm_form(frame, app, form, area);
-            ModalHits {
-                footer,
-                scroll,
-                ..ModalHits::default()
-            }
-        }
-        Modal::ImportProject(form) => {
-            ModalHits::buttons(import::render_import_form(frame, app, form, area))
-        }
+        Modal::AddProject(form) => add_project::render_add_project(frame, app, form, area),
+        Modal::CloneReport(modal) => add_project::render_clone_report(frame, app, modal, area),
+        Modal::CreateVm(form) => create_vm::render_create_vm_form(frame, app, form, area),
         Modal::AssignProject(form) => assign::render_assign_project(frame, app, form, area),
         Modal::DetachProject(modal) => assign::render_detach_project(frame, app, modal, area),
-        Modal::ForkWorkspace(form) => {
-            ModalHits::buttons(fork::render_fork_workspace(frame, app, form, area))
-        }
+        Modal::ForkWorkspace(form) => fork::render_fork_workspace(frame, app, form, area),
         Modal::DeleteVm(modal) => delete::render_delete_vm(frame, app, modal, area),
         Modal::DeleteProject(modal) => delete::render_delete_project(frame, app, modal, area),
-        Modal::ProjectConfig(form) => {
-            let (footer, scroll) = config::render_project_config(frame, app, form, area);
-            ModalHits {
-                footer,
-                scroll,
-                ..ModalHits::default()
-            }
-        }
+        Modal::ProjectConfig(form) => config::render_project_config(frame, app, form, area),
     }
 }
 
@@ -175,15 +132,15 @@ mod tests {
 
         let engine = SecurityEngine::default();
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/demo".into(),
             project: PathBuf::from("/projects/demo"),
-            inspection: engine.inspect("rm -rf /workspace", None),
+            inspection: engine.inspect("rm -rf /projects/demo", None),
             error: None,
             scroll: 0,
         }));
         let (text, hits) = render(&app);
-        assert!(text.contains("<a> Allow once"), "{text}");
-        assert!(text.contains("<d> Deny"), "{text}");
+        assert!(text.contains("<a> allow"), "{text}");
+        assert!(text.contains("<d> deny"), "{text}");
         assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Allow));
         assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Deny));
     }

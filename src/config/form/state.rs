@@ -129,6 +129,22 @@ impl ConfigForm {
         true
     }
 
+    /// Select a page by its 1-based number, as printed on the tab bar.
+    ///
+    /// Out-of-range digits are a no-op. Returns `false` when the page did not
+    /// change, either because the digit is past the last page or because an
+    /// open inline edit failed to commit.
+    pub fn select_page_number(&mut self, number: usize) -> bool {
+        let Some(page) = number
+            .checked_sub(1)
+            .and_then(|index| self.pages().get(index))
+            .copied()
+        else {
+            return false;
+        };
+        self.set_page(page)
+    }
+
     /// Cycle through the pages with `[`/`]`.
     pub fn cycle_page(&mut self, delta: isize) {
         let pages = self.pages();
@@ -478,6 +494,14 @@ impl ConfigForm {
                 self.cycle_page(1);
                 FormOutcome::Stay
             }
+            // Digits select a tab by its number. Text fields consume them
+            // earlier through the edit branch, so typing still works.
+            KeyCode::Char(digit @ '1'..='9') if !ctrl && !alt => {
+                if let Some(number) = digit.to_digit(10) {
+                    self.select_page_number(number as usize);
+                }
+                FormOutcome::Stay
+            }
             _ => FormOutcome::Stay,
         }
     }
@@ -727,6 +751,68 @@ mod tests {
         assert_eq!(
             form.selected_field(),
             Some(ConfigField::Profile(Harness::ClaudeCode))
+        );
+    }
+
+    #[test]
+    fn digits_select_the_numbered_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut form =
+            ConfigForm::global(global_config(dir.path()), dir.path().join("config.toml"));
+        assert_eq!(form.page(), ConfigPage::General);
+
+        assert_eq!(form.handle_key(key(KeyCode::Char('2'))), FormOutcome::Stay);
+        assert_eq!(form.page(), ConfigPage::Profiles);
+        assert_eq!(
+            form.selected_field(),
+            Some(ConfigField::Profile(Harness::Opencode))
+        );
+
+        assert_eq!(form.handle_key(key(KeyCode::Char('3'))), FormOutcome::Stay);
+        assert_eq!(form.page(), ConfigPage::LocalLlm);
+        assert_eq!(form.selected_field(), Some(ConfigField::LocalEndpoints));
+
+        assert_eq!(form.handle_key(key(KeyCode::Char('1'))), FormOutcome::Stay);
+        assert_eq!(form.page(), ConfigPage::General);
+    }
+
+    #[test]
+    fn out_of_range_digits_keep_the_current_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut form =
+            ConfigForm::global(global_config(dir.path()), dir.path().join("config.toml"));
+        assert_eq!(form.handle_key(key(KeyCode::Char('9'))), FormOutcome::Stay);
+        assert_eq!(form.page(), ConfigPage::General);
+        assert!(
+            form.error.is_none(),
+            "an unused digit must not report an error"
+        );
+
+        let config = global_config(dir.path());
+        let vm = VmConfig::from_config(&config, "demo", None);
+        let mut form = ConfigForm::vm(vm, config);
+        assert_eq!(form.handle_key(key(KeyCode::Char('2'))), FormOutcome::Stay);
+        assert_eq!(
+            form.page(),
+            ConfigPage::General,
+            "a VM has only the general page"
+        );
+    }
+
+    #[test]
+    fn digits_type_into_an_open_edit_instead_of_switching_pages() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut form =
+            ConfigForm::global(global_config(dir.path()), dir.path().join("config.toml"));
+        select(&mut form, ConfigField::SharedTag);
+        form.activate();
+        assert!(form.is_editing());
+        form.handle_key(key(KeyCode::Char('2')));
+        assert_eq!(form.page(), ConfigPage::General);
+        assert!(
+            form.editing_buffer(ConfigField::SharedTag)
+                .is_some_and(|buffer| buffer.ends_with('2')),
+            "the digit belongs in the edit buffer"
         );
     }
 

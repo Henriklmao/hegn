@@ -24,19 +24,26 @@ pub struct Owner {
 
 /// The owner hegn should leave its state to.
 ///
-/// When running as root through `sudo`, that is the invoking user from
-/// `SUDO_UID`/`SUDO_GID`. Without those variables root keeps root ownership:
-/// guessing a different user would be worse than the leftover.
+/// When running as root through `sudo` or `pkexec`, that is the invoking user
+/// from `SUDO_UID`/`SUDO_GID` or `PKEXEC_UID`. Without those variables root
+/// keeps root ownership: guessing a different user would be worse than the
+/// leftover.
 pub fn invoking_owner() -> Owner {
     // Safety: geteuid/getegid have no preconditions and cannot fail.
     let euid = unsafe { libc::geteuid() };
-    if euid == 0
-        && let Some(uid) = sudo_id("SUDO_UID")
-    {
-        return Owner {
-            uid,
-            gid: sudo_id("SUDO_GID"),
-        };
+    if euid == 0 {
+        if let Some(uid) = sudo_id("SUDO_UID") {
+            return Owner {
+                uid,
+                gid: sudo_id("SUDO_GID").or_else(|| primary_gid_for_uid(uid)),
+            };
+        }
+        if let Some(uid) = sudo_id("PKEXEC_UID") {
+            return Owner {
+                uid,
+                gid: primary_gid_for_uid(uid),
+            };
+        }
     }
     Owner {
         uid: euid,
@@ -46,6 +53,29 @@ pub fn invoking_owner() -> Owner {
 
 fn sudo_id(name: &str) -> Option<u32> {
     std::env::var(name).ok()?.parse::<u32>().ok()
+}
+
+fn primary_gid_for_uid(uid: u32) -> Option<u32> {
+    let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buf = vec![0u8; 4096];
+    let mut result: *mut libc::passwd = std::ptr::null_mut();
+    // Safety: getpwuid_r writes into our stack passwd struct and heap buffer
+    // without touching global static buffers, so it is thread-safe.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            uid,
+            pwd.as_mut_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+            &mut result,
+        )
+    };
+    if rc == 0 && !result.is_null() {
+        let pwd = unsafe { pwd.assume_init() };
+        Some(pwd.pw_gid)
+    } else {
+        None
+    }
 }
 
 /// Whether `metadata` belongs to a different user or group than `owner`.
@@ -87,33 +117,51 @@ pub fn adopt_owner(root: &Path, owner: Owner) -> io::Result<()> {
         }
         Err(error) => return Err(hand_error(root, error)),
     };
-    let mut pending: Vec<(OwnedFd, PathBuf)> = vec![(root_fd, root.to_path_buf())];
-    while let Some((fd, path)) = pending.pop() {
+    struct DirFrame {
+        fd: OwnedFd,
+        path: PathBuf,
+        entries: std::vec::IntoIter<std::ffi::OsString>,
+    }
+
+    let push_dir = |fd: OwnedFd, path: PathBuf| -> io::Result<DirFrame> {
         let metadata = fstat(fd.as_raw_fd()).map_err(|error| hand_error(&path, error))?;
         if needs_hand(&metadata, owner) {
             fchown(fd.as_raw_fd(), owner).map_err(|error| hand_error(&path, error))?;
         }
         let names = entry_names(fd.as_raw_fd()).map_err(|error| hand_error(&path, error))?;
-        for name in names {
-            let c_name = CString::new(name.as_os_str().as_bytes()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "file name contains a NUL byte")
-            })?;
-            let child = path.join(&name);
-            let metadata =
-                fstatat(fd.as_raw_fd(), &c_name).map_err(|error| hand_error(&child, error))?;
-            match metadata.st_mode & libc::S_IFMT {
-                libc::S_IFLNK => {}
-                libc::S_IFDIR => {
-                    let child_fd = open_dir_at(fd.as_raw_fd(), &c_name)
-                        .map_err(|error| hand_error(&child, error))?;
-                    pending.push((child_fd, child));
-                }
-                _ if needs_hand(&metadata, owner) => {
-                    fchownat(fd.as_raw_fd(), &c_name, owner)
-                        .map_err(|error| hand_error(&child, error))?;
-                }
-                _ => {}
+        Ok(DirFrame {
+            fd,
+            path,
+            entries: names.into_iter(),
+        })
+    };
+
+    // Keep only the active DFS ancestor chain open (`O(depth)` descriptors) so
+    // wide trees with thousands of subdirectories cannot hit `EMFILE`.
+    let mut stack = vec![push_dir(root_fd, root.to_path_buf())?];
+    while let Some(frame) = stack.last_mut() {
+        let Some(name) = frame.entries.next() else {
+            stack.pop();
+            continue;
+        };
+        let c_name = CString::new(name.as_os_str().as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "file name contains a NUL byte")
+        })?;
+        let child = frame.path.join(&name);
+        let metadata =
+            fstatat(frame.fd.as_raw_fd(), &c_name).map_err(|error| hand_error(&child, error))?;
+        match metadata.st_mode & libc::S_IFMT {
+            libc::S_IFLNK => {}
+            libc::S_IFDIR => {
+                let child_fd = open_dir_at(frame.fd.as_raw_fd(), &c_name)
+                    .map_err(|error| hand_error(&child, error))?;
+                stack.push(push_dir(child_fd, child)?);
             }
+            _ if needs_hand(&metadata, owner) => {
+                fchownat(frame.fd.as_raw_fd(), &c_name, owner)
+                    .map_err(|error| hand_error(&child, error))?;
+            }
+            _ => {}
         }
     }
     Ok(())

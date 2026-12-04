@@ -8,7 +8,7 @@
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{Read, Seek};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -19,7 +19,7 @@ use crate::vm::config::VmConfig;
 use super::PROFILE_VERSION;
 use super::fs::{
     DirFd, EntryKind, copy_file_private, copy_open_source_to_file, ensure_real_dir, remove_path,
-    repaired_warning,
+    repaired_warning, temporary_name,
 };
 use super::model::{ProfilePlan, ProfileShare, SyncBackReport, SyncReport};
 use super::store::{ProfileLayout, ProfileState, ProfileStore, StoredFile, StoredSkill};
@@ -46,13 +46,15 @@ pub fn prepare_for_start(config: &Config, vm: &VmConfig) -> Result<ProfilePlan> 
 /// immediately.
 pub fn sync_skills(config: &Config, vm: &VmConfig) -> Result<SyncReport> {
     let store = ProfileStore::new(config);
-    let profile = store.load(vm.harness)?;
+    let resolved = store.resolve(vm)?;
+    let configs = resolved.configs();
+    let profile = resolved.profile;
     let mut report = SyncReport {
         vm: vm.name.clone(),
         harness: vm.harness,
         sources: 0,
         copied_files: 0,
-        warnings: Vec::new(),
+        warnings: resolved.warnings,
     };
     let layout = ProfileLayout::new(config, vm)?;
     let mut state = layout
@@ -61,11 +63,23 @@ pub fn sync_skills(config: &Config, vm: &VmConfig) -> Result<SyncReport> {
         .unwrap_or_else(|| ProfileState {
             version: PROFILE_VERSION,
             harness: vm.harness,
+            profiles: configs.clone(),
             files: Vec::new(),
             skills: Vec::new(),
         });
+    state.profiles = configs;
     let previous_skills = state.skills.clone();
     state.skills.clear();
+    // Open the guest-writable bundle root and descend component-by-component
+    // via DirFd (`O_NOFOLLOW`) so a guest-planted `bundle/skills` symlink or
+    // live TOCTOU race can never redirect host writes outside the VM bundle.
+    if super::fs::ensure_usable_dir(&layout.bundle_dir)? {
+        report
+            .warnings
+            .push(super::fs::repaired_warning(&layout.bundle_dir));
+    }
+    let bundle_fd = DirFd::open_source_root(&layout.bundle_dir)?;
+    let skills_fd = bundle_fd.ensure_real_dir_at(OsStr::new("skills"))?;
     for skill in profile.skills.iter() {
         let source = expand_home(&skill.source);
         if !source.is_dir() {
@@ -73,8 +87,10 @@ pub fn sync_skills(config: &Config, vm: &VmConfig) -> Result<SyncReport> {
                 .warnings
                 .push(format!("skill source {} is missing", source.display()));
             let bundle = skill_bundle_id(&source, &skill.target);
-            if layout.skills_dir().join(&bundle).exists()
-                && let Some(previous) = previous_skills.iter().find(|s| s.bundle == bundle)
+            if matches!(
+                skills_fd.kind_at(OsStr::new(&bundle))?,
+                Some(EntryKind::Dir)
+            ) && let Some(previous) = previous_skills.iter().find(|s| s.bundle == bundle)
             {
                 state.skills.push(previous.clone());
             }
@@ -82,8 +98,8 @@ pub fn sync_skills(config: &Config, vm: &VmConfig) -> Result<SyncReport> {
         }
         report.sources += 1;
         let bundle = skill_bundle_id(&source, &skill.target);
-        let dest = layout.skills_dir().join(&bundle);
-        let (copied, mut warnings) = merge_tree(&source, &dest, false)?;
+        let dest_fd = skills_fd.ensure_real_dir_at(OsStr::new(&bundle))?;
+        let (copied, mut warnings) = merge_tree_fd(&source, &dest_fd)?;
         report.copied_files += copied;
         report.warnings.append(&mut warnings);
         upsert_skill(&mut state, &source, &skill.target, &bundle, skill.sync_back);
@@ -122,40 +138,44 @@ pub fn sync_skills_back(config: &Config, vm: &VmConfig, dry_run: bool) -> Result
         dry_run,
         warnings: Vec::new(),
     };
+    let bundle_fd = DirFd::open_source_root(&layout.bundle_dir)?;
+    let skills_fd = match bundle_fd.kind_at(OsStr::new("skills"))? {
+        Some(EntryKind::Dir) => Some(bundle_fd.open_dir_at(OsStr::new("skills"))?),
+        _ => None,
+    };
     for skill in &state.skills {
         if !skill.sync_back {
             continue;
         }
-        let bundle = layout.skills_dir().join(&skill.bundle);
-        let real_dir = fs::symlink_metadata(&bundle)
-            .map(|metadata| metadata.is_dir() && !metadata.file_type().is_symlink())
-            .unwrap_or(false);
-        if !real_dir {
+        let bundle_path = layout.skills_dir().join(&skill.bundle);
+        let Some(skills_fd) = &skills_fd else {
             report.warnings.push(format!(
                 "refusing skill copy {} (not a real directory)",
-                bundle.display()
+                bundle_path.display()
             ));
             continue;
+        };
+        let source_fd = match skills_fd.kind_at(OsStr::new(&skill.bundle))? {
+            Some(EntryKind::Dir) => skills_fd.open_dir_at(OsStr::new(&skill.bundle))?,
+            _ => {
+                report.warnings.push(format!(
+                    "refusing skill copy {} (not a real directory)",
+                    bundle_path.display()
+                ));
+                continue;
+            }
+        };
+        let destination = expand_home(&skill.source);
+        if dry_run {
+            let dest_fd = DirFd::open_root(&destination).ok();
+            copy_back_entries_dry(&source_fd, dest_fd.as_ref(), &destination, &mut report)?;
+        } else {
+            ensure_backup_root(&destination)?;
+            let root = DirFd::open_root(&destination)?;
+            copy_back_entries(&source_fd, &root, &mut report)?;
         }
-        let source = expand_home(&skill.source);
-        copy_back_tree(&bundle, &source, dry_run, &mut report)?;
     }
     Ok(report)
-}
-
-fn copy_back_tree(
-    bundle: &Path,
-    destination: &Path,
-    dry_run: bool,
-    report: &mut SyncBackReport,
-) -> Result<()> {
-    if dry_run {
-        return copy_back_tree_dry(bundle, destination, report);
-    }
-    let source = DirFd::open_source_root(bundle)?;
-    ensure_backup_root(destination)?;
-    let root = DirFd::open_root(destination)?;
-    copy_back_entries(&source, &root, report)
 }
 
 /// The source root may be a symlink; only descendants are no-follow.
@@ -175,6 +195,7 @@ fn copy_back_entries(
     destination: &DirFd,
     report: &mut SyncBackReport,
 ) -> Result<()> {
+    let mut wrote_any = false;
     for name in source.entries()? {
         let from = source.path().join(&name);
         match source.kind_at(&name)? {
@@ -230,10 +251,10 @@ fn copy_back_entries(
                 let result = (|| -> Result<()> {
                     let metadata = copy_open_source_to_file(&mut input, &mut output)?;
                     output.sync_all()?;
-                    let mode = (metadata.permissions().mode() & 0o755) | 0o600;
+                    // Never propagate guest-controlled group/other mode bits (0o055).
+                    let mode = (metadata.permissions().mode() & 0o700) | 0o600;
                     output.set_permissions(fs::Permissions::from_mode(mode))?;
                     destination.rename_at(OsStr::new(&tmp_name), &name)?;
-                    destination.sync()?;
                     Ok(())
                 })();
                 drop(output);
@@ -241,6 +262,7 @@ fn copy_back_entries(
                     let _ = destination.unlink_at(OsStr::new(&tmp_name));
                 }
                 result?;
+                wrote_any = true;
             }
             None => {
                 report
@@ -257,51 +279,89 @@ fn copy_back_entries(
             }
         }
     }
+    if wrote_any {
+        destination.sync()?;
+    }
     Ok(())
 }
 
-/// Read-only walk used by `--dry-run`; it never creates or replaces anything.
-fn copy_back_tree_dry(
-    bundle: &Path,
-    destination: &Path,
+/// Read-only descriptor-relative walk used by `--dry-run`; it never creates or
+/// replaces anything and never follows guest symlinks or reads full files into RAM.
+fn copy_back_entries_dry(
+    source: &DirFd,
+    destination: Option<&DirFd>,
+    dest_path: &Path,
     report: &mut SyncBackReport,
 ) -> Result<()> {
-    for entry in
-        fs::read_dir(bundle).with_context(|| format!("failed to read {}", bundle.display()))?
-    {
-        let entry = entry?;
-        let from = entry.path();
-        let to = destination.join(entry.file_name());
-        let metadata = fs::symlink_metadata(&from)?;
-        if metadata.file_type().is_symlink() {
-            report.warnings.push(format!(
-                "skipped symlink {} (only regular files are synced back)",
-                from.display()
-            ));
-            report.skipped_files += 1;
-        } else if metadata.is_dir() {
-            copy_back_tree_dry(&from, &to, report)?;
-        } else if metadata.is_file() {
-            if let Ok(existing) = fs::symlink_metadata(&to)
-                && existing.file_type().is_symlink()
-            {
-                report
-                    .warnings
-                    .push(format!("refusing to replace host symlink {}", to.display()));
+    for name in source.entries()? {
+        let from = source.path().join(&name);
+        let to = dest_path.join(&name);
+        match source.kind_at(&name)? {
+            Some(EntryKind::Symlink) => {
+                report.warnings.push(format!(
+                    "skipped symlink {} (only regular files are synced back)",
+                    from.display()
+                ));
                 report.skipped_files += 1;
-                continue;
             }
-            if same_contents(&from, &to)? {
-                report.skipped_files += 1;
-            } else {
+            Some(EntryKind::Dir) => {
+                let child_dest = if let Some(dest) = destination {
+                    match dest.kind_at(&name)? {
+                        Some(EntryKind::Symlink) => {
+                            bail!("refusing symlinked profile directory {}", to.display());
+                        }
+                        Some(EntryKind::Dir) => Some(dest.open_dir_at(&name)?),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
+                let child_source = source.open_dir_at(&name)?;
+                copy_back_entries_dry(&child_source, child_dest.as_ref(), &to, report)?;
+            }
+            Some(EntryKind::File) => {
+                if let Some(dest) = destination {
+                    match dest.kind_at(&name)? {
+                        Some(EntryKind::Symlink) => {
+                            report
+                                .warnings
+                                .push(format!("refusing to replace host symlink {}", to.display()));
+                            report.skipped_files += 1;
+                            continue;
+                        }
+                        Some(EntryKind::Dir) => {
+                            report.warnings.push(format!(
+                                "destination {} is a directory; skipping file",
+                                to.display()
+                            ));
+                            report.skipped_files += 1;
+                            continue;
+                        }
+                        Some(EntryKind::File) => {
+                            let mut input = source.open_file_read_at(&name)?;
+                            if same_contents_at(dest, &name, &mut input)? {
+                                report.skipped_files += 1;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 report.copied_files += 1;
             }
-        } else {
-            report.warnings.push(format!(
-                "skipped special file {} (only regular files are synced back)",
-                from.display()
-            ));
-            report.skipped_files += 1;
+            None => {
+                report
+                    .warnings
+                    .push(format!("skipped vanished entry {}", from.display()));
+                report.skipped_files += 1;
+            }
+            Some(EntryKind::Other) => {
+                report.warnings.push(format!(
+                    "skipped special file {} (only regular files are synced back)",
+                    from.display()
+                ));
+                report.skipped_files += 1;
+            }
         }
     }
     Ok(())
@@ -333,17 +393,11 @@ fn same_contents_at(destination: &DirFd, name: &OsStr, source: &mut fs::File) ->
     }
 }
 
-fn temporary_name() -> String {
-    let nonce = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or_default();
-    format!(".hegn-sync-{}-{nonce}", std::process::id())
-}
-
 fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<ProfilePlan> {
     let store = ProfileStore::new(config);
-    let profile = store.load(vm.harness)?;
+    let resolved = store.resolve(vm)?;
+    let configs = resolved.configs();
+    let profile = resolved.profile;
     let layout = ProfileLayout::new(config, vm)?;
     let previous = layout
         .load_state()
@@ -356,13 +410,15 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
     .unwrap_or_else(|| ProfileState {
         version: PROFILE_VERSION,
         harness: vm.harness,
+        profiles: configs.clone(),
         files: Vec::new(),
         skills: Vec::new(),
     });
+    state.profiles = configs.clone();
     let mut plan = ProfilePlan {
         packages: profile.packages.clone(),
         share: None,
-        warnings: Vec::new(),
+        warnings: resolved.warnings,
     };
 
     if refresh == Refresh::Start {
@@ -426,11 +482,14 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
     }
 
     // Skills are seeded once. On later starts the per-VM copy is kept so
-    // guest-created skills survive a reboot and can be synced back.
+    // guest-created skills survive a reboot and can be synced back. All
+    // destination operations stay descriptor-relative below `bundle_dir`.
+    let bundle_fd = DirFd::open_source_root(&layout.bundle_dir)?;
+    let skills_fd = bundle_fd.ensure_real_dir_at(OsStr::new("skills"))?;
     for skill in profile.skills.iter() {
         let source = expand_home(&skill.source);
         let bundle = skill_bundle_id(&source, &skill.target);
-        let dest = layout.skills_dir().join(&bundle);
+        let bundle_name = OsStr::new(&bundle);
         if !source.is_dir() {
             if refresh == Refresh::Skills {
                 plan.warnings
@@ -438,7 +497,7 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
             }
             // Keep a previous mapping when only the host source disappeared
             // temporarily; the per-VM copy may still hold guest edits.
-            if dest.exists()
+            if matches!(skills_fd.kind_at(bundle_name)?, Some(EntryKind::Dir))
                 && let Some(previous) = previous
                     .as_ref()
                     .and_then(|state| state.skills.iter().find(|s| s.bundle == bundle))
@@ -448,7 +507,8 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
             continue;
         }
         if refresh == Refresh::Skills {
-            let (copied, mut warnings) = merge_tree(&source, &dest, false)?;
+            let dest_fd = skills_fd.ensure_real_dir_at(bundle_name)?;
+            let (copied, mut warnings) = merge_tree_fd(&source, &dest_fd)?;
             if copied > 0 {
                 plan.warnings.push(format!(
                     "copied {copied} file(s) from {} into the VM skill copy",
@@ -456,8 +516,10 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
                 ));
             }
             plan.warnings.append(&mut warnings);
-        } else if !dest.exists() {
-            let (_, mut warnings) = copy_tree(&source, &dest, false)?;
+        } else if !matches!(skills_fd.kind_at(bundle_name)?, Some(EntryKind::Dir)) {
+            skills_fd.remove_entry_at(bundle_name)?;
+            let dest_fd = skills_fd.ensure_real_dir_at(bundle_name)?;
+            let (_, mut warnings) = copy_tree_fd(&source, &dest_fd)?;
             plan.warnings.append(&mut warnings);
         }
         upsert_skill(&mut state, &source, &skill.target, &bundle, skill.sync_back);
@@ -470,7 +532,7 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
     if has_payload {
         plan.share = Some(ProfileShare {
             bundle_dir: layout.bundle_dir.clone(),
-            manifest_id: profile.manifest_id(&manifest, &env),
+            manifest_id: profile.manifest_id(&configs, &manifest, &env),
         });
     }
     Ok(plan)
@@ -508,11 +570,7 @@ fn upsert_skill(
     });
 }
 
-fn copy_tree(source: &Path, dest: &Path, merge: bool) -> Result<(usize, Vec<String>)> {
-    if !merge {
-        remove_path(dest)?;
-    }
-    ensure_real_dir(dest)?;
+fn copy_tree_fd(source: &Path, dest: &DirFd) -> Result<(usize, Vec<String>)> {
     let mut copied = 0;
     let mut warnings = Vec::new();
     for entry in
@@ -520,7 +578,7 @@ fn copy_tree(source: &Path, dest: &Path, merge: bool) -> Result<(usize, Vec<Stri
     {
         let entry = entry?;
         let from = entry.path();
-        let to = dest.join(entry.file_name());
+        let name = entry.file_name();
         let metadata = fs::symlink_metadata(&from)?;
         if metadata.file_type().is_symlink() {
             warnings.push(format!(
@@ -528,11 +586,12 @@ fn copy_tree(source: &Path, dest: &Path, merge: bool) -> Result<(usize, Vec<Stri
                 from.display()
             ));
         } else if metadata.is_dir() {
-            let (child_copied, mut child_warnings) = copy_tree(&from, &to, merge)?;
+            let child_dest = dest.ensure_real_dir_at(&name)?;
+            let (child_copied, mut child_warnings) = copy_tree_fd(&from, &child_dest)?;
             copied += child_copied;
             warnings.append(&mut child_warnings);
         } else if metadata.is_file() {
-            copy_file_private(&from, &to, true)?;
+            dest.copy_file_at(&from, &name, true)?;
             copied += 1;
         } else {
             warnings.push(format!(
@@ -544,15 +603,9 @@ fn copy_tree(source: &Path, dest: &Path, merge: bool) -> Result<(usize, Vec<Stri
     Ok((copied, warnings))
 }
 
-/// Copy host files into an existing bundle without deleting guest-only files.
-fn merge_tree(source: &Path, dest: &Path, dry_run: bool) -> Result<(usize, Vec<String>)> {
-    if dry_run {
-        return Ok((0, Vec::new()));
-    }
-    if !dest.exists() {
-        return copy_tree(source, dest, false);
-    }
-    ensure_real_dir(dest)?;
+/// Copy host files into an existing bundle directory descriptor without
+/// deleting guest-only files or following guest-planted symlinks.
+fn merge_tree_fd(source: &Path, dest: &DirFd) -> Result<(usize, Vec<String>)> {
     let mut copied = 0;
     let mut warnings = Vec::new();
     for entry in
@@ -560,7 +613,7 @@ fn merge_tree(source: &Path, dest: &Path, dry_run: bool) -> Result<(usize, Vec<S
     {
         let entry = entry?;
         let from = entry.path();
-        let to = dest.join(entry.file_name());
+        let name = entry.file_name();
         let metadata = fs::symlink_metadata(&from)?;
         if metadata.file_type().is_symlink() {
             warnings.push(format!(
@@ -568,14 +621,21 @@ fn merge_tree(source: &Path, dest: &Path, dry_run: bool) -> Result<(usize, Vec<S
                 from.display()
             ));
         } else if metadata.is_dir() {
-            let (child_copied, mut child_warnings) = merge_tree(&from, &to, false)?;
+            let child_dest = dest.ensure_real_dir_at(&name)?;
+            let (child_copied, mut child_warnings) = merge_tree_fd(&from, &child_dest)?;
             copied += child_copied;
             warnings.append(&mut child_warnings);
         } else if metadata.is_file() {
-            if same_contents(&from, &to)? {
+            let mut src_file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+                .open(&from)
+                .with_context(|| format!("failed to open {}", from.display()))?;
+            if same_contents_at(dest, &name, &mut src_file)? {
                 continue;
             }
-            copy_file_private(&from, &to, true)?;
+            drop(src_file);
+            dest.copy_file_at(&from, &name, false)?;
             copied += 1;
         } else {
             warnings.push(format!(
@@ -587,16 +647,13 @@ fn merge_tree(source: &Path, dest: &Path, dry_run: bool) -> Result<(usize, Vec<S
     Ok((copied, warnings))
 }
 
-fn same_contents(a: &Path, b: &Path) -> Result<bool> {
-    let a_meta = match fs::symlink_metadata(b) {
-        Ok(meta) if meta.is_file() => meta,
-        _ => return Ok(false),
-    };
-    let b_meta = fs::metadata(a)?;
-    if a_meta.len() != b_meta.len() {
-        return Ok(false);
+fn copy_tree(source: &Path, dest: &Path, merge: bool) -> Result<(usize, Vec<String>)> {
+    if !merge {
+        remove_path(dest)?;
     }
-    Ok(fs::read(a)? == fs::read(b)?)
+    ensure_real_dir(dest)?;
+    let dest_fd = DirFd::open_source_root(dest)?;
+    copy_tree_fd(source, &dest_fd)
 }
 
 #[cfg(test)]
@@ -992,5 +1049,60 @@ OPENAI_API_KEY = "sk-test"
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} must be private", path.display());
         }
+    }
+
+    #[test]
+    fn guest_planted_bundle_skills_symlink_cannot_escape_to_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let vm = vm(&config, Harness::Opencode);
+        let store = ProfileStore::new(&config);
+        let skills_src = dir.path().join("host-skills");
+        fs::create_dir_all(&skills_src).unwrap();
+        fs::write(skills_src.join("tool.md"), b"skill").unwrap();
+        let victim = dir.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+
+        let profile = format!(
+            "version = 1\n[[skills]]\nsource = {src:?}\ntarget = \"/root/.agents/skills\"\nsync_back = true\n",
+            src = skills_src.to_string_lossy(),
+        );
+        fs::write(store.path(Harness::Opencode), profile).unwrap();
+
+        let plan = prepare_for_start(&config, &vm).unwrap();
+        let share = plan.share.expect("profile share");
+        let skills_link = share.bundle_dir.join("skills");
+        // Simulate a compromised guest replacing /run/hegn/profile/skills with
+        // a symlink pointing to an arbitrary host directory.
+        fs::remove_dir_all(&skills_link).unwrap();
+        std::os::unix::fs::symlink(&victim, &skills_link).unwrap();
+
+        // Syncing skills into the VM must unlink the guest symlink and never
+        // write into `victim`.
+        sync_skills(&config, &vm).unwrap();
+        assert!(
+            fs::read_dir(&victim).unwrap().next().is_none(),
+            "host victim directory must stay completely untouched"
+        );
+        assert!(
+            !fs::symlink_metadata(&skills_link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "bundle/skills symlink must be replaced with a real directory"
+        );
+
+        // Now plant the symlink again and verify sync_skills_back refuses it.
+        fs::remove_dir_all(&skills_link).unwrap();
+        std::os::unix::fs::symlink(&victim, &skills_link).unwrap();
+        let back = sync_skills_back(&config, &vm, false).unwrap();
+        assert_eq!(back.copied_files, 0);
+        assert!(
+            back.warnings
+                .iter()
+                .any(|w| w.contains("not a real directory")),
+            "{:?}",
+            back.warnings
+        );
     }
 }

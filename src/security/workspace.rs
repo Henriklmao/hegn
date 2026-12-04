@@ -1,17 +1,15 @@
 //! Guest workspace roots for multi-project VMs.
 //!
-//! In a multi-project VM the guest sees one mount per member below
-//! `guest_projects_base` (default `/projects/<slug>`) plus `/workspace`, which
-//! is a symlink to the VM's primary member. Every one of those paths is
-//! *workspace activity*: deleting something below a member is destroying
-//! uncommitted work exactly like deleting below `/workspace`, and reading a
-//! sibling's secrets stays inside the VM trust boundary rather than escaping
-//! it.
+//! A VM exports one mount per member below `guest_projects_base` (default
+//! `/projects/<slug>`) and nothing else; there is no synthetic `/workspace`
+//! symlink. Every member path is *workspace activity*: deleting something
+//! below a member destroys uncommitted work, and reading a sibling's secrets
+//! stays inside the VM trust boundary rather than escaping it.
 //!
-//! [`GuestWorkspacePolicy`] carries the roots for one VM so the destructive
-//! and exfiltration guardrails can classify guest paths without hardcoding
-//! `/workspace`. Host-side protections are deliberately untouched: this type
-//! never widens what a command may do on the host.
+//! [`GuestWorkspacePolicy`] carries the member roots for one VM so the
+//! destructive and exfiltration guardrails can classify guest paths without
+//! assuming a fixed mount location. Host-side protections are deliberately
+//! untouched: this type never widens what a command may do on the host.
 
 use std::path::Path;
 
@@ -19,9 +17,6 @@ use thiserror::Error;
 
 /// Default guest directory that holds one mount per exported project.
 pub const DEFAULT_GUEST_PROJECTS_BASE: &str = "/projects";
-
-/// Guest symlink to the VM's primary project. Always a workspace root.
-pub const WORKSPACE_GUEST_PATH: &str = "/workspace";
 
 /// Errors raised while assembling a [`GuestWorkspacePolicy`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -44,9 +39,10 @@ struct GuestWorkspaceRoot {
 
 /// The set of guest paths that count as workspace for one VM.
 ///
-/// The policy always contains [`WORKSPACE_GUEST_PATH`] and may contain any
-/// number of member mounts below the configured base. A VM with no members is
-/// still a valid policy (useful before membership is resolved).
+/// A policy holds exactly the member mounts below the configured base. Without
+/// members it guards no guest path, which is the correct default before a VM's
+/// membership is resolved. Read-only members stay readable: the flag only
+/// protects writes.
 ///
 /// Path matching is component-aware and never follows `..`:
 ///
@@ -56,7 +52,7 @@ struct GuestWorkspaceRoot {
 /// assert!(policy.contains("/projects/parser/src"));
 /// assert!(!policy.contains("/projects/parser-other"));
 /// assert!(!policy.contains("/projects"));
-/// assert!(policy.contains("/workspace"));
+/// assert_eq!(policy.roots(), vec!["/projects/parser"]);
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GuestWorkspacePolicy {
@@ -70,17 +66,14 @@ impl Default for GuestWorkspacePolicy {
     fn default() -> Self {
         Self {
             base: DEFAULT_GUEST_PROJECTS_BASE.to_string(),
-            roots: vec![GuestWorkspaceRoot {
-                path: WORKSPACE_GUEST_PATH.to_string(),
-                read_only: false,
-            }],
+            roots: Vec::new(),
             primary: None,
         }
     }
 }
 
 impl GuestWorkspacePolicy {
-    /// Create an empty policy rooted at `base`.
+    /// Create a policy rooted at `base` with no members yet.
     ///
     /// `base` must be an absolute path below `/` made of simple components.
     /// A trailing slash or repeated separators are normalized.
@@ -88,10 +81,7 @@ impl GuestWorkspacePolicy {
         let base = normalize_base(&base.into())?;
         Ok(Self {
             base,
-            roots: vec![GuestWorkspaceRoot {
-                path: WORKSPACE_GUEST_PATH.to_string(),
-                read_only: false,
-            }],
+            roots: Vec::new(),
             primary: None,
         })
     }
@@ -135,23 +125,13 @@ impl GuestWorkspacePolicy {
 
     /// Mark `slug` as the VM's primary project.
     ///
-    /// `/workspace` is a symlink to this member, so its read-only flag follows
-    /// the member's flag. This matters only for write policy; read access to a
-    /// read-only member is still normal workspace activity.
+    /// The slug must name an exported member; the primary's own root already
+    /// carries its read-only flag. This matters only for write policy; read
+    /// access to a read-only member is still normal workspace activity.
     pub fn set_primary(&mut self, slug: &str) -> Result<(), GuestWorkspacePolicyError> {
         let path = format!("{}/{}", self.base, slug);
-        let read_only = self
-            .roots
-            .iter()
-            .find(|root| root.path == path)
-            .map(|root| root.read_only)
-            .ok_or_else(|| GuestWorkspacePolicyError::UnknownPrimary(slug.to_string()))?;
-        if let Some(workspace) = self
-            .roots
-            .iter_mut()
-            .find(|root| root.path == WORKSPACE_GUEST_PATH)
-        {
-            workspace.read_only = read_only;
+        if !self.roots.iter().any(|root| root.path == path) {
+            return Err(GuestWorkspacePolicyError::UnknownPrimary(slug.to_string()));
         }
         self.primary = Some(slug.to_string());
         Ok(())
@@ -173,7 +153,7 @@ impl GuestWorkspacePolicy {
         self.primary.as_deref()
     }
 
-    /// Every workspace root, sorted, always including `/workspace`.
+    /// Every member root, sorted.
     pub fn roots(&self) -> Vec<&str> {
         self.roots.iter().map(|root| root.path.as_str()).collect()
     }
@@ -210,11 +190,11 @@ impl GuestWorkspacePolicy {
     /// True when `path` is inside a member mounted read-only.
     ///
     /// Read-only protects writes, not reads: the path is still contained by
-    /// [`Self::contains`]. `/workspace` reflects its primary member when
-    /// [`Self::set_primary`] was called.
+    /// [`Self::contains`]. `..` segments are resolved first, so
+    /// `/projects/cli/../cli` counts as the read-only member it names.
     pub fn is_read_only_root(&self, path: &str) -> bool {
-        normalize_guest_path(path)
-            .and_then(|normalized| self.matching_root(&normalized))
+        resolve_guest_path(path)
+            .and_then(|resolved| self.matching_root(&resolved))
             .is_some_and(|root| root.read_only)
     }
 
@@ -226,31 +206,41 @@ impl GuestWorkspacePolicy {
     /// - top-level globs (`/projects/*`, `/projects/**`, with optional
     ///   trailing slash)
     ///
+    /// `..` segments are resolved first, so `/projects/parser/../*` and
+    /// `/projects/../projects` are recognised as aggregate targets too.
+    ///
     /// It is intentionally *not* ordinary containment: the bare base is not a
     /// workspace root, `/projects/parser-other` does not match the `parser`
     /// member, and lookalikes such as `/projectspace` or `/projects-other`
     /// never match. A policy without members has nothing to cover and always
-    /// returns `false`, preserving single-project `/workspace` behaviour.
+    /// returns `false`.
     pub fn covers_all_members(&self, path: &str) -> bool {
         if !self.has_members() {
             return false;
         }
-        let Some(normalized) = normalize_guest_path(path) else {
+        let Some(resolved) = resolve_guest_path(path) else {
             return false;
         };
-        if normalized == self.base {
+        if resolved == self.base {
             return true;
         }
-        normalized
+        let Some(rest) = resolved
             .strip_prefix(&self.base)
             .and_then(|rest| rest.strip_prefix('/'))
-            .is_some_and(|rest| rest == "*" || rest == "**")
+        else {
+            return false;
+        };
+        let Some(slug) = rest.split('/').next() else {
+            return false;
+        };
+        // A glob or brace expression in the member position selects several
+        // mounts at once (`/projects/*`, `/projects/pa*`, `/projects/{a,b}`),
+        // so it is an aggregate target even though no single member matches.
+        slug.is_empty() || slug.chars().any(|c| matches!(c, '*' | '?' | '[' | '{'))
     }
 
     fn has_members(&self) -> bool {
-        self.roots
-            .iter()
-            .any(|root| root.path != WORKSPACE_GUEST_PATH)
+        !self.roots.is_empty()
     }
 
     fn matching_root(&self, normalized: &str) -> Option<&GuestWorkspaceRoot> {
@@ -287,7 +277,11 @@ fn normalize_guest_path(path: &str) -> Option<String> {
     (!components.is_empty()).then(|| format!("/{}", components.join("/")))
 }
 
-/// Resolve `.`/`..` lexically, refusing to climb above `/`.
+/// Resolve `.`/`..` lexically, clamping at `/`.
+///
+/// Clamping rather than rejecting matters for the guardrails: `/projects/..`
+/// names the filesystem root, and a target that resolves to `/` must be
+/// classified as the root instead of silently matching nothing.
 fn resolve_guest_path(path: &str) -> Option<String> {
     if !is_plain_absolute_path(path) {
         return None;
@@ -297,12 +291,16 @@ fn resolve_guest_path(path: &str) -> Option<String> {
         match component {
             "" | "." => {}
             ".." => {
-                components.pop()?;
+                components.pop();
             }
             other => components.push(other),
         }
     }
-    (!components.is_empty()).then(|| format!("/{}", components.join("/")))
+    if components.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(format!("/{}", components.join("/")))
+    }
 }
 
 /// Absolute, non-empty, no NUL and no control characters.
@@ -357,13 +355,33 @@ mod tests {
     }
 
     #[test]
-    fn empty_member_set_still_allows_workspace() {
+    fn empty_policy_guards_no_guest_path() {
         let policy = GuestWorkspacePolicy::default();
-        assert_eq!(policy.roots(), vec![WORKSPACE_GUEST_PATH]);
-        assert!(policy.contains("/workspace"));
-        assert!(policy.contains("/workspace/src"));
-        assert!(!policy.contains("/projects/parser"));
-        assert!(!policy.is_read_only_root("/workspace"));
+        assert!(policy.roots().is_empty());
+        assert_eq!(policy.primary(), None);
+        for path in [
+            "/workspace",
+            "/workspace/src",
+            "/projects/parser",
+            "/projects",
+            "/etc/passwd",
+        ] {
+            assert!(!policy.contains(path), "{path:?} must not be contained");
+            assert!(
+                !policy.is_read_only_root(path),
+                "{path:?} is not a read-only root"
+            );
+            assert!(
+                !policy.covers_all_members(path),
+                "{path:?} cannot cover an empty policy"
+            );
+        }
+
+        let explicit = GuestWorkspacePolicy::new("/projects").unwrap();
+        assert!(explicit.roots().is_empty());
+        assert_eq!(explicit.primary(), None);
+        assert!(!explicit.contains("/projects/parser"));
+        assert!(!explicit.covers_all_members("/projects"));
     }
 
     #[test]
@@ -371,10 +389,10 @@ mod tests {
         let policy = guest_policy("/projects", &[("parser", false)]);
         assert!(policy.contains("/projects/parser"));
         assert!(policy.contains("/projects/parser/src/main.rs"));
-        assert!(policy.contains("/workspace"));
+        assert!(!policy.contains("/workspace"));
         assert_eq!(
             policy.roots(),
-            vec!["/projects/parser", "/workspace"],
+            vec!["/projects/parser"],
             "roots are deterministic"
         );
     }
@@ -408,7 +426,6 @@ mod tests {
             "/",
             ".",
             "/.",
-            "/workspace/..",
         ] {
             assert!(!policy.contains(path), "{path:?} must not be contained");
         }
@@ -423,21 +440,20 @@ mod tests {
             "//projects//parser//src",
             "/projects/parser/./src",
             "/projects/./parser/./src/",
-            "/workspace/",
-            "/workspace//src",
         ] {
             assert!(policy.contains(path), "{path:?} must be contained");
         }
     }
 
     #[test]
-    fn workspace_children_are_roots_but_lookalikes_are_not() {
+    fn member_children_are_roots_but_lookalikes_are_not() {
         let policy = guest_policy("/projects", &[("parser", false)]);
-        assert!(policy.contains("/workspace"));
-        assert!(policy.contains("/workspace/src"));
-        assert!(!policy.contains("/workspace2"));
-        assert!(!policy.contains("/workspace-backup"));
-        assert!(!policy.contains("/Workspace"));
+        assert!(policy.contains("/projects/parser"));
+        assert!(policy.contains("/projects/parser/src"));
+        assert!(!policy.contains("/projects/parser2"));
+        assert!(!policy.contains("/projects/parser-backup"));
+        assert!(!policy.contains("/Projects/parser"));
+        assert!(!policy.contains("/workspace"));
         assert!(!policy.contains("/etc"));
         assert!(!policy.contains("/home/user"));
     }
@@ -451,8 +467,8 @@ mod tests {
         assert!(policy.contains("/projects/parser/src"));
         assert!(policy.contains("/projects/cli/.env"));
         assert!(policy.contains("/projects/docs/book.md"));
-        assert_eq!(policy.roots().len(), 4);
-        assert!(policy.roots().contains(&"/workspace"));
+        assert_eq!(policy.roots().len(), 3);
+        assert!(!policy.roots().contains(&"/workspace"));
     }
 
     #[test]
@@ -462,8 +478,11 @@ mod tests {
         assert!(policy.contains("/projects/cli/.env"));
         assert!(policy.is_read_only_root("/projects/cli"));
         assert!(policy.is_read_only_root("/projects/cli/src"));
+        assert!(
+            policy.is_read_only_root("/projects/cli/../cli"),
+            "an unresolved .. must not evade the read-only member"
+        );
         assert!(!policy.is_read_only_root("/projects/parser"));
-        assert!(!policy.is_read_only_root("/workspace"));
         assert!(!policy.is_read_only_root("/etc/shadow"));
     }
 
@@ -479,6 +498,10 @@ mod tests {
             "/projects/*/",
             "/projects/**/",
             "/projects/./*",
+            "/projects/parser/../*",
+            "/projects/../projects",
+            "/projects/cli/..",
+            "/projects/*/..",
         ] {
             assert!(
                 policy.covers_all_members(path),
@@ -494,16 +517,14 @@ mod tests {
             "/projectspace",
             "/projects-other",
             "/projects2",
-            "/workspace-backup",
-            "/workspace",
             "/projects/parser",
             "/projects/parser/",
             "/projects/parser-other",
             "/projects/parser-other/*",
-            "/projects/*/src",
-            "/projects/*/*",
+            "/projects/parser/src/*",
             "/projects/..",
             "/projects/../etc",
+            "/workspace",
             "projects/*",
             "",
         ] {
@@ -512,6 +533,42 @@ mod tests {
                 "{path:?} must not cover every member"
             );
         }
+    }
+
+    #[test]
+    fn glob_and_brace_targets_cover_every_member() {
+        // A pattern in the member position selects several mounts at once, so
+        // it has to be classified as an aggregate target even though no single
+        // member path equals it.
+        let policy = guest_policy("/projects", &[("parser", false), ("cli", true)]);
+        for path in [
+            "/projects/*",
+            "/projects/**",
+            "/projects/pa*",
+            "/projects/p*",
+            "/projects/par?er",
+            "/projects/{parser}",
+            "/projects/{parser,cli}",
+            "/projects/*/*",
+            "/projects/*/src",
+            "/projects/*/",
+            "/projects/",
+        ] {
+            assert!(
+                policy.covers_all_members(path),
+                "{path:?} covers every member"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_guest_path_clamps_at_the_filesystem_root() {
+        // Climbing above `/` must not make a target unclassifiable: it names
+        // the root, and the root guard has to see it.
+        assert_eq!(resolve_guest_path("/projects/..").as_deref(), Some("/"));
+        assert_eq!(resolve_guest_path("/projects/../..").as_deref(), Some("/"));
+        assert_eq!(resolve_guest_path("/..").as_deref(), Some("/"));
+        assert_eq!(resolve_guest_path("/").as_deref(), Some("/"));
     }
 
     #[test]
@@ -525,27 +582,32 @@ mod tests {
         let empty = GuestWorkspacePolicy::default();
         assert!(!empty.covers_all_members("/projects"));
         assert!(!empty.covers_all_members("/projects/*"));
-        assert!(!empty.covers_all_members("/workspace"));
+        assert!(!empty.covers_all_members("/legacy-workspace"));
     }
 
     #[test]
-    fn primary_makes_workspace_follow_the_member_read_only_flag() {
-        let mut policy = guest_policy("/projects", &[("parser", false), ("cli", true)]);
+    fn primary_still_validates_membership() {
+        let mut policy = guest_policy("/projects", &[("parser", false)]);
         assert_eq!(policy.primary(), None);
-        policy.set_primary("cli").unwrap();
-        assert_eq!(policy.primary(), Some("cli"));
-        assert!(policy.contains("/workspace/src"));
-        assert!(policy.is_read_only_root("/workspace/src"));
-        assert!(policy.is_read_only_root("/workspace"));
-
-        let policy = guest_policy("/projects", &[("parser", false), ("cli", true)]);
-        let policy = policy.with_primary("parser").unwrap();
-        assert!(!policy.is_read_only_root("/workspace"));
         assert_eq!(
-            policy.primary(),
-            Some("parser"),
-            "with_primary keeps the declaration"
+            policy.set_primary("cli").unwrap_err(),
+            GuestWorkspacePolicyError::UnknownPrimary("cli".into())
         );
+        assert_eq!(policy.primary(), None);
+        assert_eq!(policy.roots(), vec!["/projects/parser"]);
+
+        policy.set_primary("parser").unwrap();
+        assert_eq!(policy.primary(), Some("parser"));
+        assert_eq!(
+            policy.roots(),
+            vec!["/projects/parser"],
+            "the primary does not add or rename a root"
+        );
+
+        let policy = guest_policy("/projects", &[("parser", false)])
+            .with_primary("parser")
+            .unwrap();
+        assert_eq!(policy.primary(), Some("parser"));
         assert_eq!(
             GuestWorkspacePolicy::with_members::<_, &str>("/projects", [])
                 .unwrap()
@@ -556,11 +618,24 @@ mod tests {
     }
 
     #[test]
-    fn custom_base_is_honoured_and_workspace_stays_a_root() {
+    fn primary_read_only_flag_comes_from_the_member_root() {
+        let mut policy = guest_policy("/projects", &[("parser", false), ("cli", true)]);
+        policy.set_primary("cli").unwrap();
+        assert_eq!(policy.primary(), Some("cli"));
+        assert_eq!(policy.roots(), vec!["/projects/cli", "/projects/parser"]);
+        assert!(policy.is_read_only_root("/projects/cli"));
+        assert!(policy.is_read_only_root("/projects/cli/src"));
+        assert!(!policy.is_read_only_root("/projects/parser"));
+        assert!(!policy.is_read_only_root("/workspace"));
+    }
+
+    #[test]
+    fn custom_base_is_honoured() {
         let policy = guest_policy("/legacy-workspace", &[("parser", false)]);
         assert!(policy.contains("/legacy-workspace/parser/src"));
-        assert!(policy.contains("/workspace"));
         assert!(!policy.contains("/projects/parser"));
+        assert!(!policy.contains("/workspace"));
+        assert_eq!(policy.roots(), vec!["/legacy-workspace/parser"]);
         assert_eq!(policy.base(), "/legacy-workspace");
     }
 
@@ -586,7 +661,8 @@ mod tests {
         }
         for good in ["/projects/", "//projects", "/opt/hegn-projects_1.2"] {
             let policy = GuestWorkspacePolicy::new(good).unwrap();
-            assert!(policy.contains("/workspace"));
+            assert!(policy.roots().is_empty());
+            assert!(!policy.contains("/workspace"));
         }
         assert_eq!(
             GuestWorkspacePolicy::new("relative").unwrap_err(),
@@ -633,7 +709,7 @@ mod tests {
             "lexical resolution still lands inside the parser root"
         );
         assert!(policy.contains_resolved("/projects/./parser/./src"));
-        assert!(policy.contains_resolved("/workspace/../workspace/src"));
+        assert!(policy.contains_resolved("/projects/cli/src/../.env"));
         assert!(!policy.contains_resolved("/projects/parser/../../etc/passwd"));
         assert!(!policy.contains_resolved("/../../etc"));
         assert!(!policy.contains_resolved(".."));
@@ -645,11 +721,12 @@ mod tests {
     }
 
     #[test]
-    fn overlapping_roots_prefer_the_most_specific_match() {
-        let policy = guest_policy("/workspace", &[("parser", true)]);
-        assert!(policy.contains("/workspace"));
-        assert!(policy.contains("/workspace/parser"));
-        assert!(policy.is_read_only_root("/workspace/parser/src"));
-        assert!(!policy.is_read_only_root("/workspace/other"));
+    fn read_only_flag_lives_on_the_member_root() {
+        let policy = guest_policy("/projects", &[("parser", true)]);
+        assert!(policy.contains("/projects/parser"));
+        assert!(policy.contains("/projects/parser/src"));
+        assert!(policy.is_read_only_root("/projects/parser"));
+        assert!(policy.is_read_only_root("/projects/parser/src"));
+        assert!(!policy.is_read_only_root("/projects/other"));
     }
 }

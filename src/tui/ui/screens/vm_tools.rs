@@ -40,10 +40,7 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
     let memory = summary
         .map(|summary| summary.memory_mib)
         .unwrap_or(app.config.memory_mib);
-    let packages = crate::vm::config::VmStore::new(&app.config)
-        .load(name)
-        .map(|vm| vm.extra_packages)
-        .unwrap_or_default();
+    let configs = app.vm_profiles.get(name).cloned().unwrap_or_default();
     let provisioning = app
         .provision
         .as_ref()
@@ -73,12 +70,12 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
             ),
         ]),
         Line::from(vec![
-            Span::styled(" packages ", Style::default().fg(MUTED)),
+            Span::styled(" configs  ", Style::default().fg(MUTED)),
             Span::styled(
-                if packages.is_empty() {
+                if configs.is_empty() {
                     "harness preset only".to_string()
                 } else {
-                    truncate(&packages.join(", "), 42)
+                    truncate(&configs.join(", "), 42)
                 },
                 Style::default().fg(TEXT),
             ),
@@ -87,10 +84,6 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
             Span::styled(" preset   ", Style::default().fg(MUTED)),
             Span::styled(provisioning, Style::default().fg(TEXT)),
         ]),
-        Line::from(Span::styled(
-            " Enter shell · s start · S stop · A apply · e vm.toml",
-            Style::default().fg(MUTED),
-        )),
     ];
     if let Some(summary) = summary
         && let Some(log) = &summary.serial_log

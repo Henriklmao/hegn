@@ -4,34 +4,50 @@
 ///
 /// An incomplete sequence at the end is kept in `pending` for the next read;
 /// invalid bytes are rendered as replacement characters rather than stalling
-/// forever on them.
+/// forever on them or corrupting a valid trailing split character.
 pub(super) fn feed(pending: &mut Vec<u8>, bytes: &[u8]) -> String {
-    pending.extend_from_slice(bytes);
-    let decoded = {
-        match std::str::from_utf8(pending) {
-            Ok(text) => Ok(text.to_string()),
-            Err(err) => Err((err.valid_up_to(), err.error_len().is_none())),
+    if pending.is_empty() {
+        // Fast path: most serial chunks are valid UTF-8 with no carry-over.
+        if let Ok(text) = std::str::from_utf8(bytes) {
+            return text.to_string();
         }
-    };
-    match decoded {
-        Ok(text) => {
-            pending.clear();
-            text
-        }
-        Err((valid, true)) => {
-            // Incomplete sequence at the end: keep it for the next read.
-            let text = String::from_utf8_lossy(&pending[..valid]).into_owned();
-            pending.drain(..valid);
-            text
-        }
-        Err((_, false)) => {
-            // Invalid bytes: render replacement characters rather than
-            // stalling forever on them.
-            let text = String::from_utf8_lossy(pending).into_owned();
-            pending.clear();
-            text
+        return decode_streaming(bytes, pending);
+    }
+    let mut combined = std::mem::take(pending);
+    combined.extend_from_slice(bytes);
+    decode_streaming(&combined, pending)
+}
+
+fn decode_streaming(mut slice: &[u8], pending: &mut Vec<u8>) -> String {
+    let mut out = String::with_capacity(slice.len());
+    while !slice.is_empty() {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                out.push_str(valid);
+                break;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    // Safety: `from_utf8` verified `slice[..valid]` is valid UTF-8.
+                    out.push_str(unsafe { std::str::from_utf8_unchecked(&slice[..valid]) });
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        out.push('\u{FFFD}');
+                        slice = &slice[valid + invalid_len..];
+                    }
+                    None => {
+                        // Incomplete multi-byte sequence at the tail (at most 3 bytes).
+                        pending.clear();
+                        pending.extend_from_slice(&slice[valid..]);
+                        break;
+                    }
+                }
+            }
         }
     }
+    out
 }
 
 #[cfg(test)]
@@ -95,5 +111,15 @@ mod tests {
         pending.push(0xe6);
         assert_eq!(feed(&mut pending, b""), "");
         assert_eq!(pending.as_slice(), [0xe6].as_slice());
+    }
+
+    #[test]
+    fn feed_preserves_trailing_split_utf8_after_invalid_byte() {
+        let mut pending = Vec::new();
+        // 0xff invalid byte followed by the first two bytes of '日' (E6 97 A5).
+        assert_eq!(feed(&mut pending, &[0xff, b'a', 0xe6, 0x97]), "\u{fffd}a");
+        assert_eq!(pending.as_slice(), &[0xe6, 0x97]);
+        assert_eq!(feed(&mut pending, &[0xa5]), "日");
+        assert!(pending.is_empty());
     }
 }

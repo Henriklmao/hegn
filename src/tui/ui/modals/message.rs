@@ -2,16 +2,14 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear};
 
 use crate::tui::app::{App, FooterHit, ScrollHit};
 
-use super::super::screens::footer::{FooterDef, hint_buttons};
 use super::super::text::wrap_text;
-use super::super::theme::{TEXT, centered};
-use super::super::widgets::{render_scrolled, scroll_pane};
+use super::super::theme::TEXT;
+use super::super::widgets::{Chrome, Hint, chrome, hint_bar, render_scrolled, scroll_pane};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_message(
@@ -23,28 +21,16 @@ pub(crate) fn render_message(
     hint_rows: u16,
     title: &str,
     body: &str,
-    color: Color,
+    _color: Color,
     offset: usize,
-    buttons: &[FooterDef],
+    buttons: &[Hint<'_>],
 ) -> (Vec<FooterHit>, Option<ScrollHit>) {
-    let rect = centered(area, width_pct, height_pct);
-    frame.render_widget(Clear, rect);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(color))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(frame, area, &Chrome::new(title, width_pct, height_pct));
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Min(2), Constraint::Length(hint_rows.max(1))])
         .split(inner);
-    let width = chunks[0].width as usize;
+    let width = chunks[0].width.saturating_sub(1) as usize;
     let lines: Vec<Line<'static>> = body
         .lines()
         .flat_map(|line| wrap_text(line, width))
@@ -52,6 +38,6 @@ pub(crate) fn render_message(
         .collect();
     let pane = scroll_pane(chunks[0], lines.len(), offset);
     render_scrolled(frame, app, &pane, lines);
-    let footer = hint_buttons(frame, app, chunks[1], buttons);
+    let footer = hint_bar(frame, chunks[1], buttons, app.hovered);
     (footer, pane.hit)
 }

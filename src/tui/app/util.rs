@@ -20,7 +20,7 @@ pub(super) fn rect_contains(rect: Rect, pos: (u16, u16)) -> bool {
 
 pub(super) use crate::shared::math::cycle_value;
 
-/// Encode a key for raw passthrough mode.
+/// Encode a key for raw mode.
 pub fn encode_key(key: KeyEvent) -> Option<Vec<u8>> {
     let bytes = match key.code {
         KeyCode::Char(c) => {

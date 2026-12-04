@@ -24,9 +24,10 @@ use crate::session::ssh::{SshIdentity, SshTarget, TitleGuard};
 use crate::tui::App;
 use crate::tui::app::{Effect, ToastLevel};
 use crate::tui::jobs::{
-    spawn_apply_vm, spawn_assign_project, spawn_attach_vm, spawn_create_vm, spawn_delete_vm,
-    spawn_fork_workspace, spawn_image_download, spawn_scan, spawn_set_primary, spawn_start_vm,
-    spawn_stop_vm, spawn_unassign_project,
+    CreateVmRequest, spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm,
+    spawn_clone, spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
+    spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm, spawn_stop_vm,
+    spawn_unassign_project,
 };
 use crate::tui::launch::launch_agent;
 use crate::tui::messages::ScanMessage;
@@ -94,6 +95,7 @@ pub(super) fn ssh_session_from_record(
     config: &crate::config::Config,
     vm: &str,
     record: &crate::vm::manager::SessionRecord,
+    project: Option<&Path>,
 ) -> Result<SshSession> {
     let vm_config = VmStore::new(config).load(vm).with_context(|| {
         format!(
@@ -106,15 +108,29 @@ pub(super) fn ssh_session_from_record(
     let identity = SshIdentity::new(&config.vms_dir, vm);
     identity.load().with_context(|| {
         format!(
-            "cannot open an SSH session to VM '{vm}'; use 'hegn attach {vm} --serial' for the \
+            "cannot open an SSH session to VM '{vm}'; use 'hegn attach --vm {vm} --serial' for the \
              serial console"
         )
     })?;
 
-    let project = if record.project.as_os_str().is_empty() {
-        record.workspace.as_path()
-    } else {
-        record.project.as_path()
+    let project = project
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| {
+            if record.project.as_os_str().is_empty() {
+                record.workspace.as_path()
+            } else {
+                record.project.as_path()
+            }
+        });
+    let env = crate::session::ssh::GuestEnv {
+        vm: vm.to_string(),
+        project: project
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_default(),
+        harness: record.harness.label().to_string(),
+        workspace: project.display().to_string(),
     };
     let target = SshTarget::new(
         vm,
@@ -122,7 +138,8 @@ pub(super) fn ssh_session_from_record(
         user,
         identity.key().to_path_buf(),
         identity.known_hosts().to_path_buf(),
-    )?;
+    )?
+    .with_env(env);
     Ok(SshSession {
         target,
         title: ssh_session_title(vm, Some(project)),
@@ -209,26 +226,49 @@ fn validated_ssh_endpoint(
 }
 
 fn ssh_record_hint(vm: &str) -> String {
-    format!("Run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach {vm} --serial'.")
+    format!("Run 'hegn vm apply {vm}' and restart the VM, or use 'hegn attach --vm {vm} --serial'.")
 }
 
 /// Look up a running VM and resolve its interactive SSH target.
-pub(super) fn prepare_ssh_session(config: &crate::config::Config, vm: &str) -> Result<SshSession> {
+pub(super) fn prepare_ssh_session(
+    config: &crate::config::Config,
+    vm: &str,
+    project: Option<&Path>,
+) -> Result<SshSession> {
     let registry = crate::vm::registry::VmRegistry::new(config.clone());
     let manager = registry.manager_by_name(vm)?;
     if !manager.is_running() {
         anyhow::bail!(
             "VM '{vm}' is not running. Start it with 'hegn vm start {vm}', or attach the serial \
-             console with 'hegn attach {vm} --serial'."
+             console with 'hegn attach --vm {vm} --serial'."
         );
     }
     let record = manager.session().with_context(|| {
         format!(
             "VM '{vm}' has no session record. Run 'hegn vm apply {vm}' and restart the VM, or \
-             use 'hegn attach {vm} --serial'."
+             use 'hegn attach --vm {vm} --serial'."
         )
     })?;
-    ssh_session_from_record(config, vm, &record)
+    ssh_session_from_record(config, vm, &record, project)
+}
+
+/// Return the remote command that starts an interactive shell in `guest_path`.
+///
+/// This mirrors the CLI's project-aware attach without pulling the CLI module
+/// into the TUI. A path that came from the VM membership is still quoted.
+fn project_shell_command(guest_path: &str) -> String {
+    format!(
+        "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
+        crate::shared::text::shell_quote(guest_path)
+    )
+}
+
+/// Anchor a one-off SSH command in the guest project directory.
+fn project_command(guest_path: &str, command: &str) -> String {
+    format!(
+        "cd {} && {command}",
+        crate::shared::text::shell_quote(guest_path)
+    )
 }
 
 /// Hand the terminal to an external OpenSSH client and come back to the TUI.
@@ -239,12 +279,23 @@ pub(super) fn attach_ssh_session(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     config: &crate::config::Config,
     vm: &str,
+    project: Option<&Path>,
+    guest_path: Option<&str>,
     command: Option<&str>,
 ) -> Result<()> {
-    let session = prepare_ssh_session(config, vm)?;
+    let session = prepare_ssh_session(config, vm, project)?;
+    let remote = match (
+        guest_path,
+        command.map(str::trim).filter(|command| !command.is_empty()),
+    ) {
+        (Some(path), Some(command)) => Some(project_command(path, command)),
+        (Some(path), None) => Some(project_shell_command(path)),
+        (None, Some(command)) => Some(command.to_string()),
+        (None, None) => None,
+    };
     with_suspended_terminal(terminal, || {
         let _title = TitleGuard::set(&session.title)?;
-        session.target.interactive(command)?;
+        session.target.interactive(remote.as_deref())?;
         Ok(())
     })
 }
@@ -254,20 +305,19 @@ pub(super) fn handle_effects(
     app: &mut App,
     effects: Vec<Effect>,
     scan_tx: &mpsc::Sender<ScanMessage>,
-    runtime: &tokio::runtime::Runtime,
+    _runtime: &tokio::runtime::Runtime,
 ) -> Result<()> {
     for effect in effects {
         match effect {
             Effect::Quit => app.should_quit = true,
             Effect::RefreshProjects => {
-                app.loading = true;
-                app.toast("refreshing projects…", ToastLevel::Info);
+                app.start_project_scan();
                 spawn_scan(app.config.clone(), scan_tx.clone());
             }
             Effect::RefreshVms => app.refresh_vms(),
             Effect::DownloadImages => {
-                app.toast("downloading VM images…", ToastLevel::Info);
-                spawn_image_download(app.config.clone(), scan_tx.clone(), Vec::new());
+                let job = app.start_busy_download("downloading VM images");
+                spawn_image_download(app.config.clone(), scan_tx.clone(), Vec::new(), Some(job));
             }
             Effect::SetupEnvironment => {
                 let actions = crate::diagnostics::doctor::setup_actions(&app.config);
@@ -327,7 +377,8 @@ pub(super) fn handle_effects(
                     app.toast("configuring the guarded network…", ToastLevel::Info);
                     let ports = app.config.endpoint_ports();
                     match with_suspended_terminal(terminal, || setup_network(&ports)) {
-                        Ok(()) => notes.push("guarded network configured".to_string()),
+                        Ok(()) => notes
+                            .push("guarded network configured; boot service enabled".to_string()),
                         Err(err) => {
                             failed = true;
                             notes.push(format!("network setup failed: {err:#}"));
@@ -335,8 +386,8 @@ pub(super) fn handle_effects(
                     }
                 }
                 if actions.download_images {
-                    app.toast("downloading VM images…", ToastLevel::Info);
-                    spawn_image_download(app.config.clone(), scan_tx.clone(), notes);
+                    let job = app.start_busy_download("downloading VM images");
+                    spawn_image_download(app.config.clone(), scan_tx.clone(), notes, Some(job));
                 } else {
                     let note = if notes.is_empty() {
                         "nothing to set up".to_string()
@@ -387,40 +438,56 @@ pub(super) fn handle_effects(
                 }
             }
             Effect::StartVm { vm, project } => {
-                app.toast(format!("starting VM {vm}…"), ToastLevel::Info);
                 spawn_start_vm(app.config.clone(), vm, project, scan_tx.clone());
             }
             Effect::AttachVm { vm } => {
-                app.toast(format!("attaching to VM {vm}…"), ToastLevel::Info);
                 spawn_attach_vm(app.config.clone(), vm, scan_tx.clone());
             }
+            Effect::AttachSsh {
+                vm,
+                project,
+                request,
+            } => {
+                app.pending_launch = None;
+                spawn_attach_ssh(app.config.clone(), vm, project, request, scan_tx.clone());
+            }
             Effect::ApplyVm { vm } => {
-                app.toast(format!("restarting VM {vm}…"), ToastLevel::Info);
-                spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
+                let job = app.start_busy(format!("restarting VM {vm}"));
+                spawn_apply_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             }
             Effect::StopVm { vm } => {
-                app.toast(format!("stopping VM {vm}…"), ToastLevel::Info);
-                spawn_stop_vm(app.config.clone(), vm, scan_tx.clone());
+                let job = app.start_busy(format!("stopping VM {vm}"));
+                spawn_stop_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             }
             Effect::DeleteVm { vm, delete_files } => {
-                spawn_delete_vm(app.config.clone(), vm, delete_files, scan_tx.clone());
+                let job = app.start_busy(format!("deleting VM {vm}"));
+                spawn_delete_vm(
+                    app.config.clone(),
+                    vm,
+                    delete_files,
+                    scan_tx.clone(),
+                    Some(job),
+                );
             }
             Effect::CreateVm {
                 name,
                 harness,
                 vcpus,
                 memory_mib,
-                packages,
+                profiles,
             } => {
-                app.toast(format!("creating VM {name}…"), ToastLevel::Info);
+                let job = app.start_busy(format!("creating VM {name}"));
                 spawn_create_vm(
                     app.config.clone(),
-                    name,
-                    harness,
-                    vcpus,
-                    memory_mib,
-                    packages,
+                    CreateVmRequest {
+                        name,
+                        harness,
+                        vcpus,
+                        memory_mib,
+                        profiles,
+                    },
                     scan_tx.clone(),
+                    Some(job),
                 );
             }
             Effect::AssignProject {
@@ -429,7 +496,7 @@ pub(super) fn handle_effects(
                 vm,
                 read_only,
             } => {
-                app.toast(format!("assigning {project} to {vm}…"), ToastLevel::Info);
+                let job = app.start_busy(format!("assigning {project} to {vm}"));
                 spawn_assign_project(
                     app.config.clone(),
                     project,
@@ -437,30 +504,80 @@ pub(super) fn handle_effects(
                     vm,
                     read_only,
                     scan_tx.clone(),
+                    Some(job),
                 );
             }
             Effect::UnassignProject { project } => {
-                app.toast(format!("detaching {project}…"), ToastLevel::Info);
-                spawn_unassign_project(app.config.clone(), project, scan_tx.clone());
+                let job = app.start_busy(format!("detaching {project}"));
+                spawn_unassign_project(app.config.clone(), project, scan_tx.clone(), Some(job));
             }
             Effect::SetVmPrimary { vm, project } => {
-                app.toast(format!("setting {project} as primary…"), ToastLevel::Info);
-                spawn_set_primary(app.config.clone(), vm, project, scan_tx.clone());
+                let job = app.start_busy(format!("setting {project} as primary"));
+                spawn_set_primary(app.config.clone(), vm, project, scan_tx.clone(), Some(job));
             }
             Effect::ForkWorkspace { parent, name, mode } => {
-                app.toast(format!("forking {parent}…"), ToastLevel::Info);
-                spawn_fork_workspace(app.config.clone(), parent, name, mode, scan_tx.clone());
+                let job = app.start_busy(format!("forking {parent}"));
+                spawn_fork_workspace(
+                    app.config.clone(),
+                    parent,
+                    name,
+                    mode,
+                    scan_tx.clone(),
+                    Some(job),
+                );
+            }
+            Effect::CloneProject(plan) => {
+                spawn_clone(plan, scan_tx.clone());
             }
             Effect::LaunchAgent { spec, vm, project } => {
                 launch_agent(terminal, app, spec, vm, project)?;
             }
-            Effect::AttachConsole { vm } => {
+            Effect::AttachConsole { vm, project } => {
+                app.pending_launch = None;
+                let guest_path = project
+                    .as_deref()
+                    .and_then(|project| app.project_guest_path(project));
+                let integration = app.config.launch.integration.resolve();
+                let multiplexed = match integration {
+                    crate::agent::launch::Integration::Herdr => {
+                        if crate::agent::launch::herdr_available() {
+                            true
+                        } else {
+                            app.toast(
+                                "herdr not found – attaching in this terminal",
+                                ToastLevel::Warn,
+                            );
+                            false
+                        }
+                    }
+                    crate::agent::launch::Integration::Tmux => true,
+                    _ => false,
+                };
+                if multiplexed {
+                    // The TUI keeps running; the tab/window owns the session.
+                    match super::launch::attach_multiplexed(app, &vm, project.as_deref()) {
+                        Ok(message) => app.toast(message, ToastLevel::Info),
+                        Err(err) => {
+                            let message = format!("attach to {vm} failed: {err:#}");
+                            app.vm.note = None;
+                            app.toast(message.clone(), ToastLevel::Error);
+                            app.show_error("Attach failed", message);
+                        }
+                    }
+                    continue;
+                }
                 // External sessions are SSH over the control TAP. The embedded
                 // serial console is a separate transport and stays untouched;
                 // there is no `ensure_console()` or reattach on this path.
-                app.pending_launch = None;
                 let config = app.config.clone();
-                let result = attach_ssh_session(terminal, &config, &vm, None);
+                let result = attach_ssh_session(
+                    terminal,
+                    &config,
+                    &vm,
+                    project.as_deref(),
+                    guest_path.as_deref(),
+                    None,
+                );
                 // The event loop only writes the window title when it changes,
                 // so restore it after the session cleared it.
                 let _ = super::terminal::set_title(terminal, &app.window_title());
@@ -471,6 +588,7 @@ pub(super) fn handle_effects(
                     ),
                     Err(err) => {
                         let message = format!("SSH attach to {vm} failed: {err:#}");
+                        app.vm.note = None;
                         app.toast(message.clone(), ToastLevel::Error);
                         app.show_error("SSH attach failed", message);
                     }
@@ -502,27 +620,8 @@ pub(super) fn handle_effects(
                 Err(err) => app.toast(format!("delete project failed: {err:#}"), ToastLevel::Error),
             },
             Effect::RestoreSnapshot(snapshot) => {
-                let registry = crate::vm::registry::VmRegistry::new(app.config.clone());
-                let Some(vm) = snapshot
-                    .vm()
-                    .and_then(|name| registry.store().load(name).ok())
-                else {
-                    app.toast("restore failed: no VM for snapshot", ToastLevel::Error);
-                    continue;
-                };
-                let manager = registry.manager(vm)?;
-                match runtime.block_on(manager.restore_snapshot(&snapshot)) {
-                    Ok(()) => match manager.attach_console() {
-                        Ok(console) => {
-                            app.attach_console(Box::new(console));
-                            app.toast(format!("restored {}", snapshot.name), ToastLevel::Info);
-                        }
-                        Err(err) => app.fail_start(format!(
-                            "snapshot restored, but console attach failed: {err}"
-                        )),
-                    },
-                    Err(err) => app.toast(format!("restore failed: {err}"), ToastLevel::Error),
-                }
+                let job = app.start_busy(format!("restoring {}", snapshot.name));
+                spawn_restore_snapshot(app.config.clone(), snapshot, scan_tx.clone(), Some(job));
             }
         }
     }
@@ -563,7 +662,7 @@ fn editor_command(editor: &str, path: &Path) -> Result<Command> {
 fn setup_network(ports: &[u16]) -> Result<()> {
     let user = crate::network::invoking_user()
         .context("could not determine the current user for TAP ownership")?;
-    crate::network::setup_with_privilege(&user, ports)
+    crate::network::setup_with_privilege_and_persist(&user, ports, true)
 }
 
 fn open_lazygit(path: &Path) -> Result<()> {
@@ -706,7 +805,7 @@ mod tests {
             Some("hegn"),
         );
 
-        let session = ssh_session_from_record(&config, "rust", &record).unwrap();
+        let session = ssh_session_from_record(&config, "rust", &record, None).unwrap();
 
         assert_eq!(session.target.host, std::net::Ipv4Addr::new(10, 214, 0, 2));
         assert_eq!(session.target.user, "hegn");
@@ -722,6 +821,30 @@ mod tests {
     }
 
     #[test]
+    fn a_selected_project_overrides_the_record_project() {
+        if !keygen_available() {
+            eprintln!("skipping: ssh-keygen is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        write_vm_config(&config, Some(0), Some(SshUser::Hegn));
+        SshIdentity::new(&config.vms_dir, "rust").ensure().unwrap();
+        let record = session_record(
+            Path::new("/projects/disp"),
+            Some(std::net::Ipv4Addr::new(10, 214, 0, 2)),
+            Some("hegn"),
+        );
+        let selected = Path::new("/projects/q3link");
+
+        let session = ssh_session_from_record(&config, "rust", &record, Some(selected)).unwrap();
+
+        assert_eq!(session.title, "hegn: rust · q3link");
+        assert_eq!(session.target.env.project, "q3link");
+        assert_eq!(session.target.env.workspace, "/projects/q3link");
+    }
+
+    #[test]
     fn a_record_without_a_control_ip_is_a_hard_error_with_the_serial_hint() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
@@ -730,10 +853,10 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -750,11 +873,11 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("no SSH user"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -771,10 +894,10 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
         assert!(!config.vms_dir.join("rust/ssh").exists());
     }
@@ -796,7 +919,7 @@ mod tests {
         );
         record.workspace = std::path::PathBuf::from("/projects/legacy");
 
-        let session = ssh_session_from_record(&config, "rust", &record).unwrap();
+        let session = ssh_session_from_record(&config, "rust", &record, None).unwrap();
 
         assert_eq!(session.title, "hegn: rust · legacy");
     }
@@ -814,12 +937,12 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("control slot 0"), "{error}");
         assert!(error.contains("owns 10.214.0.2"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -836,11 +959,11 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("selects 'hegn'"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 
@@ -857,11 +980,11 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("not a hegn guest account"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
     }
 
     #[test]
@@ -877,11 +1000,11 @@ mod tests {
 
         let error = format!(
             "{:#}",
-            ssh_session_from_record(&config, "rust", &record).unwrap_err()
+            ssh_session_from_record(&config, "rust", &record, None).unwrap_err()
         );
 
         assert!(error.contains("network_index is unset"), "{error}");
-        assert!(error.contains("hegn attach rust --serial"), "{error}");
+        assert!(error.contains("hegn attach --vm rust --serial"), "{error}");
         assert!(error.contains("hegn vm apply rust"), "{error}");
     }
 

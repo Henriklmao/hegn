@@ -7,6 +7,29 @@ use anyhow::Result;
 use super::Config;
 
 impl Config {
+    /// Expand a leading `~` in the host paths hegn creates, scans or boots.
+    ///
+    /// The documented `config.toml` defaults use `~/...`, but a `PathBuf`
+    /// parsed from TOML is kept verbatim. Without this step an entry such as
+    /// `projects_root = "~/Projects/hegn"` would be relative and resolve
+    /// against the process working directory. Called before
+    /// [`Config::validate`], so the expanded path is the one checked for
+    /// absoluteness.
+    pub(super) fn expand_paths(&mut self) {
+        for path in [
+            &mut self.projects_root,
+            &mut self.state_dir,
+            &mut self.snapshots_dir,
+            &mut self.vms_dir,
+            &mut self.templates_dir,
+            &mut self.profiles_dir,
+            &mut self.kernel_image,
+            &mut self.rootfs_image,
+        ] {
+            *path = crate::shared::paths::expand_home(path);
+        }
+    }
+
     /// Path of the user configuration file.
     pub fn config_path() -> PathBuf {
         if let Some(path) = std::env::var_os("HEGN_CONFIG") {
@@ -54,7 +77,8 @@ impl Config {
                 }
             }
         }
-        if let Some(parent) = Self::config_path().parent() {
+        let config_path = Self::config_path();
+        if let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             protected.push(parent.to_path_buf());
         }
         protected
@@ -122,6 +146,30 @@ mod tests {
         let config = isolated_config(dir.path());
         assert_eq!(config.run_dir(), config.state_dir.join("run"));
         assert_eq!(config.logs_dir(), config.state_dir.join("logs"));
+    }
+
+    #[test]
+    fn expand_paths_expands_tildes_and_leaves_relative_paths_alone() {
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let mut config = Config::default();
+        config.projects_root = PathBuf::from("~/Projects/hegn");
+        config.kernel_image = PathBuf::from("~/.local/share/hegn/images/vmlinux");
+        config.expand_paths();
+        assert_eq!(config.projects_root, home.join("Projects/hegn"));
+        assert_eq!(
+            config.kernel_image,
+            home.join(".local/share/hegn/images/vmlinux")
+        );
+        assert!(config.validate().is_ok(), "expanded defaults stay valid");
+
+        // Expansion is not a substitute for an absolute path: the validator
+        // still refuses an ordinary relative entry.
+        config.projects_root = PathBuf::from("Projects/hegn");
+        config.expand_paths();
+        assert_eq!(config.projects_root, PathBuf::from("Projects/hegn"));
+        assert!(config.validate().is_err());
     }
 
     #[test]
