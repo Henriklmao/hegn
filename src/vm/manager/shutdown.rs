@@ -2,8 +2,10 @@
 //!
 //! The systemd hook re-executes hegn with a private first argument. This path
 //! never stops or boots a VM: it takes an automatic checkpoint of every running
-//! guest so the next `hegn attach`/`start` can resume instead of cold-booting.
-//! A VM that cannot be checkpointed is logged and skipped, never cold-booted.
+//! guest, writes a `suspended.json` marker with reason `shutdown`, and leaves
+//! the guest to die with the host so the next `hegn attach`/`start` can resume
+//! instead of cold-booting. A VM that cannot be checkpointed is logged and
+//! skipped, never cold-booted.
 
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use anyhow::{Context, Result};
 
 use super::VmManager;
 use super::paths::VmPaths;
+use super::suspended::{self, SuspendedRecord};
 use super::util::append_event_log;
 
 /// Hidden first argument used by the host-shutdown hook.
@@ -99,14 +102,35 @@ pub fn checkpoint_all_on_shutdown(config: &Config) -> Result<()> {
 
         let name = SnapshotStore::suggested_name("shutdown");
         match runtime.block_on(manager.create_snapshot_tagged_locked(&name, Some(AUTOSAVE_NOTE))) {
-            Ok(meta) => log_shutdown(
-                &paths,
-                &format!(
-                    "shutdown-checkpoint: saved VM '{}' as {}",
-                    manager.vm().name,
-                    meta.name
-                ),
-            ),
+            Ok(meta) => {
+                log_shutdown(
+                    &paths,
+                    &format!(
+                        "shutdown-checkpoint: saved VM '{}' as {}",
+                        manager.vm().name,
+                        meta.name
+                    ),
+                );
+                // The marker makes `hegn attach` restore the checkpoint after
+                // the reboot instead of reporting "no running VM". Write it
+                // while the lifecycle lock is still held so a concurrent start
+                // cannot observe a checkpoint without its marker.
+                if let Err(err) = suspended::write(
+                    config,
+                    manager.vm(),
+                    &SuspendedRecord::shutdown(meta.name.clone()),
+                ) {
+                    log_shutdown(
+                        &paths,
+                        &format!(
+                            "shutdown-checkpoint: VM '{}' was checkpointed as '{}' but its \
+                             suspended marker could not be written: {err:#}",
+                            manager.vm().name,
+                            meta.name
+                        ),
+                    );
+                }
+            }
             Err(err) => log_shutdown(
                 &paths,
                 &format!(

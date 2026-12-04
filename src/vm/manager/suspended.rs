@@ -32,6 +32,7 @@ const MAX_MARKER_BYTES: u64 = 64 * 1024;
 pub enum SuspendReason {
     Idle,
     Quit,
+    Shutdown,
 }
 
 impl SuspendReason {
@@ -40,6 +41,7 @@ impl SuspendReason {
         match self {
             Self::Idle => "idle",
             Self::Quit => "quit",
+            Self::Shutdown => "shutdown",
         }
     }
 }
@@ -49,6 +51,17 @@ pub struct SuspendedRecord {
     pub reason: SuspendReason,
     pub suspended_at: DateTime<Utc>,
     pub snapshot: String,
+}
+
+impl SuspendedRecord {
+    /// Marker for a checkpoint taken by the host-shutdown hook.
+    pub fn shutdown(snapshot: impl Into<String>) -> Self {
+        Self {
+            reason: SuspendReason::Shutdown,
+            suspended_at: Utc::now(),
+            snapshot: snapshot.into(),
+        }
+    }
 }
 
 /// `<vms_dir>/<vm>/suspended.json`, deliberately outside `run/`.
@@ -195,6 +208,25 @@ mod tests {
     fn reason_labels_match_the_serialized_names() {
         assert_eq!(SuspendReason::Idle.label(), "idle");
         assert_eq!(SuspendReason::Quit.label(), "quit");
+        assert_eq!(SuspendReason::Shutdown.label(), "shutdown");
+    }
+
+    #[test]
+    fn shutdown_reason_serializes_as_lowercase() {
+        let record = SuspendedRecord::shutdown("shutdown-20261204-120000");
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains("\"reason\":\"shutdown\""), "{json}");
+        let loaded: SuspendedRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.reason, SuspendReason::Shutdown);
+    }
+
+    #[test]
+    fn shutdown_record_names_the_checkpoint() {
+        let before = Utc::now();
+        let record = SuspendedRecord::shutdown("shutdown-20261204-120000");
+        assert_eq!(record.reason, SuspendReason::Shutdown);
+        assert_eq!(record.snapshot, "shutdown-20261204-120000");
+        assert!(record.suspended_at >= before);
     }
 
     #[test]
