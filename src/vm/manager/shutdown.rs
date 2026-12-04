@@ -25,7 +25,13 @@ pub const INTERNAL_ARG: &str = "__shutdown-checkpoint";
 
 /// Is this process the internal shutdown checkpoint worker?
 pub fn requested() -> bool {
-    std::env::args().nth(1).as_deref() == Some(INTERNAL_ARG)
+    requested_in(std::env::args_os())
+}
+
+fn requested_in(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter()
+        .nth(1)
+        .is_some_and(|arg| arg == INTERNAL_ARG)
 }
 
 /// Pure matcher, split out so the hidden argument can be tested without process
@@ -159,6 +165,31 @@ mod tests {
         assert!(is_shutdown_arg("__shutdown-checkpoint"));
         assert!(!is_shutdown_arg("__autosnapshot"));
         assert!(!is_shutdown_arg(""));
+    }
+
+    fn args_from(values: &[&str]) -> Vec<std::ffi::OsString> {
+        values.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn requested_in_matches_only_the_second_argument() {
+        assert!(requested_in(
+            args_from(&["/usr/bin/hegn", INTERNAL_ARG]).into_iter()
+        ));
+        assert!(!requested_in(
+            args_from(&["/usr/bin/hegn", "__autosnapshot"]).into_iter()
+        ));
+        assert!(!requested_in(args_from(&["/usr/bin/hegn"]).into_iter()));
+        assert!(!requested_in(args_from(&[INTERNAL_ARG]).into_iter()));
+    }
+
+    #[test]
+    fn a_non_utf8_argument_does_not_match_and_does_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut args = args_from(&["/usr/bin/hegn"]);
+        args.push(std::ffi::OsString::from_vec(vec![0xff, 0xfe]));
+        assert!(!requested_in(args.into_iter()));
     }
 
     #[test]
