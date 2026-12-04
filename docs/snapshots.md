@@ -109,7 +109,9 @@ and leave a `suspended.json` marker next to its `vm.toml`:
 The marker names the checkpoint and the suspend time. `hegn attach` (SSH or
 `--serial`) reads it, prints one status line, and starts the VM through the
 automatic-resume path; `hegn open` and `hegn vm start` resume it the same way.
-`hegn vm list` and `hegn vm show` report the state as `suspended`.
+With no selector, `attach` accepts the suspended VM when it is the only running
+or suspended VM. `hegn vm list` and `hegn vm show` report the state as
+`suspended`.
 
 An ordinary stopped VM has no marker and `attach` still fails instead of booting
 it. An explicit `hegn vm stop` also clears any stale marker, so a VM you stop

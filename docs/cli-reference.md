@@ -127,8 +127,9 @@ Flags:
 Common rules:
 
 - `SELECTOR` for `launch` is a VM name, project name or project path. Without
-  one, hegn uses the only running VM and fails if there are none or several.
-- `attach` without a project uses the only running VM, or `--vm VM`.
+  one, hegn uses the only running or suspended VM and fails if there are none or
+  several.
+- `attach` without a project uses the only running or suspended VM, or `--vm VM`.
 - `attach` restores a VM that was suspended by idle-suspend or quit-with-snapshot,
   then connects. A VM stopped without a `suspended.json` marker stays a hard
   error; attach never guesses or cold-boots one.
