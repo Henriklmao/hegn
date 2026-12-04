@@ -129,7 +129,10 @@ fn dispatch(command: Commands, config: Config, json: bool) -> Result<i32> {
         Commands::Skills { command } => skill_command(command, config, json),
         Commands::Images { command } => image_command(command, config, json),
         Commands::Network { command } => network_command(command, config, json),
-        Commands::Doctor { fix } => doctor(config, json, fix),
+        Commands::Doctor {
+            fix,
+            remove_shutdown_hook,
+        } => doctor(config, json, fix, remove_shutdown_hook),
         Commands::Benchmark { project, clean } => {
             benchmark::run(&config, project.as_deref(), clean, json)
         }

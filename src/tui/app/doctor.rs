@@ -45,6 +45,11 @@ impl App {
                 "• install and enable the systemd unit that reapplies the guard on boot".into(),
             );
         }
+        if actions.install_shutdown_hook {
+            lines.push(
+                "• install the user unit that checkpoints running VMs on host shutdown".into(),
+            );
+        }
         lines.push(String::new());
         lines.push("Continue?".into());
         self.modal = Some(Modal::Confirm(ConfirmPrompt {
