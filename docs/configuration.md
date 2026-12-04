@@ -116,7 +116,9 @@ auto_start  = true
   `idle_timeout_secs` (default `900`, minimum `300`) and host CPU at or below `idle_cpu_percent`
   (default `5`, range `1..=99`) is suspended with a restore checkpoint instead of being left running.
 - `quit_action` sets the TUI's default when you quit: `"ask"` (prompt), `"leave"` (keep the VM
-  running), or `"suspend"` (stop with a snapshot).
+  running), or `"suspend"` (stop with a snapshot). The prompt targets the attached console, the
+  open VM screen, or the dashboard VM selection, in that order; the *Remember for this VM*
+  checkbox writes the chosen action to that VM's `vm.toml` and never to `config.toml`.
 - `network = "off"` still attaches the SSH control TAP (`hegnc<i>`); only the data NIC, default
   route, and DNS are omitted.
 - **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →

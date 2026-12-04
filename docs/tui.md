@@ -16,8 +16,8 @@ to cancel. `Enter` leaves a confirmation open.
 | `,` | Global settings |
 | `P` | Project settings (`hegn.toml`) |
 | `!` | Doctor: host checks and setup |
-| `q` | Quit on the dashboard; back to the dashboard on other screens |
-| `Ctrl-C` | Quit (dashboard) |
+| `q` | Quit on the dashboard (may prompt for the selected VM); back to the dashboard on other screens |
+| `Ctrl-C` | Quit (dashboard), following the same VM quit action |
 
 The mouse works too: click a pane or row to select it, double-click to open,
 click a hint chip to run its action, and use the wheel to scroll.
@@ -130,6 +130,32 @@ the palette item *Attach external console*. That opens an external SSH session a
 suspends the TUI until you exit. See [Sessions, attach and logs](sessions-and-logs.md).
 
 ## Dialogs
+
+### Quit prompt
+
+When you quit while a running VM is targeted, the TUI follows that VM's
+`quit_action` (in `vm.toml`, seeded from `config.toml`):
+
+- `leave` quits immediately and keeps the VM running.
+- `suspend` stops the VM with a snapshot and quits only after the stop finishes.
+- `ask` (the default) opens the quit prompt.
+
+The target is chosen in this order: the attached console, the open VM screen,
+then the dashboard VM selection. Other running VMs are never touched. With no
+running target, `q` quits immediately as before.
+
+| Key | Action |
+| --- | --- |
+| `↑`/`↓` or `j`/`k` | Switch between *Leave running* and *Stop with snapshot* |
+| `Enter` | Confirm the highlighted action |
+| `Space` | Toggle *Remember for this VM* |
+| `n` or `l` | Choose *Leave running* and quit |
+| `s` | Choose *Stop with snapshot* and quit |
+| `Esc` or `q` | Cancel and stay in the TUI (the VM keeps running) |
+
+*Remember for this VM* saves the choice to that VM's `vm.toml`; the global
+`config.toml` is not changed. If the choice cannot be saved, an error modal opens
+and the TUI stays open so you can retry.
 
 ### Confirmations
 
