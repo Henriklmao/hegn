@@ -32,6 +32,21 @@ Start with **Doctor**: press `!` in the TUI (then `s` → `y` to auto-fix) or ru
 
 ---
 
+## Attach after a host reboot
+
+After a host reboot the network marker and TAP slice are gone, so a restore can
+fail even though the VM itself is healthy. Run `hegn doctor --fix` (or re-run
+`sudo hegn network setup --user "$USER" --persist`) before retrying.
+
+If the VM was suspended by idle-suspend or quit-with-snapshot, `hegn attach`
+restores it from the checkpoint named in `suspended.json`. If that checkpoint no
+longer matches the current config or project membership, the guest cold-boots;
+run `hegn vm apply <vm>` after membership changes to make the next resume
+explicit. A VM stopped without a marker is not started by `attach`; use
+`hegn vm start <vm>`.
+
+---
+
 ## Permission denied after a `sudo` run
 
 Running `hegn` under `sudo` can leave root-owned files inside `~/.local/state/hegn`,
