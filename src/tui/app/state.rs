@@ -108,6 +108,7 @@ impl App {
             modal_rows: Vec::new(),
             config_hover: None,
             hovered: None,
+            pending_quit: None,
             modal_scroll: None,
             scroll_hover: false,
             scroll_dragging: false,

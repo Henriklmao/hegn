@@ -20,6 +20,7 @@ mod fork;
 mod help;
 mod message;
 mod palette;
+mod quit;
 mod security;
 
 pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) -> ModalHits {
@@ -67,6 +68,7 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
                 ..ModalHits::default()
             }
         }
+        Modal::Quit(prompt) => quit::render_quit(frame, app, prompt, area),
         Modal::Confirm(prompt) => {
             let body = format!("{}\n\nConfirm: {}", prompt.message, prompt.confirm_label);
             let (footer, scroll) = message::render_message(
