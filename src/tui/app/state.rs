@@ -1021,8 +1021,20 @@ impl App {
     }
 
     /// Remove a completed or failed background job.
+    ///
+    /// A download worker normally clears its byte progress with a `Doctor`
+    /// message before it exits. When it panics instead, only this path can
+    /// drop the stale progress box; otherwise it would keep the UI redrawing
+    /// forever.
     pub fn finish_busy(&mut self, id: u64) {
+        let finished_download = self
+            .busy_jobs
+            .iter()
+            .any(|job| job.id == id && job.is_download);
         self.busy_jobs.retain(|job| job.id != id);
+        if finished_download && !self.busy_jobs.iter().any(|job| job.is_download) {
+            self.download = None;
+        }
     }
 
     /// Active wait / loading operations to render in the bottom-right corner.
@@ -1858,5 +1870,31 @@ mod tests {
                 .any(|item| item.label.contains("waiting to launch")),
             "provisioning bar supersedes the generic launch wait box"
         );
+    }
+
+    #[test]
+    fn finish_busy_clears_download_progress_left_by_a_panicking_worker() {
+        let (_dir, mut app) = test_app();
+        app.finish_project_scan();
+        let download = app.start_busy_download("downloading VM images");
+        let other = app.start_busy("restoring snap-1");
+        app.set_download_progress(crate::vm::images::DownloadProgress {
+            asset: "kernel",
+            received: 512,
+            total: Some(1024),
+        });
+
+        app.finish_busy(other);
+        assert!(
+            app.download.is_some(),
+            "finishing an unrelated job must not clear byte progress"
+        );
+
+        // Simulate a download worker that panicked after emitting progress:
+        // no Doctor message arrives, so finish_busy owns the cleanup.
+        app.finish_busy(download);
+        assert!(app.download.is_none());
+        assert!(app.wait_indicators().is_empty());
+        assert!(!app.needs_animation_tick());
     }
 }

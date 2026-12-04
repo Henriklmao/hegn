@@ -46,6 +46,38 @@ impl Drop for JobGuard {
     }
 }
 
+/// Sends a fallback failure message if a worker panics before reporting its
+/// normal result. Workers that drive UI state directly (start, attach, clone)
+/// use this so a panic cannot leave a wait indicator or half-started state
+/// behind.
+struct CompletionGuard {
+    fallback: Option<ScanMessage>,
+    tx: mpsc::Sender<ScanMessage>,
+}
+
+impl CompletionGuard {
+    fn new(fallback: ScanMessage, tx: mpsc::Sender<ScanMessage>) -> Self {
+        Self {
+            fallback: Some(fallback),
+            tx,
+        }
+    }
+
+    /// Send the worker's real result and stop treating the exit as a panic.
+    fn finish(&mut self, message: ScanMessage) {
+        self.fallback = None;
+        let _ = self.tx.send(message);
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if let Some(message) = self.fallback.take() {
+            let _ = self.tx.send(message);
+        }
+    }
+}
+
 pub(super) fn spawn_scan(config: Config, tx: mpsc::Sender<ScanMessage>) {
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
@@ -72,15 +104,23 @@ pub(super) fn spawn_clone(plan: ClonePlan, tx: mpsc::Sender<ScanMessage>) {
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-clone".into())
-        .spawn(move || match project::execute_clone(&plan) {
-            Ok(outcome) => {
-                let _ = thread_tx.send(ScanMessage::CloneReady {
-                    path: outcome.path,
-                    report: outcome.report,
-                });
-            }
-            Err(err) => {
-                let _ = thread_tx.send(ScanMessage::CloneFailed(format!("{err:#}")));
+        .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::CloneFailed(
+                    "clone worker stopped unexpectedly before reporting a result".into(),
+                ),
+                thread_tx,
+            );
+            match project::execute_clone(&plan) {
+                Ok(outcome) => {
+                    result_guard.finish(ScanMessage::CloneReady {
+                        path: outcome.path,
+                        report: outcome.report,
+                    });
+                }
+                Err(err) => {
+                    result_guard.finish(ScanMessage::CloneFailed(format!("{err:#}")));
+                }
             }
         });
     if let Err(err) = spawned {
@@ -133,6 +173,12 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
     let spawned = std::thread::Builder::new()
         .name("hegn-attach-vm".into())
         .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::StartFailed(
+                    "attach worker stopped unexpectedly before reporting a result".into(),
+                ),
+                thread_tx.clone(),
+            );
             let registry = VmRegistry::new(config);
             let harness = registry
                 .store()
@@ -154,7 +200,7 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
                 .and_then(|manager| manager.ensure_console());
             match result {
                 Ok(console) => {
-                    let _ = thread_tx.send(ScanMessage::Started {
+                    result_guard.finish(ScanMessage::Started {
                         console: Box::new(console),
                         branch: None,
                         harness,
@@ -162,7 +208,7 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
                     });
                 }
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                    result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                 }
             }
         });
@@ -186,11 +232,20 @@ pub(super) fn spawn_attach_ssh(
     let spawned = std::thread::Builder::new()
         .name("hegn-attach-ssh".into())
         .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::SshFailed {
+                    vm: thread_vm.clone(),
+                    error: "SSH attach worker stopped unexpectedly before reporting a result"
+                        .into(),
+                    request,
+                },
+                thread_tx.clone(),
+            );
             let registry = VmRegistry::new(config);
             let manager = match registry.manager_by_name(&thread_vm) {
                 Ok(manager) => manager,
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::SshFailed {
+                    result_guard.finish(ScanMessage::SshFailed {
                         vm: thread_vm.clone(),
                         error: err.to_string(),
                         request,
@@ -206,14 +261,14 @@ pub(super) fn spawn_attach_ssh(
             }
             match manager.ensure_ssh_ready() {
                 Ok(()) => {
-                    let _ = thread_tx.send(ScanMessage::SshReady {
+                    result_guard.finish(ScanMessage::SshReady {
                         vm: thread_vm,
                         project: thread_project,
                         request,
                     });
                 }
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::SshFailed {
+                    result_guard.finish(ScanMessage::SshFailed {
                         vm: thread_vm.clone(),
                         error: format!("{err:#}"),
                         request,
@@ -311,11 +366,17 @@ pub(super) fn spawn_start_vm(
     let spawned = std::thread::Builder::new()
         .name("hegn-start-vm".into())
         .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::StartFailed(format!(
+                    "VM {vm} start worker stopped unexpectedly before reporting a result"
+                )),
+                thread_tx.clone(),
+            );
             let registry = VmRegistry::new(config.clone());
             let manager = match registry.manager_by_name(&vm) {
                 Ok(manager) => manager,
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                    result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                     return;
                 }
             };
@@ -328,7 +389,7 @@ pub(super) fn spawn_start_vm(
                 match manager.start() {
                     Ok(report) => Some(report),
                     Err(err) => {
-                        let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                        result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                         return;
                     }
                 }
@@ -355,7 +416,7 @@ pub(super) fn spawn_start_vm(
                             },
                         )
                     });
-                    let _ = thread_tx.send(ScanMessage::Started {
+                    result_guard.finish(ScanMessage::Started {
                         console: Box::new(console),
                         branch,
                         harness,
@@ -363,7 +424,7 @@ pub(super) fn spawn_start_vm(
                     });
                 }
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                    result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                 }
             }
         });
@@ -1230,6 +1291,51 @@ mod tests {
                 .unwrap()
                 .vm
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn job_guard_reports_the_job_id_when_a_worker_unwinds() {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = JobGuard::new(Some(7), tx);
+            panic!("simulated worker panic");
+        });
+        assert!(worker.join().is_err());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(ScanMessage::JobFinished(7))
+        ));
+    }
+
+    #[test]
+    fn completion_guard_reports_a_fallback_when_a_worker_unwinds() {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard =
+                CompletionGuard::new(ScanMessage::CloneFailed("clone worker panicked".into()), tx);
+            panic!("simulated worker panic");
+        });
+        assert!(worker.join().is_err());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(ScanMessage::CloneFailed(message)) if message == "clone worker panicked"
+        ));
+    }
+
+    #[test]
+    fn completion_guard_sends_only_the_real_result() {
+        let (tx, rx) = mpsc::channel();
+        let mut guard = CompletionGuard::new(ScanMessage::CloneFailed("fallback".into()), tx);
+        guard.finish(ScanMessage::CloneFailed("real failure".into()));
+        drop(guard);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ScanMessage::CloneFailed(message)) if message == "real failure"
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "the fallback must not follow a reported result"
         );
     }
 }
