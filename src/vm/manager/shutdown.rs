@@ -2,8 +2,10 @@
 //!
 //! The systemd hook re-executes hegn with a private first argument. This path
 //! never stops or boots a VM: it takes an automatic checkpoint of every running
-//! guest so the next `hegn attach`/`start` can resume instead of cold-booting.
-//! A VM that cannot be checkpointed is logged and skipped, never cold-booted.
+//! guest, writes a `suspended.json` marker with reason `shutdown`, and leaves
+//! the guest to die with the host so the next `hegn attach`/`start` can resume
+//! instead of cold-booting. A VM that cannot be checkpointed is logged and
+//! skipped, never cold-booted.
 
 use std::time::Duration;
 
@@ -15,6 +17,7 @@ use anyhow::{Context, Result};
 
 use super::VmManager;
 use super::paths::VmPaths;
+use super::suspended::{self, SuspendedRecord};
 use super::util::append_event_log;
 
 /// Hidden first argument used by the host-shutdown hook.
@@ -22,7 +25,13 @@ pub const INTERNAL_ARG: &str = "__shutdown-checkpoint";
 
 /// Is this process the internal shutdown checkpoint worker?
 pub fn requested() -> bool {
-    std::env::args().nth(1).as_deref() == Some(INTERNAL_ARG)
+    requested_in(std::env::args_os())
+}
+
+fn requested_in(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.into_iter()
+        .nth(1)
+        .is_some_and(|arg| arg == INTERNAL_ARG)
 }
 
 /// Pure matcher, split out so the hidden argument can be tested without process
@@ -99,14 +108,35 @@ pub fn checkpoint_all_on_shutdown(config: &Config) -> Result<()> {
 
         let name = SnapshotStore::suggested_name("shutdown");
         match runtime.block_on(manager.create_snapshot_tagged_locked(&name, Some(AUTOSAVE_NOTE))) {
-            Ok(meta) => log_shutdown(
-                &paths,
-                &format!(
-                    "shutdown-checkpoint: saved VM '{}' as {}",
-                    manager.vm().name,
-                    meta.name
-                ),
-            ),
+            Ok(meta) => {
+                log_shutdown(
+                    &paths,
+                    &format!(
+                        "shutdown-checkpoint: saved VM '{}' as {}",
+                        manager.vm().name,
+                        meta.name
+                    ),
+                );
+                // The marker makes `hegn attach` restore the checkpoint after
+                // the reboot instead of reporting "no running VM". Write it
+                // while the lifecycle lock is still held so a concurrent start
+                // cannot observe a checkpoint without its marker.
+                if let Err(err) = suspended::write(
+                    config,
+                    manager.vm(),
+                    &SuspendedRecord::shutdown(meta.name.clone()),
+                ) {
+                    log_shutdown(
+                        &paths,
+                        &format!(
+                            "shutdown-checkpoint: VM '{}' was checkpointed as '{}' but its \
+                             suspended marker could not be written: {err:#}",
+                            manager.vm().name,
+                            meta.name
+                        ),
+                    );
+                }
+            }
             Err(err) => log_shutdown(
                 &paths,
                 &format!(
@@ -135,6 +165,31 @@ mod tests {
         assert!(is_shutdown_arg("__shutdown-checkpoint"));
         assert!(!is_shutdown_arg("__autosnapshot"));
         assert!(!is_shutdown_arg(""));
+    }
+
+    fn args_from(values: &[&str]) -> Vec<std::ffi::OsString> {
+        values.iter().map(std::ffi::OsString::from).collect()
+    }
+
+    #[test]
+    fn requested_in_matches_only_the_second_argument() {
+        assert!(requested_in(
+            args_from(&["/usr/bin/hegn", INTERNAL_ARG]).into_iter()
+        ));
+        assert!(!requested_in(
+            args_from(&["/usr/bin/hegn", "__autosnapshot"]).into_iter()
+        ));
+        assert!(!requested_in(args_from(&["/usr/bin/hegn"]).into_iter()));
+        assert!(!requested_in(args_from(&[INTERNAL_ARG]).into_iter()));
+    }
+
+    #[test]
+    fn a_non_utf8_argument_does_not_match_and_does_not_panic() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut args = args_from(&["/usr/bin/hegn"]);
+        args.push(std::ffi::OsString::from_vec(vec![0xff, 0xfe]));
+        assert!(!requested_in(args.into_iter()));
     }
 
     #[test]

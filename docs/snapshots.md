@@ -80,11 +80,16 @@ itself still dies with the host.
   doctor still installs the unit and prints a warning; shutdowns during an active session are
   covered.
 - `TimeoutStopSec=180` gives the checkpoint time to finish.
+- A successful checkpoint also writes a `suspended.json` marker with reason `shutdown`, so
+  `hegn attach` after the reboot restores the guest instead of failing with "no running VM". If the
+  checkpoint no longer matches the current fingerprint, the guest cold-boots as usual.
 - The checkpoint follows the normal [automatic resume](#automatic-resume) rules: only the newest
   checkpoint whose **boot fingerprint** matches is restored, and `snapshot_keep` may prune it. A
   reboot can therefore still cold-boot a VM after seed invalidation.
 - Remove the hook with `hegn doctor --remove-shutdown-hook`, or manually with
-  `systemctl --user disable --now hegn-checkpoint.service` and delete the unit file.
+  `systemctl --user disable --now hegn-checkpoint.service` and delete the unit file. Removing an
+  active hook runs one checkpoint for every running VM, because `disable --now` stops the unit and
+  its `ExecStop` fires.
 
 ---
 
@@ -98,6 +103,8 @@ and leave a `suspended.json` marker next to its `vm.toml`:
   stopped. The marker records reason `idle`.
 - **Quit with snapshot:** `quit_action = "suspend"` does the same when you quit
   the TUI. The marker records reason `quit`.
+- **Host shutdown:** the optional systemd hook checkpoints running VMs and
+  records reason `shutdown`.
 
 The marker names the checkpoint and the suspend time. `hegn attach` (SSH or
 `--serial`) reads it, prints one status line, and starts the VM through the
@@ -105,9 +112,10 @@ automatic-resume path; `hegn open` and `hegn vm start` resume it the same way.
 `hegn vm list` and `hegn vm show` report the state as `suspended`.
 
 An ordinary stopped VM has no marker and `attach` still fails instead of booting
-it. If the checkpoint no longer matches the current config or membership, the
-restore is skipped and the VM cold-boots; `hegn vm apply <vm>` is the explicit
-way to restart with new settings.
+it. An explicit `hegn vm stop` also clears any stale marker, so a VM you stop
+yourself is never restarted by `attach`. If the checkpoint no longer matches the
+current config or membership, the restore is skipped and the VM cold-boots;
+`hegn vm apply <vm>` is the explicit way to restart with new settings.
 
 ---
 

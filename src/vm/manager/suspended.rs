@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 use crate::session::snapshot::{AUTOSAVE_NOTE, SnapshotStore};
-use crate::shared::fs::{read_to_string_bounded, write_private};
+use crate::shared::fs::{read_to_string_bounded, write_private_atomic};
 use crate::vm::config::VmConfig;
 use crate::vm::hypervisor::VmState;
 
@@ -32,6 +32,7 @@ const MAX_MARKER_BYTES: u64 = 64 * 1024;
 pub enum SuspendReason {
     Idle,
     Quit,
+    Shutdown,
 }
 
 impl SuspendReason {
@@ -40,6 +41,7 @@ impl SuspendReason {
         match self {
             Self::Idle => "idle",
             Self::Quit => "quit",
+            Self::Shutdown => "shutdown",
         }
     }
 }
@@ -51,17 +53,31 @@ pub struct SuspendedRecord {
     pub snapshot: String,
 }
 
+impl SuspendedRecord {
+    /// Marker for a checkpoint taken by the host-shutdown hook.
+    pub fn shutdown(snapshot: impl Into<String>) -> Self {
+        Self {
+            reason: SuspendReason::Shutdown,
+            suspended_at: Utc::now(),
+            snapshot: snapshot.into(),
+        }
+    }
+}
+
 /// `<vms_dir>/<vm>/suspended.json`, deliberately outside `run/`.
 pub fn marker_path(config: &Config, vm: &VmConfig) -> PathBuf {
     vm.dir(&config.vms_dir).join(MARKER_FILE)
 }
 
 /// Write the marker with private (`0600`) permissions.
+///
+/// The write is atomic: a crash leaves either the previous marker or the
+/// complete new one, never a torn file that would make `attach` fail.
 pub fn write(config: &Config, vm: &VmConfig, record: &SuspendedRecord) -> Result<()> {
     let path = marker_path(config, vm);
     let raw = serde_json::to_vec_pretty(record)
         .with_context(|| format!("failed to serialize {}", path.display()))?;
-    write_private(&path, raw).with_context(|| format!("failed to write {}", path.display()))
+    write_private_atomic(&path, raw).with_context(|| format!("failed to write {}", path.display()))
 }
 
 /// Read the marker, or `None` when the VM is not suspended.
@@ -77,6 +93,15 @@ pub fn read(config: &Config, vm: &VmConfig) -> Result<Option<SuspendedRecord>> {
     let record = serde_json::from_str(&raw)
         .with_context(|| format!("failed to parse {}", path.display()))?;
     Ok(Some(record))
+}
+
+/// Best-effort marker read for control paths such as `attach` and `vm list`.
+///
+/// A torn or corrupt marker is treated as no marker, so a crash cannot turn a
+/// stopped VM into an attach failure. Diagnostics such as `vm show` use the
+/// strict [`read`] so corruption is still visible where it matters.
+pub fn read_optional(config: &Config, vm: &VmConfig) -> Option<SuspendedRecord> {
+    read(config, vm).unwrap_or_default()
 }
 
 /// Remove the marker. A missing marker is not an error.
@@ -195,6 +220,25 @@ mod tests {
     fn reason_labels_match_the_serialized_names() {
         assert_eq!(SuspendReason::Idle.label(), "idle");
         assert_eq!(SuspendReason::Quit.label(), "quit");
+        assert_eq!(SuspendReason::Shutdown.label(), "shutdown");
+    }
+
+    #[test]
+    fn shutdown_reason_serializes_as_lowercase() {
+        let record = SuspendedRecord::shutdown("shutdown-20261204-120000");
+        let json = serde_json::to_string(&record).unwrap();
+        assert!(json.contains("\"reason\":\"shutdown\""), "{json}");
+        let loaded: SuspendedRecord = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.reason, SuspendReason::Shutdown);
+    }
+
+    #[test]
+    fn shutdown_record_names_the_checkpoint() {
+        let before = Utc::now();
+        let record = SuspendedRecord::shutdown("shutdown-20261204-120000");
+        assert_eq!(record.reason, SuspendReason::Shutdown);
+        assert_eq!(record.snapshot, "shutdown-20261204-120000");
+        assert!(record.suspended_at >= before);
     }
 
     #[test]
@@ -234,6 +278,18 @@ mod tests {
         assert!(!path.exists());
         assert!(read(manager.config(), manager.vm()).unwrap().is_none());
         clear(manager.config(), manager.vm()).unwrap();
+    }
+
+    #[test]
+    fn read_optional_treats_a_corrupt_marker_as_absent() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let path = marker_path(manager.config(), manager.vm());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"{not json").unwrap();
+
+        assert!(read(manager.config(), manager.vm()).is_err());
+        assert!(read_optional(manager.config(), manager.vm()).is_none());
     }
 
     #[test]
