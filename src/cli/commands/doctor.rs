@@ -58,7 +58,18 @@ pub(crate) fn check(command: &str, cwd: Option<&Path>, config: Config, json: boo
     Ok(inspection.decision.exit_code())
 }
 
-pub(crate) fn doctor(config: Config, json: bool, fix: bool) -> Result<i32> {
+pub(crate) fn doctor(
+    config: Config,
+    json: bool,
+    fix: bool,
+    remove_shutdown_hook: bool,
+) -> Result<i32> {
+    if remove_shutdown_hook {
+        doctor::remove_shutdown_hook()?;
+        if !json {
+            eprintln!("hegn: removed the shutdown checkpoint unit");
+        }
+    }
     if fix {
         let actions = doctor::setup_actions(&config);
         if actions.any() {
@@ -97,6 +108,15 @@ pub(crate) fn doctor(config: Config, json: bool, fix: bool) -> Result<i32> {
                     &config.endpoint_ports(),
                     true,
                 )?;
+            }
+            if actions.install_shutdown_hook {
+                let report = doctor::install_shutdown_hook()?;
+                if !json {
+                    eprintln!("hegn: installed {}", report.unit_path.display());
+                    for warning in &report.warnings {
+                        eprintln!("hegn: warning: {warning}");
+                    }
+                }
             }
         }
     }

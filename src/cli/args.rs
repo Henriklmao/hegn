@@ -178,6 +178,9 @@ pub enum Commands {
         /// when needed).
         #[arg(long)]
         fix: bool,
+        /// Remove the user unit that checkpoints VMs on host shutdown.
+        #[arg(long, conflicts_with = "fix")]
+        remove_shutdown_hook: bool,
     },
     /// Measure the host cost of a VM; boots one on demand.
     Benchmark {
