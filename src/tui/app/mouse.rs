@@ -116,6 +116,9 @@ impl App {
                 if matches!(self.modal, Some(Modal::ForkWorkspace(_))) {
                     return self.click_fork_workspace(pos);
                 }
+                if matches!(self.modal, Some(Modal::Quit(_))) {
+                    return self.click_quit(pos);
+                }
                 if matches!(self.modal, Some(Modal::ProjectConfig(_))) {
                     return self.click_project_config(pos);
                 }
