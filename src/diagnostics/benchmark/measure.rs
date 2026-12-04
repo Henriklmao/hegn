@@ -200,9 +200,11 @@ fn measure_temporary(config: &Config, json: bool) -> Result<i32> {
     let stopped = vm
         .as_ref()
         .map(|vm| {
-            registry
-                .manager(vm.clone())
-                .is_ok_and(|manager| manager.stop().is_ok())
+            registry.manager(vm.clone()).is_ok_and(|manager| {
+                manager
+                    .stop_with_options(crate::vm::manager::StopOptions { snapshot: false })
+                    .is_ok()
+            })
         })
         .unwrap_or(false);
     let vm_removed = vm
