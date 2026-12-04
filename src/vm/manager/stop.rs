@@ -150,7 +150,7 @@ impl VmManager {
                     .filter(|pid| *pid != 0),
             );
         }
-        member_pids.extend(indexed_pids(&paths).into_iter().map(|(_, pid)| pid));
+        member_pids.extend(indexed_pids(paths).into_iter().map(|(_, pid)| pid));
 
         if vm_pid.is_none()
             && relay_pid.is_none()
@@ -178,7 +178,7 @@ impl VmManager {
         if let Some(pid) = autosave_pid {
             terminate_autosave(pid, &hegn);
         }
-        cleanup_files(&paths);
+        cleanup_files(paths);
         network::release(&self.config, &self.vm.name);
         Ok(())
     }
