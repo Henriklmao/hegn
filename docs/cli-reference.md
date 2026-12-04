@@ -269,12 +269,18 @@ script without privileges. See [Networking](networking.md).
 | Command | What it does |
 | --- | --- |
 | `hegn doctor` | Check host prerequisites and print one line per check. |
-| `hegn doctor --fix` | Also create directories, write the default config and profile templates, download missing images and set up the network guard. |
+| `hegn doctor --fix` | Also create directories, write the default config and profile templates, download missing images, set up the network guard and install the shutdown checkpoint unit. |
+| `hegn doctor --remove-shutdown-hook` | Remove the systemd user unit that checkpoints VMs on host shutdown. |
 | `hegn benchmark [PROJECT]` | Boot a VM, measure its host cost and report it. |
 
 `doctor --fix` may prompt for privileges for the network step. It also repairs
 the permissions of hegn-owned state. Requirements are listed in
 [Installation](installation.md#requirements).
+
+The shutdown checkpoint is an optional systemd **user** unit
+(`~/.config/systemd/user/hegn-checkpoint.service`), shown as `shutdown hook` in
+the report. Without lingering it only runs while a user session exists; see
+[Snapshots](snapshots.md#checkpoint-on-host-shutdown).
 
 `benchmark` flags: `--clean` creates a throwaway project, measures it and
 removes it again. It cannot be combined with `PROJECT`.
