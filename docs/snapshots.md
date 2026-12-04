@@ -45,6 +45,28 @@ fingerprint** matches. If none matches (or restore fails), hegn cold-boots and l
 
 ---
 
+## Checkpoint on host shutdown
+
+`hegn doctor --fix` can install a **systemd user unit**
+(`~/.config/systemd/user/hegn-checkpoint.service`) that checkpoints every running VM when the host
+shuts down or reboots. systemd runs `hegn __shutdown-checkpoint` from the unit's `ExecStop`; the VM
+itself still dies with the host.
+
+- The hook is optional. `hegn doctor` reports it as `shutdown hook` and never fails the report when
+  it is missing.
+- systemd stops user units when the last user session ends. To keep the unit reachable while logged
+  out, enable lingering once: `loginctl enable-linger "$USER"` (may require admin). Without linger,
+  doctor still installs the unit and prints a warning; shutdowns during an active session are
+  covered.
+- `TimeoutStopSec=180` gives the checkpoint time to finish.
+- The checkpoint follows the normal [automatic resume](#automatic-resume) rules: only the newest
+  checkpoint whose **boot fingerprint** matches is restored, and `snapshot_keep` may prune it. A
+  reboot can therefore still cold-boot a VM after seed invalidation.
+- Remove the hook with `hegn doctor --remove-shutdown-hook`, or manually with
+  `systemctl --user disable --now hegn-checkpoint.service` and delete the unit file.
+
+---
+
 ## Boot fingerprints & invalidation
 
 Each snapshot hashes the exact VMM device tree under fingerprint domain `hegn-snapshot-boot-v3`:
