@@ -137,12 +137,19 @@ When you quit while a running VM is targeted, the TUI follows that VM's
 `quit_action` (in `vm.toml`, seeded from `config.toml`):
 
 - `leave` quits immediately and keeps the VM running.
-- `suspend` stops the VM with a snapshot and quits only after the stop finishes.
+- `suspend` suspends the VM with a snapshot and quits only after the VM has
+  stopped. The suspend writes `suspended.json` with reason `quit`, so
+  `hegn attach` restores the checkpoint instead of booting a fresh guest.
 - `ask` (the default) opens the quit prompt.
 
 The target is chosen in this order: the attached console, the open VM screen,
 then the dashboard VM selection. Other running VMs are never touched. With no
 running target, `q` quits immediately as before.
+
+*Stop with snapshot* on the quit prompt follows the same `suspend` path: the TUI
+checkpoints the VM, writes `suspended.json` with reason `quit`, waits for the VM
+to stop and only then exits. The TUI stays open if the suspend fails, and a later
+`hegn attach` restores the checkpoint.
 
 | Key | Action |
 | --- | --- |
