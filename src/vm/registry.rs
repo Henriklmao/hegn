@@ -375,6 +375,11 @@ impl VmRegistry {
             })
             .unwrap_or(default_vm_bin);
         let alive = vm_pid.is_some_and(|pid| process_matches(pid, binary));
+        let suspended = !alive
+            && super::manager::suspended::read(&self.config, vm)
+                .ok()
+                .flatten()
+                .is_some();
         let project = project.unwrap_or_default();
         VmSummary {
             name: vm.name.clone(),
@@ -383,7 +388,14 @@ impl VmRegistry {
             members,
             project: project.clone(),
             workspace: project,
-            state: if alive { "running" } else { "stopped" }.to_string(),
+            state: if alive {
+                "running"
+            } else if suspended {
+                "suspended"
+            } else {
+                "stopped"
+            }
+            .to_string(),
             vm_pid: vm_pid.filter(|_| alive),
             serial_log: session.and_then(|session| session.serial_log),
             config_path: self
@@ -755,6 +767,31 @@ mod tests {
         assert!(!identity.dir().exists(), "rebuild resets the SSH identity");
         // A second rebuild has nothing left to delete and stays quiet.
         assert_eq!(remove_private_rootfs(&config, &vm).unwrap(), None);
+    }
+
+    #[test]
+    fn summary_reports_a_suspended_vm_from_the_marker() {
+        use crate::vm::manager::{SuspendReason, SuspendedRecord, suspended};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let registry = VmRegistry::new(config.clone());
+        let demo = project(dir.path(), "demo");
+        let vm = registry.ensure_for_project(&demo, Harness::Shell).unwrap();
+        assert_eq!(registry.summary(vm.clone()).state, "stopped");
+
+        suspended::write(
+            &config,
+            &vm,
+            &SuspendedRecord {
+                reason: SuspendReason::Idle,
+                suspended_at: Utc::now(),
+                snapshot: "suspended-20261204-120000".into(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(registry.summary(vm).state, "suspended");
     }
 
     #[test]
