@@ -14,6 +14,7 @@ use crate::agent::provision::ProvisionPlan;
 use crate::config::Config;
 use crate::project;
 use crate::vm::config::VmConfig;
+use crate::vm::manager::{SuspendedRecord, suspended};
 use crate::vm::registry::VmRegistry;
 
 use super::config::run_editor;
@@ -65,6 +66,26 @@ pub(crate) fn snapshot_vm(registry: &VmRegistry, requested: Option<String>) -> R
 /// branch off for one run. There is no `--branch` flag.
 fn should_create_session_branch(auto_branch: bool, no_branch: bool) -> bool {
     auto_branch && !no_branch
+}
+
+/// Decide whether `attach` may start a VM that is not running.
+///
+/// Only a VM that was suspended with a persisted marker is restored. An
+/// ordinary stopped VM stays a hard error; attach never guesses or cold-boots
+/// one.
+fn should_restore_suspended(running: bool, marker: Option<&SuspendedRecord>) -> bool {
+    !running && marker.is_some()
+}
+
+/// One-line stderr status printed before an attach restores a suspended VM.
+fn restore_status_line(vm: &VmConfig, record: &SuspendedRecord) -> String {
+    format!(
+        "hegn: restoring VM '{}' (suspended: {} at {}) from snapshot '{}'",
+        vm.name,
+        record.reason.label(),
+        record.suspended_at.to_rfc3339(),
+        record.snapshot
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -197,6 +218,23 @@ pub(crate) fn attach(
     let manager = registry.manager(vm.clone())?;
     if let Some(warning) = manager.membership_warning() {
         eprintln!("warning: {warning}");
+    }
+    let running = manager.is_running();
+    let marker = if running {
+        None
+    } else {
+        suspended::read(&config, &vm)?
+    };
+    if should_restore_suspended(running, marker.as_ref())
+        && let Some(record) = marker.as_ref()
+    {
+        eprintln!("{}", restore_status_line(&vm, record));
+        manager.start().with_context(|| {
+            format!(
+                "failed to restore suspended VM '{}' from snapshot '{}'",
+                vm.name, record.snapshot
+            )
+        })?;
     }
     match transport {
         TransportChoice::Serial => {
@@ -449,6 +487,66 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no running VM"), "{err}");
+    }
+
+    #[test]
+    fn only_a_stopped_vm_with_a_marker_is_restored() {
+        use crate::vm::manager::{SuspendReason, SuspendedRecord};
+        use chrono::Utc;
+
+        let record = SuspendedRecord {
+            reason: SuspendReason::Idle,
+            suspended_at: Utc::now(),
+            snapshot: "suspended-20261204-120000".into(),
+        };
+        assert!(should_restore_suspended(false, Some(&record)));
+        assert!(!should_restore_suspended(true, Some(&record)));
+        assert!(!should_restore_suspended(false, None));
+        assert!(!should_restore_suspended(true, None));
+    }
+
+    #[test]
+    fn a_suspended_marker_triggers_a_restore_instead_of_a_hard_error() {
+        use crate::vm::manager::suspended;
+        use crate::vm::manager::test_support::{config_with_assets, manager_for};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let manager = manager_for(config.clone(), &dir.path().join("project"));
+        suspended::write(
+            &config,
+            manager.vm(),
+            &SuspendedRecord {
+                reason: crate::vm::manager::SuspendReason::Quit,
+                suspended_at: chrono::Utc::now(),
+                snapshot: "suspended-20261204-120000".into(),
+            },
+        )
+        .unwrap();
+
+        let err = attach(None, Some("demo".into()), false, false, None, config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("failed to restore suspended VM 'demo'"),
+            "{err}"
+        );
+        assert!(err.contains("suspended-20261204-120000"), "{err}");
+    }
+
+    #[test]
+    fn a_stopped_vm_without_a_marker_keeps_the_hard_error() {
+        use crate::vm::manager::test_support::{config_with_assets, manager_for};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        manager_for(config.clone(), &dir.path().join("project"));
+
+        let err = attach(None, Some("demo".into()), false, false, None, config)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("is not running"), "{err}");
+        assert!(err.contains("hegn vm start demo"), "{err}");
     }
 
     #[test]
