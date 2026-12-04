@@ -467,6 +467,7 @@ fn spawn_lifecycle(
 ) {
     let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
+    let pending_stop_vm = matches!(operation, Lifecycle::Stop).then(|| vm.clone());
     let spawned = std::thread::Builder::new()
         .name("hegn-vm-lifecycle".into())
         .spawn(move || {
@@ -496,18 +497,32 @@ fn spawn_lifecycle(
                     let _ = thread_tx.send(message);
                 }
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::VmsChanged {
-                        note: format!("VM operation failed: {err:#}"),
-                        level: ToastLevel::Error,
-                    });
+                    let message = match operation {
+                        Lifecycle::Stop => ScanMessage::VmStopFailed {
+                            vm,
+                            error: format!("{err:#}"),
+                        },
+                        Lifecycle::Apply => ScanMessage::VmsChanged {
+                            note: format!("VM operation failed: {err:#}"),
+                            level: ToastLevel::Error,
+                        },
+                    };
+                    let _ = thread_tx.send(message);
                 }
             }
         });
     if let Err(err) = spawned {
-        let _ = tx.send(ScanMessage::VmsChanged {
-            note: format!("could not start the VM thread: {err}"),
-            level: ToastLevel::Error,
-        });
+        let message = match pending_stop_vm {
+            Some(vm) => ScanMessage::VmStopFailed {
+                vm,
+                error: format!("could not start the VM thread: {err}"),
+            },
+            None => ScanMessage::VmsChanged {
+                note: format!("could not start the VM thread: {err}"),
+                level: ToastLevel::Error,
+            },
+        };
+        let _ = tx.send(message);
     }
 }
 
