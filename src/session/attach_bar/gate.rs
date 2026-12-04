@@ -49,9 +49,24 @@ impl OutputGate {
         bar_row: Option<u16>,
         out: &mut impl Write,
     ) -> io::Result<()> {
-        for &byte in bytes {
+        let mut run_start: Option<usize> = None;
+        for (i, &byte) in bytes.iter().enumerate() {
             let utf8 = self.advance_utf8(byte);
+            let is_plain_ground = self.state == State::Ground
+                && (utf8 || !matches!(byte, 0x1b | 0x90 | 0x98 | 0x9b | 0x9d | 0x9e | 0x9f));
+            if is_plain_ground {
+                if run_start.is_none() {
+                    run_start = Some(i);
+                }
+                continue;
+            }
+            if let Some(start) = run_start.take() {
+                out.write_all(&bytes[start..i])?;
+            }
             self.feed_byte(byte, utf8, bar_row, out)?;
+        }
+        if let Some(start) = run_start {
+            out.write_all(&bytes[start..])?;
         }
         Ok(())
     }
@@ -345,15 +360,25 @@ impl OutputGate {
 /// Rewrite a DECSTBM that would put the reserved row inside the guest's
 /// scrolling region. Returns `None` when the sequence is not DECSTBM, is
 /// already safe, or uses parameters we do not understand (pass through).
+///
+/// Embedded C0 control bytes (ignored by VT100/xterm parameter parsers) are
+/// skipped and numeric parameters use saturating decimal parsing so neither
+/// `u32` overflow nor C0 controls can bypass margin clamping.
 fn clamp_margins(params: &[u8], bar_row: Option<u16>) -> Option<Vec<u8>> {
     let bar_row = bar_row?;
-    if params
-        .iter()
-        .any(|byte| !matches!(byte, b'0'..=b'9' | b';'))
-    {
-        return None;
+    let mut cleaned = Vec::with_capacity(params.len());
+    for &byte in params {
+        if byte < 0x20 || byte == 0x7f {
+            // Terminals execute/ignore C0 controls inside CSI without breaking
+            // parameter parsing; ignore them when interpreting DECSTBM margins.
+            continue;
+        }
+        if !matches!(byte, b'0'..=b'9' | b';') {
+            return None;
+        }
+        cleaned.push(byte);
     }
-    let text = std::str::from_utf8(params).ok()?;
+    let text = std::str::from_utf8(&cleaned).ok()?;
     let mut parts = text.split(';');
     let top = parts.next().unwrap_or("");
     let bottom = parts.next();
@@ -361,22 +386,22 @@ fn clamp_margins(params: &[u8], bar_row: Option<u16>) -> Option<Vec<u8>> {
         // Extra parameters are undefined for DECSTBM; leave them alone.
         return None;
     }
-    if !top.bytes().all(|b| b.is_ascii_digit())
-        || bottom.is_some_and(|part| !part.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return None;
-    }
+    let parse_sat = |s: &str| -> u32 {
+        s.bytes().fold(0u32, |acc, b| {
+            acc.saturating_mul(10).saturating_add(u32::from(b - b'0'))
+        })
+    };
     let rows = bar_row as u32;
     let last = rows.saturating_sub(1).max(1);
     let top = if top.is_empty() {
         1
     } else {
-        top.parse::<u32>().ok()?.max(1)
+        parse_sat(top).max(1)
     };
     let bottom = match bottom {
         None | Some("") => rows,
         Some(part) => {
-            let value = part.parse::<u32>().ok()?;
+            let value = parse_sat(part);
             if value == 0 { rows } else { value }
         }
     };
@@ -663,5 +688,18 @@ mod tests {
             assert_eq!(out.as_slice(), bytes, "{text:?}");
             assert!(gate.safe_to_inject(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn clamp_margins_blocks_c0_and_overflow_bypasses() {
+        let mut gate = OutputGate::new();
+        assert_eq!(
+            gate_feed(&mut gate, b"\x1b[1\x00;30r", Some(30)),
+            "\x1b[1;29r"
+        );
+        assert_eq!(
+            gate_feed(&mut gate, b"\x1b[1;99999999999r", Some(30)),
+            "\x1b[1;29r"
+        );
     }
 }

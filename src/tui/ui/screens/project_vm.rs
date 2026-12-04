@@ -29,16 +29,10 @@ pub(crate) fn render_project_vm(frame: &mut Frame, app: &App, area: Rect, number
     };
     let Some(vm_name) = app.project_vm_name(&project.path) else {
         frame.render_widget(
-            Paragraph::new(Text::from(vec![
-                Line::from(vec![
-                    Span::styled(" unassigned ", Style::default().fg(YELLOW)),
-                    Span::styled("no VM owns this project", Style::default().fg(MUTED)),
-                ]),
-                Line::from(Span::styled(
-                    " press a to pick a VM · n creates a new one",
-                    Style::default().fg(MUTED),
-                )),
-            ])),
+            Paragraph::new(Text::from(vec![Line::from(vec![
+                Span::styled(" unassigned ", Style::default().fg(YELLOW)),
+                Span::styled("no VM owns this project", Style::default().fg(MUTED)),
+            ])])),
             inner,
         );
         return;
@@ -60,18 +54,15 @@ pub(crate) fn render_project_vm(frame: &mut Frame, app: &App, area: Rect, number
     let mount = app
         .project_guest_path(&project.path)
         .unwrap_or_else(|| "not exported".to_string());
+    let own_name = app
+        .project_entry(&project.path)
+        .map(|entry| entry.name.as_str());
     let peers: Vec<&str> = app
         .vm_members
         .iter()
         .filter(|entry| entry.vm.as_deref() == Some(vm_name))
-        .map(|entry| entry.name.as_str())
-        .filter(|name| {
-            *name
-                != app
-                    .project_entry(&project.path)
-                    .map(|e| e.name.as_str())
-                    .unwrap_or("")
-        })
+        .filter(|entry| Some(entry.name.as_str()) != own_name)
+        .map(|entry| app.project_alias(&entry.path).unwrap_or(&entry.name))
         .take(4)
         .collect();
 
@@ -109,10 +100,6 @@ pub(crate) fn render_project_vm(frame: &mut Frame, app: &App, area: Rect, number
             Span::styled(truncate(&peers.join(", "), 48), Style::default().fg(TEXT)),
         ]));
     }
-    lines.push(Line::from(Span::styled(
-        " Enter attaches · v VM screen · F5 vm.toml · d detach",
-        Style::default().fg(MUTED),
-    )));
     frame.render_widget(Paragraph::new(Text::from(lines)), inner);
 }
 
@@ -190,7 +177,6 @@ mod tests {
         app.open_project = Some(path);
         let (text, _) = render(&app);
         assert!(text.contains("unassigned"), "{text}");
-        assert!(text.contains("press a to pick a VM"), "{text}");
 
         assign(&mut app);
         let (text, hits) = render(&app);
@@ -199,5 +185,68 @@ mod tests {
         assert!(text.contains("running"), "{text}");
         assert!(text.contains("mount"), "{text}");
         assert_eq!(hits.sections.len(), 4);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_vm_section_resolves_the_registry_path_through_a_picker_alias() {
+        use crate::project::{GitSummary, Project, ProjectEntry, ProjectRegistry};
+        use crate::vm::registry::VmSummary;
+
+        let (dir, mut app) = app();
+        let canonical = dir.path().join("disp");
+        std::fs::create_dir_all(&canonical).unwrap();
+        let canonical = canonical.canonicalize().unwrap();
+        let alias = app.config.projects_root.join("display-tui");
+        std::os::unix::fs::symlink(&canonical, &alias).unwrap();
+
+        let mut registry = ProjectRegistry::load(&app.config.state_dir).unwrap();
+        registry
+            .upsert(ProjectEntry {
+                name: "disp".into(),
+                path: canonical.clone(),
+                vm: None,
+                read_only: false,
+                kind: ProjectKind::External,
+                parent: None,
+                managed: false,
+                hidden: false,
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        registry.assign("disp", "main", false).unwrap();
+        app.refresh_project_entries();
+        app.projects = vec![Project {
+            name: "display-tui".into(),
+            path: alias,
+            git: GitSummary::default(),
+            last_opened: None,
+        }];
+        app.visible = vec![0];
+        app.selected = 0;
+        app.vms = vec![VmSummary {
+            name: "main".into(),
+            harness: crate::config::Harness::Shell,
+            primary: Some("disp".into()),
+            members: 1,
+            project: canonical.clone(),
+            workspace: canonical.clone(),
+            created_at: chrono::Utc::now(),
+            state: "running".into(),
+            vm_pid: None,
+            serial_log: None,
+            config_path: app.config.vms_dir.join("main/vm.toml"),
+            vcpus: 2,
+            memory_mib: 2048,
+            error: None,
+        }];
+        app.screen = Screen::Project;
+        app.open_project = Some(canonical);
+        app.focus = Focus::Vm;
+
+        let (text, _) = render(&app);
+        assert!(!text.contains("unassigned"), "{text}");
+        assert!(text.contains("main"), "{text}");
+        assert!(text.contains("running"), "{text}");
     }
 }

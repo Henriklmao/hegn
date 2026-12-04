@@ -11,6 +11,8 @@ use crate::project;
 use crate::session::console::TerminalConsole;
 use crate::tui::app::ToastLevel;
 
+use std::path::PathBuf;
+
 pub(super) enum ScanMessage {
     Projects(Vec<project::Project>),
     Started {
@@ -21,6 +23,18 @@ pub(super) enum ScanMessage {
         started: bool,
     },
     StartFailed(String),
+    /// The VM is running and SSH accepts connections; open the external
+    /// session from the event loop.
+    SshReady {
+        vm: String,
+        project: Option<PathBuf>,
+        request: u64,
+    },
+    SshFailed {
+        vm: String,
+        error: String,
+        request: u64,
+    },
     VmsChanged {
         note: String,
         level: ToastLevel,
@@ -46,12 +60,26 @@ pub(super) enum ScanMessage {
         report: DoctorReport,
         note: Option<String>,
     },
+    /// A background clone finished and its repository scan is ready.
+    CloneReady {
+        path: std::path::PathBuf,
+        report: project::RepoReport,
+    },
+    CloneFailed(String),
+    /// A snapshot restore finished; the reattached serial console follows.
+    SnapshotRestored {
+        console: Box<dyn TerminalConsole>,
+        snapshot: String,
+    },
+    SnapshotRestoreFailed(String),
     /// Byte progress for an in-flight image download.
     DownloadProgress(crate::vm::images::DownloadProgress),
     /// Live first-boot harness provisioning progress.
     Provision(ProvisionProgress),
     ProvisionReady,
     ProvisionFailed(String),
+    /// A tracked background worker finished (or failed to start).
+    JobFinished(u64),
     Error(String),
 }
 
@@ -145,9 +173,32 @@ mod tests {
             ScanMessage::Provision(ProvisionProgress::new(&plan)),
             ScanMessage::ProvisionReady,
             ScanMessage::ProvisionFailed("no network".into()),
+            ScanMessage::CloneReady {
+                path: PathBuf::from("/projects/demo"),
+                report: project::RepoReport::default(),
+            },
+            ScanMessage::CloneFailed("git clone failed".into()),
+            ScanMessage::SnapshotRestored {
+                console: Box::new(FakeConsole {
+                    project: PathBuf::from("/projects/demo"),
+                }),
+                snapshot: "before-upgrade".into(),
+            },
+            ScanMessage::SnapshotRestoreFailed("missing disk".into()),
             ScanMessage::Error("scan failed".into()),
+            ScanMessage::SshReady {
+                vm: "rust".into(),
+                project: None,
+                request: 1,
+            },
+            ScanMessage::SshFailed {
+                vm: "rust".into(),
+                error: "sshd did not start".into(),
+                request: 1,
+            },
+            ScanMessage::JobFinished(1),
         ];
-        assert_eq!(messages.len(), 14);
+        assert_eq!(messages.len(), 21);
 
         if let ScanMessage::Started {
             console,
@@ -179,7 +230,14 @@ mod tests {
             matches!(&messages[10], ScanMessage::Provision(_)),
             matches!(&messages[11], ScanMessage::ProvisionReady),
             matches!(&messages[12], ScanMessage::ProvisionFailed(_)),
-            matches!(&messages[13], ScanMessage::Error(_)),
+            matches!(&messages[13], ScanMessage::CloneReady { .. }),
+            matches!(&messages[14], ScanMessage::CloneFailed(_)),
+            matches!(&messages[15], ScanMessage::SnapshotRestored { .. }),
+            matches!(&messages[16], ScanMessage::SnapshotRestoreFailed(_)),
+            matches!(&messages[17], ScanMessage::Error(_)),
+            matches!(&messages[18], ScanMessage::SshReady { .. }),
+            matches!(&messages[19], ScanMessage::SshFailed { .. }),
+            matches!(&messages[20], ScanMessage::JobFinished(1)),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }

@@ -15,11 +15,16 @@ use crate::vm::manager::{VmManager, VmPaths, process_matches};
 
 use super::transport::TerminalConsole;
 
+/// Maximum bytes drained per `VmConsole::read_new` call so a guest serial flood
+/// cannot starve detach keys or OOM the attach/TUI process.
+const MAX_DRAIN_BYTES: usize = 256 * 1024;
+
 /// A console attached to a running Cloud Hypervisor VM.
 #[derive(Debug)]
 pub struct VmConsole {
     stream: UnixStream,
     cloud_hypervisor_bin: PathBuf,
+    hegn_bin: PathBuf,
     vm_pid: u32,
     relay_pid: u32,
     vm: String,
@@ -84,6 +89,7 @@ impl VmConsole {
         Ok(Self {
             stream,
             cloud_hypervisor_bin: vm_binary,
+            hegn_bin: hegn,
             vm_pid: session.vm_pid,
             relay_pid: session.relay_pid,
             vm: vm.name.clone(),
@@ -132,14 +138,19 @@ impl VmConsole {
 
     fn read_new(&mut self) -> Vec<Vec<u8>> {
         let mut chunks = Vec::new();
-        loop {
-            let mut buf = [0u8; 8192];
-            match self.stream.read(&mut buf) {
+        let mut total = 0usize;
+        let mut buf = [0u8; 8192];
+        while total < MAX_DRAIN_BYTES {
+            let want = (MAX_DRAIN_BYTES - total).min(buf.len());
+            match self.stream.read(&mut buf[..want]) {
                 Ok(0) => {
                     self.exited = true;
                     break;
                 }
-                Ok(n) => chunks.push(buf[..n].to_vec()),
+                Ok(n) => {
+                    total += n;
+                    chunks.push(buf[..n].to_vec());
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
                 // An unreadable console is unusable: stop the console rather
@@ -188,16 +199,11 @@ impl TerminalConsole for VmConsole {
         if self.exited {
             return true;
         }
-        if !process_matches(self.vm_pid, &self.cloud_hypervisor_bin) {
+        if !process_matches(self.vm_pid, &self.cloud_hypervisor_bin)
+            || (self.relay_pid != 0
+                && !relay::process_matches_relay(self.relay_pid, &self.hegn_bin))
+        {
             self.exited = true;
-        } else if self.relay_pid != 0 {
-            let hegn = std::env::current_exe();
-            if hegn
-                .map(|binary| !relay::process_matches_relay(self.relay_pid, &binary))
-                .unwrap_or(true)
-            {
-                self.exited = true;
-            }
         }
         self.exited
     }

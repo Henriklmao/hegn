@@ -27,6 +27,7 @@ use crate::tui::messages::ScanMessage;
 use crate::tui::ui;
 
 const TICK: Duration = Duration::from_millis(50);
+const IDLE_POLL: Duration = Duration::from_millis(250);
 
 pub(super) fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
@@ -37,59 +38,96 @@ pub(super) fn run_loop(
 ) -> Result<()> {
     let mut last_tick = Instant::now();
     let mut last_title = String::new();
+    let mut dirty = true;
     loop {
-        let title = app.window_title();
-        if title != last_title {
-            execute!(terminal.backend_mut(), SetTitle(title.clone()))?;
-            last_title = title;
+        if dirty {
+            let title = app.window_title();
+            if title != last_title {
+                execute!(terminal.backend_mut(), SetTitle(title.clone()))?;
+                last_title = title;
+            }
+            let size = terminal.size()?;
+            app.set_viewport(size.width, size.height);
+            let mut hits = ui::UiHits::default();
+            terminal.draw(|frame| {
+                hits = ui::draw(frame, app);
+            })?;
+            let mut clickable = hits.footer;
+            clickable.extend(hits.hints);
+            app.footer_hits = clickable;
+            app.project_rows = hits.projects;
+            app.dashboard_vm_rows = hits.vms.clone();
+            app.dashboard_panes = hits.dashboard_panes;
+            app.vm_rows = hits.vms;
+            app.vm_member_rows = hits.vm_members;
+            app.snapshot_rows = hits.snapshots;
+            app.section_hits = hits.sections;
+            app.vm_section_hits = hits.vm_sections;
+            app.terminal_hit = hits.terminal;
+            app.terminal_strip_hit = hits.terminal_strip;
+            app.config_rows = hits.config;
+            app.config_steppers = hits.config_steppers;
+            app.config_tabs = hits.config_tabs;
+            app.modal_fields = hits.fields;
+            app.modal_rows = hits.rows;
+            app.modal_scroll = hits.modal_scroll;
+            dirty = false;
         }
-        let size = terminal.size()?;
-        app.set_viewport(size.width, size.height);
-        let mut hits = ui::UiHits::default();
-        terminal.draw(|frame| {
-            hits = ui::draw(frame, app);
-        })?;
-        app.footer_hits = hits.footer;
-        app.project_rows = hits.projects;
-        app.vm_rows = hits.vms;
-        app.vm_member_rows = hits.vm_members;
-        app.snapshot_rows = hits.snapshots;
-        app.section_hits = hits.sections;
-        app.vm_section_hits = hits.vm_sections;
-        app.terminal_hit = hits.terminal;
-        app.terminal_strip_hit = hits.terminal_strip;
-        app.config_rows = hits.config;
-        app.config_steppers = hits.config_steppers;
-        app.config_tabs = hits.config_tabs;
-        app.modal_scroll = hits.modal_scroll;
 
-        let timeout = TICK.saturating_sub(last_tick.elapsed());
+        let cadence = if app.needs_animation_tick() {
+            TICK
+        } else {
+            IDLE_POLL
+        };
+        let timeout = cadence.saturating_sub(last_tick.elapsed());
         if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(key) if key.kind != KeyEventKind::Release => {
                     let effects = app.handle_key(key);
                     handle_effects(terminal, app, effects, scan_tx, runtime)?;
+                    dirty = true;
                 }
                 Event::Mouse(mouse) => {
                     let effects = app.handle_mouse(mouse);
                     handle_effects(terminal, app, effects, scan_tx, runtime)?;
+                    dirty = true;
                 }
-                Event::Resize(cols, rows) => app.set_viewport(cols, rows),
+                Event::Resize(cols, rows) => {
+                    app.set_viewport(cols, rows);
+                    dirty = true;
+                }
                 _ => {}
             }
         }
 
-        if last_tick.elapsed() >= TICK {
+        if last_tick.elapsed() >= cadence {
             last_tick = Instant::now();
-            app.poll();
+            if app.poll() {
+                dirty = true;
+            }
         }
 
-        for vm in drain_scan(app, scan_rx) {
-            app.toast(
-                format!("applying VM {vm} for its first project…"),
-                ToastLevel::Info,
-            );
-            spawn_apply_vm(app.config.clone(), vm, scan_tx.clone());
+        let (auto_apply, received_any) = drain_scan_tracking(app, scan_rx);
+        if received_any {
+            dirty = true;
+        }
+        for vm in auto_apply {
+            let job = app.start_busy(format!("applying VM {vm}"));
+            spawn_apply_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
+            dirty = true;
+        }
+        if let Some(attach) = app.take_pending_attach() {
+            handle_effects(
+                terminal,
+                app,
+                vec![Effect::AttachConsole {
+                    vm: attach.vm,
+                    project: attach.project,
+                }],
+                scan_tx,
+                runtime,
+            )?;
+            dirty = true;
         }
         if let Some((spec, vm, project)) = app.take_due_launch() {
             handle_effects(
@@ -99,6 +137,7 @@ pub(super) fn run_loop(
                 scan_tx,
                 runtime,
             )?;
+            dirty = true;
         }
 
         if app.should_quit {
@@ -107,20 +146,34 @@ pub(super) fn run_loop(
     }
 }
 
+#[cfg(test)]
 fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
+    drain_scan_tracking(app, scan_rx).0
+}
+
+fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<String>, bool) {
     let mut auto_apply = Vec::new();
+    let mut received_any = false;
     loop {
-        match scan_rx.try_recv() {
-            Ok(ScanMessage::Projects(projects)) => app.set_projects(projects),
-            Ok(ScanMessage::Started {
+        let msg = match scan_rx.try_recv() {
+            Ok(msg) => {
+                received_any = true;
+                msg
+            }
+            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+        };
+        match msg {
+            ScanMessage::Projects(projects) => app.set_projects(projects),
+            ScanMessage::Started {
                 console,
                 branch,
                 harness,
                 started,
-            }) => {
+            } => {
                 let vm = console.vm_name().to_string();
                 let project = console.project().to_path_buf();
                 app.attach_console(console);
+                app.refresh_guest_paths();
                 app.queue_auto_launch(&vm, harness, &project, started);
                 match branch {
                     Some(Ok(branch)) => {
@@ -132,13 +185,33 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                     None => {}
                 }
             }
-            Ok(ScanMessage::StartFailed(err)) => app.fail_start(err),
-            Ok(ScanMessage::VmsChanged { note, level }) => {
+            ScanMessage::StartFailed(err) => app.fail_start(err),
+            ScanMessage::SshReady {
+                vm,
+                project,
+                request,
+            } => {
                 app.refresh_vms();
+                if app.handle_ssh_ready(request, vm, project) {
+                    app.refresh_guest_paths();
+                }
+            }
+            ScanMessage::SshFailed { vm, error, request } => {
+                app.refresh_vms();
+                if app.handle_ssh_failed(request, &vm) {
+                    let message = format!("SSH attach to {vm} failed: {error}");
+                    app.toast(message.clone(), ToastLevel::Error);
+                    app.show_error("SSH attach failed", message);
+                }
+            }
+            ScanMessage::VmsChanged { note, level } => {
+                app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, level);
             }
-            Ok(ScanMessage::ProjectAssigned { vm, note, first }) => {
+            ScanMessage::ProjectAssigned { vm, note, first } => {
                 app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
                 if first {
                     app.pending_apply.remove(&vm);
@@ -147,43 +220,58 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
                     app.prompt_apply(&vm);
                 }
             }
-            Ok(ScanMessage::VmApplied { vm, note }) => {
+            ScanMessage::VmApplied { vm, note } => {
                 app.pending_apply.remove(&vm);
                 app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
             }
-            Ok(ScanMessage::VmStopped { vm, note }) => {
+            ScanMessage::VmStopped { vm, note } => {
                 if app.attached_vm.as_deref() == Some(vm.as_str()) {
                     app.detach_console();
                     app.attached_vm = None;
                 }
                 app.clear_provision();
                 app.refresh_vms();
+                app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
             }
-            Ok(ScanMessage::Error(err)) => {
+            ScanMessage::SnapshotRestored { console, snapshot } => {
+                app.attach_console(console);
+                app.refresh_snapshots();
+                app.refresh_guest_paths();
+                app.toast(format!("restored {snapshot}"), ToastLevel::Info);
+            }
+            ScanMessage::SnapshotRestoreFailed(err) => {
+                app.refresh_snapshots();
+                app.toast(format!("restore failed: {err}"), ToastLevel::Error);
+            }
+            ScanMessage::Error(err) => {
                 if app.loading {
-                    app.loading = false;
+                    app.finish_project_scan();
                     app.toast(format!("project scan failed: {err}"), ToastLevel::Error);
                 } else {
                     app.toast(err, ToastLevel::Error);
                 }
             }
-            Ok(ScanMessage::Doctor { report, note }) => {
+            ScanMessage::Doctor { report, note } => {
                 app.clear_download_progress();
+                app.assets_ready = app.config.vm_assets_ready();
                 app.show_doctor(report, note);
             }
-            Ok(ScanMessage::DownloadProgress(progress)) => app.set_download_progress(progress),
-            Ok(ScanMessage::Provision(progress)) => {
+            ScanMessage::CloneReady { path, report } => app.finish_clone(path, report),
+            ScanMessage::CloneFailed(err) => app.fail_clone(err),
+            ScanMessage::DownloadProgress(progress) => app.set_download_progress(progress),
+            ScanMessage::Provision(progress) => {
                 app.set_provision_progress(progress);
                 app.provision_started();
             }
-            Ok(ScanMessage::ProvisionReady) => app.provision_ready(),
-            Ok(ScanMessage::ProvisionFailed(err)) => app.provision_failed(err),
-            Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            ScanMessage::ProvisionReady => app.provision_ready(),
+            ScanMessage::ProvisionFailed(err) => app.provision_failed(err),
+            ScanMessage::JobFinished(id) => app.finish_busy(id),
         }
     }
-    auto_apply
+    (auto_apply, received_any)
 }
 
 /// Open the doctor on first launch when anything is broken or hegn can prepare
@@ -196,9 +284,9 @@ pub(super) fn should_show_doctor(report: &DoctorReport) -> bool {
 mod tests {
     use super::*;
     use crate::config::Harness;
-    use crate::project::{GitSummary, Project};
+    use crate::project::{GitSummary, Project, ProjectEntry, ProjectKind, ProjectRegistry};
     use crate::session::console::TerminalConsole;
-    use crate::tui::app::{ConfirmAction, Modal, Screen, ToastLevel, VmUiState};
+    use crate::tui::app::{ActionId, ConfirmAction, Modal, Screen, ToastLevel, VmUiState};
     use crate::vm::images::DownloadProgress;
     use std::path::{Path, PathBuf};
 
@@ -261,6 +349,45 @@ mod tests {
             path: app.config.projects_root.join("demo"),
             git: GitSummary::default(),
             last_opened: None,
+        }
+    }
+
+    /// Register `name` under `projects_root` and assign it to VM `rust`.
+    fn assigned_project(app: &App, name: &str) -> PathBuf {
+        let path = app.config.projects_root.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        let mut registry = ProjectRegistry::load(&app.config.state_dir).unwrap();
+        registry
+            .upsert(ProjectEntry {
+                name: name.into(),
+                path: canonical.clone(),
+                vm: None,
+                read_only: false,
+                kind: ProjectKind::External,
+                parent: None,
+                managed: false,
+                hidden: false,
+                created_at: chrono::Utc::now(),
+            })
+            .unwrap();
+        registry.assign(name, "rust", false).unwrap();
+        canonical
+    }
+
+    fn ssh_request(effects: &[Effect]) -> u64 {
+        match effects {
+            [
+                Effect::AttachSsh {
+                    vm,
+                    project: _,
+                    request,
+                },
+            ] => {
+                assert_eq!(vm, "rust");
+                *request
+            }
+            other => panic!("expected AttachSsh, got {other:?}"),
         }
     }
 
@@ -503,6 +630,144 @@ mod tests {
     }
 
     #[test]
+    fn drain_scan_queues_the_ssh_attach_only_after_readiness() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let project = assigned_project(&app, "demo");
+        app.refresh_project_entries();
+        app.open_project = Some(project.clone());
+        app.screen = Screen::Project;
+        app.focus = crate::tui::app::Focus::Vm;
+
+        let request = ssh_request(&app.handle_action(ActionId::StartVm));
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(project.clone()),
+            request,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        let attach = app
+            .take_pending_attach()
+            .expect("a matching ready attach is queued");
+        assert_eq!(attach.vm, "rust");
+        assert_eq!(attach.project.as_deref(), Some(project.as_path()));
+        assert_eq!(attach.request, request);
+        assert!(
+            app.pending_attach.is_none(),
+            "consuming the attach clears the queue"
+        );
+
+        let request = ssh_request(&app.handle_action(ActionId::StartVm));
+        tx.send(ScanMessage::SshFailed {
+            vm: "rust".into(),
+            error: "sshd did not start".into(),
+            request,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        assert!(
+            app.pending_attach.is_none(),
+            "a failure must clear the queued attach"
+        );
+        assert!(app.vm.note.is_none(), "a failure clears the preparing note");
+        assert_eq!(
+            toast(&app),
+            (
+                "SSH attach to rust failed: sshd did not start",
+                ToastLevel::Error
+            )
+        );
+        match &app.modal {
+            Some(Modal::Error { title, message, .. }) => {
+                assert_eq!(title, "SSH attach failed");
+                assert!(message.contains("sshd did not start"));
+            }
+            other => panic!("expected the SSH error modal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn drain_scan_ignores_a_superseded_ssh_result() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let project = assigned_project(&app, "demo");
+        app.refresh_project_entries();
+        app.open_project = Some(project.clone());
+        app.screen = Screen::Project;
+        app.focus = crate::tui::app::Focus::Vm;
+
+        let stale = ssh_request(&app.handle_action(ActionId::StartVm));
+        // Finish the first request, then start a newer one for the same target.
+        assert!(app.handle_ssh_failed(stale, "rust"));
+        let current = ssh_request(&app.handle_action(ActionId::StartVm));
+        assert_ne!(stale, current);
+
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(project.clone()),
+            request: stale,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        assert!(
+            app.pending_attach.is_none(),
+            "a stale worker must not queue an attach"
+        );
+
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(project),
+            request: current,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        assert_eq!(
+            app.pending_attach.as_ref().map(|attach| attach.request),
+            Some(current),
+            "the matching worker still queues its attach"
+        );
+    }
+
+    #[test]
+    fn a_queued_attach_is_dropped_when_the_target_changed() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let project = assigned_project(&app, "demo");
+        app.refresh_project_entries();
+        app.open_project = Some(project.clone());
+        app.screen = Screen::Project;
+        app.focus = crate::tui::app::Focus::Vm;
+
+        let request = ssh_request(&app.handle_action(ActionId::StartVm));
+        tx.send(ScanMessage::SshReady {
+            vm: "rust".into(),
+            project: Some(project),
+            request,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+
+        // The user moves to another project before the event loop attaches.
+        let other = assigned_project(&app, "other");
+        app.open_project = Some(other);
+        app.refresh_project_entries();
+
+        assert!(
+            app.take_pending_attach().is_none(),
+            "an attach for the old project must not run"
+        );
+        assert!(app.pending_attach.is_none());
+        assert!(
+            app.vm
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("target changed")),
+            "the drop is explained to the user"
+        );
+    }
+
+    #[test]
     fn drain_scan_tracks_provision_progress_ready_and_failure() {
         let (_dir, mut app) = test_app();
         let (tx, rx) = mpsc::channel();
@@ -567,5 +832,28 @@ mod tests {
         assert!(app.download.is_none(), "the doctor replaces progress");
         assert!(matches!(app.modal, Some(Modal::Doctor(_))));
         assert_eq!(toast(&app), ("images verified", ToastLevel::Info));
+    }
+
+    #[test]
+    fn drain_scan_clears_busy_jobs_on_job_finished() {
+        let (_dir, mut app) = test_app();
+        app.finish_project_scan();
+        let (tx, rx) = mpsc::channel();
+        let first = app.start_busy("restarting VM rust");
+        let second = app.start_busy("stopping VM go");
+        assert_eq!(app.wait_indicators().len(), 2);
+
+        tx.send(ScanMessage::JobFinished(first)).unwrap();
+        drain_scan(&mut app, &rx);
+        let remaining: Vec<String> = app
+            .wait_indicators()
+            .into_iter()
+            .map(|item| item.label)
+            .collect();
+        assert_eq!(remaining, vec!["stopping VM go"]);
+
+        tx.send(ScanMessage::JobFinished(second)).unwrap();
+        drain_scan(&mut app, &rx);
+        assert!(app.wait_indicators().is_empty());
     }
 }

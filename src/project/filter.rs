@@ -14,39 +14,59 @@ pub fn fuzzy_score(needle: &str, haystack: &str) -> Option<i32> {
         return Some(0);
     }
     let needle: Vec<char> = needle.to_lowercase().chars().collect();
-    let hay: Vec<char> = haystack.to_lowercase().chars().collect();
-    if needle.len() > hay.len() {
-        return None;
-    }
+    fuzzy_score_prepared(&needle, haystack)
+}
 
-    let mut score = 0i32;
-    let mut hi = 0usize;
-    let mut previous_match: Option<usize> = None;
-    for &want in &needle {
-        let mut found = None;
-        while hi < hay.len() {
-            if hay[hi] == want {
-                found = Some(hi);
-                break;
-            }
-            hi += 1;
-        }
-        let idx = found?;
-        score += 10;
-        if idx == 0 {
-            score += 30;
-        }
-        if idx > 0 && matches!(hay[idx - 1], '/' | '-' | '_' | '.' | ' ') {
-            score += 20;
-        }
-        if previous_match == Some(idx.saturating_sub(1)) {
-            score += 30;
-        }
-        score -= (idx.saturating_sub(previous_match.map(|p| p + 1).unwrap_or(0))) as i32;
-        previous_match = Some(idx);
-        hi = idx + 1;
+fn fuzzy_score_prepared(needle: &[char], haystack: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
     }
-    Some(score)
+    let mut score = 0i32;
+    let mut needle_idx = 0usize;
+    let mut hay_idx = 0usize;
+    let mut prev_char: Option<char> = None;
+    let mut previous_match: Option<usize> = None;
+    for raw_ch in haystack.chars() {
+        for ch in raw_ch.to_lowercase() {
+            if ch == needle[needle_idx] {
+                score += 10;
+                if hay_idx == 0 {
+                    score += 30;
+                }
+                if prev_char.is_some_and(|p| matches!(p, '/' | '-' | '_' | '.' | ' ')) {
+                    score += 20;
+                }
+                if previous_match == Some(hay_idx.saturating_sub(1)) {
+                    score += 30;
+                }
+                score -=
+                    (hay_idx.saturating_sub(previous_match.map(|p| p + 1).unwrap_or(0))) as i32;
+                previous_match = Some(hay_idx);
+                needle_idx += 1;
+                if needle_idx == needle.len() {
+                    return Some(score);
+                }
+            }
+            prev_char = Some(ch);
+            hay_idx += 1;
+        }
+    }
+    None
+}
+
+/// Case-insensitive comparison without allocating temporary lowercase `String`s.
+fn cmp_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a_chars = a.chars().flat_map(char::to_lowercase);
+    let mut b_chars = b.chars().flat_map(char::to_lowercase);
+    loop {
+        match (a_chars.next(), b_chars.next()) {
+            (Some(ac), Some(bc)) if ac == bc => continue,
+            (Some(ac), Some(bc)) => return ac.cmp(&bc),
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
 }
 
 /// Filter indices of `projects` by `query`, preserving recency for empty
@@ -59,22 +79,18 @@ pub fn filter_projects(projects: &[Project], query: &str) -> Vec<usize> {
             projects[b]
                 .last_opened
                 .cmp(&projects[a].last_opened)
-                .then_with(|| {
-                    projects[a]
-                        .name
-                        .to_lowercase()
-                        .cmp(&projects[b].name.to_lowercase())
-                })
+                .then_with(|| cmp_case_insensitive(&projects[a].name, &projects[b].name))
         });
         return indices;
     }
 
+    let needle: Vec<char> = query.to_lowercase().chars().collect();
     let mut scored: Vec<(usize, i32)> = projects
         .iter()
         .enumerate()
         .filter_map(|(i, project)| {
-            let name = fuzzy_score(query, &project.name);
-            let path = fuzzy_score(query, &project.path.to_string_lossy());
+            let name = fuzzy_score_prepared(&needle, &project.name);
+            let path = fuzzy_score_prepared(&needle, &project.path.to_string_lossy());
             match (name, path) {
                 (Some(a), Some(b)) => Some((i, a.max(b) + 25)),
                 (Some(a), None) => Some((i, a + 25)),

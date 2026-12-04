@@ -46,6 +46,14 @@ pub struct VmPaths {
 }
 
 impl VmPaths {
+    /// VM name extracted from `<vms_dir>/<vm>/run`.
+    pub fn vm_name(&self) -> Option<&str> {
+        self.run_dir
+            .parent()
+            .and_then(|parent| parent.file_name())
+            .and_then(|name| name.to_str())
+    }
+
     pub fn from_vm(config: &Config, vm: &VmConfig) -> Self {
         let run_dir = vm.dir(&config.vms_dir).join("run");
         Self {

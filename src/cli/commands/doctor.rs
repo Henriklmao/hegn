@@ -92,7 +92,11 @@ pub(crate) fn doctor(config: Config, json: bool, fix: bool) -> Result<i32> {
             if actions.configure_network {
                 let user = crate::network::invoking_user()
                     .context("could not determine the current user for TAP ownership")?;
-                crate::network::setup_with_privilege(&user, &config.endpoint_ports())?;
+                crate::network::setup_with_privilege_and_persist(
+                    &user,
+                    &config.endpoint_ports(),
+                    true,
+                )?;
             }
         }
     }
@@ -149,8 +153,9 @@ mod tests {
         let (_dir, config) = config();
         assert_eq!(check_command_for_test(&config, "ls -la").unwrap(), 0);
         assert_eq!(
-            check_command_for_test(&config, "rm -rf /workspace").unwrap(),
-            1
+            check_command_for_test(&config, "rm -rf /").unwrap(),
+            1,
+            "the policy-independent filesystem-root guard must block"
         );
     }
 

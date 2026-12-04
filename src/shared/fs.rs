@@ -5,15 +5,16 @@
 //! follows a planted symlink.
 
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 /// Write `contents` to `path` as a private (`0600`) regular file.
 ///
 /// The file is opened with `O_NOFOLLOW`, so a symlink at `path` is refused
-/// instead of redirecting the write. An existing file is truncated and its
-/// permissions are tightened to `0600`.
+/// instead of redirecting the write. Permissions are tightened to `0600` on
+/// the open descriptor *before* writing so an existing looser file never
+/// exposes private contents during the write.
 pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .create(true)
@@ -22,10 +23,54 @@ pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> 
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     file.write_all(contents.as_ref())?;
     file.sync_all()?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
     Ok(())
+}
+
+/// Read up to `max_bytes` from a regular file at `path` without following
+/// symlinks or blocking on FIFOs/device nodes.
+pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    if metadata.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity((metadata.len() as usize).min(64 * 1024));
+    let limit = max_bytes.saturating_add(1);
+    file.take(limit).read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} exceeds maximum size ({max_bytes} bytes)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(out)
+}
+
+/// Read a UTF-8 regular file up to `max_bytes` without following symlinks.
+pub fn read_to_string_bounded(path: &Path, max_bytes: u64) -> io::Result<String> {
+    let bytes = read_regular_bounded(path, max_bytes)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
 /// Write `contents` to `path`, replacing a file the current user may not
@@ -96,7 +141,11 @@ fn create_private_dir_with(path: &Path, tighten_existing: bool) -> io::Result<()
     builder.recursive(true).mode(0o700);
     builder.create(path)?;
     if existing.is_none() || tighten_existing {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)?;
+        dir.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }

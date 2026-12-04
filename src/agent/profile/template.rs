@@ -15,36 +15,73 @@ pub fn apply_script() -> String {
 set -euo pipefail
 PROFILE={mount}
 [ -f "$PROFILE/manifest" ] || exit 0
+# This script runs as guest root, but the guest may have planted a symlink at a
+# path such as /root/.config on an earlier boot. `install` and `ln` follow a
+# symlinked parent, which would redirect the copy outside the allowed roots.
+# Report and skip the entry instead of writing through the link. The target
+# string itself was already validated on the host.
+refuse_symlinked_parent() {{
+  p=$(dirname -- "$1")
+  while [ "$p" != "/" ] && [ -n "$p" ] && [ "$p" != "." ]; do
+    if [ -L "$p" ]; then
+      echo "hegn: refusing to install $1 through symlinked $p" >&2
+      return 1
+    fi
+    p=$(dirname -- "$p")
+  done
+  return 0
+}}
+copy_dir_safe() {{
+  local src_dir="$1" dst_dir="$2" dir_mode="$3"
+  if [ -L "$dst_dir" ]; then rm -f -- "$dst_dir"; fi
+  install -d -m "$dir_mode" -- "$dst_dir"
+  local rel src_item dst_item
+  while IFS= read -r -d '' src_item; do
+    rel="${{src_item#"$src_dir"/}}"
+    dst_item="$dst_dir/$rel"
+    if [ -L "$dst_item" ]; then rm -f -- "$dst_item"; fi
+    if [ -d "$src_item" ]; then
+      refuse_symlinked_parent "$dst_item" || continue
+      install -d -m 0700 -- "$dst_item"
+    elif [ -f "$src_item" ]; then
+      refuse_symlinked_parent "$dst_item" || continue
+      install -m 0600 -- "$src_item" "$dst_item"
+    fi
+  done < <(find "$src_dir" -mindepth 1 -print0)
+}}
 while IFS=$'\t' read -r kind bundle target mode; do
   [ -n "$kind" ] || continue
   case "$kind" in
     f)
       src="$PROFILE/files/$bundle"
       [ -f "$src" ] || continue
-      if [ -L "$target" ]; then rm -f "$target"; fi
-      mkdir -p "$(dirname "$target")"
-      install -m "${{mode:-0600}}" "$src" "$target"
+      refuse_symlinked_parent "$target" || continue
+      if [ -L "$target" ]; then rm -f -- "$target"; fi
+      mkdir -p -- "$(dirname -- "$target")"
+      install -m "${{mode:-0600}}" -- "$src" "$target"
       ;;
     d)
       src="$PROFILE/files/$bundle"
       [ -d "$src" ] || continue
-      if [ -L "$target" ]; then rm -f "$target"; fi
-      install -d -m "${{mode:-0700}}" "$target"
-      cp -a "$src/." "$target/"
+      refuse_symlinked_parent "$target" || continue
+      copy_dir_safe "$src" "$target" "${{mode:-0700}}"
       ;;
     s)
       src="$PROFILE/skills/$bundle"
       [ -d "$src" ] || continue
-      mkdir -p "$(dirname "$target")"
-      if [ -L "$target" ] || [ -f "$target" ]; then rm -f "$target"; fi
-      if [ -d "$target" ]; then rm -rf "$target"; fi
-      ln -s "$src" "$target"
+      refuse_symlinked_parent "$target" || continue
+      mkdir -p -- "$(dirname -- "$target")"
+      if [ -L "$target" ] || [ -f "$target" ]; then rm -f -- "$target"; fi
+      if [ -d "$target" ]; then rm -rf -- "$target"; fi
+      ln -s -- "$src" "$target"
       ;;
   esac
 done < "$PROFILE/manifest"
 if [ -f "$PROFILE/env.sh" ]; then
-  mkdir -p /etc/profile.d
-  install -m 0600 "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
+  if refuse_symlinked_parent /etc/profile.d/hegn-profile.sh; then
+    mkdir -p -- /etc/profile.d
+    install -m 0600 "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
+  fi
 fi
 "#,
         mount = PROFILE_GUEST_MOUNT
@@ -110,7 +147,7 @@ pub(super) fn template(harness: Harness) -> String {
 #
 # Written by `hegn config init`. Edit freely; this file may contain API keys.
 # Host paths may start with `~`. Guest targets must be absolute and stay under
-# /root, /home, /etc, /usr/local, /opt or /workspace.
+# /root, /home, /etc, /usr/local, /opt or /projects.
 #
 # `hegn skills sync <vm>` copies host skill changes into the VM copy.
 # `hegn skills sync-back <vm>` copies guest changes back to the host.
@@ -234,6 +271,18 @@ mod tests {
             output.status.success(),
             "{}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        // Defence in depth: every parent component is inspected before an
+        // install, and a planted link is reported rather than followed.
+        assert!(script.contains("refusing to install"), "{script}");
+        assert!(script.contains("[ -L \"$p\" ]"), "{script}");
+        assert!(script.contains("mkdir -p --"), "{script}");
+        assert_eq!(
+            script
+                .matches("refuse_symlinked_parent \"$target\"")
+                .count(),
+            3,
+            "file, directory and skill entries are all guarded: {script}"
         );
     }
 }

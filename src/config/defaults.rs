@@ -52,7 +52,7 @@ impl Default for Config {
             network: NetworkMode::Guarded,
             local_endpoints: Vec::new(),
             extra_packages: Vec::new(),
-            auto_branch: true,
+            auto_branch: false,
             periodic_snapshots: true,
             snapshot_interval_secs: 300,
             snapshot_keep: 2,
@@ -69,7 +69,8 @@ This project runs inside a hegn VM.
 
 ## Rules
 
-- Keep changes inside the workspace. The only writable mount is `/workspace`.
+- Keep changes inside this project's mount. Each project is mounted below
+  `/projects/<name>`, and that directory is the only writable path for this project.
 - Run the test suite before declaring a task complete.
 - Do not print, copy, or transmit secrets (`.env`, SSH keys, tokens).
 - Prefer small, reviewable commits. hegn may create a safety checkpoint branch.
@@ -77,8 +78,8 @@ This project runs inside a hegn VM.
 
 ## Layout
 
-- Source: `/workspace/src`
-- Tests: `/workspace/tests`
+- Project: `/projects/<name>`
+- Source and tests live under the project root.
 "#;
 
 #[cfg(test)]
@@ -95,6 +96,10 @@ mod tests {
         assert_eq!(config.share_tag_prefix, "hegn-prj");
         assert_eq!(config.max_projects_per_vm, 16);
         assert_eq!(config.security, SecurityMode::Enforce);
+        assert!(
+            !config.auto_branch,
+            "session branches are opt-in so agents work on the checked-out branch"
+        );
         assert!(
             config.projects_root.ends_with("Projects/hegn"),
             "new projects belong in Projects/hegn: {}",

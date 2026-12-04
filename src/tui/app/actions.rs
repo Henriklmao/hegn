@@ -27,18 +27,22 @@ impl App {
     /// Dispatch a footer click or a direct action (mouse support).
     pub fn handle_action(&mut self, action: ActionId) -> Vec<Effect> {
         match action {
-            ActionId::Open => self.open_selected(),
+            ActionId::Open => {
+                if self.screen == Screen::Dashboard {
+                    self.searching = false;
+                }
+                self.open_selected()
+            }
             ActionId::Create => {
-                self.modal = Some(Modal::CreateProject(CreateProjectForm::new(
-                    self.config.harness,
-                )));
+                self.open_add_project(AddTab::New);
                 Vec::new()
             }
             ActionId::Import => {
-                self.modal = Some(Modal::ImportProject(ImportProjectForm::new()));
+                self.open_add_project(AddTab::Link);
                 Vec::new()
             }
             ActionId::Confirm => match &self.modal {
+                Some(Modal::Palette(_)) => self.run_palette_entry(),
                 Some(Modal::ForkWorkspace(_) | Modal::AssignProject(_)) => {
                     self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
                 }
@@ -61,6 +65,7 @@ impl App {
                             | Modal::ForkWorkspace(_)
                             | Modal::AssignProject(_)
                             | Modal::ProjectConfig(_)
+                            | Modal::AddProject(_)
                     )
                 ) {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -69,37 +74,83 @@ impl App {
                 }
             }
             ActionId::NextField => {
-                if matches!(
+                if let Some(Modal::AssignProject(mut form)) = self.modal.take() {
+                    form.cycle(1);
+                    self.modal = Some(Modal::AssignProject(form));
+                    Vec::new()
+                } else if matches!(
                     self.modal,
-                    Some(
-                        Modal::CreateProject(_)
-                            | Modal::ImportProject(_)
-                            | Modal::CreateVm(_)
-                            | Modal::ForkWorkspace(_)
-                            | Modal::AssignProject(_)
-                    )
+                    Some(Modal::AddProject(_) | Modal::CreateVm(_) | Modal::ForkWorkspace(_))
                 ) {
                     self.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
                 } else {
                     Vec::new()
                 }
             }
-            ActionId::SubmitCreate => match self.modal.take() {
-                Some(Modal::CreateProject(form)) => self.submit_create_project(form),
+            ActionId::SubmitAdd => match self.modal.take() {
+                Some(Modal::AddProject(form)) => self.submit_add_project(form),
                 Some(other) => {
                     self.modal = Some(other);
                     Vec::new()
                 }
                 None => Vec::new(),
             },
-            ActionId::SubmitImport => match self.modal.take() {
-                Some(Modal::ImportProject(form)) => self.submit_import_project(form),
-                Some(other) => {
-                    self.modal = Some(other);
+            ActionId::AddTabNew => {
+                if let Some(Modal::AddProject(form)) = self.modal.as_mut() {
+                    form.set_tab(AddTab::New);
+                }
+                Vec::new()
+            }
+            ActionId::AddTabLink => {
+                if let Some(Modal::AddProject(form)) = self.modal.as_mut() {
+                    form.set_tab(AddTab::Link);
+                }
+                Vec::new()
+            }
+            ActionId::AddTabClone => {
+                if let Some(Modal::AddProject(form)) = self.modal.as_mut() {
+                    form.set_tab(AddTab::Clone);
+                }
+                Vec::new()
+            }
+            ActionId::CloneDelete => {
+                if let Some(Modal::CloneReport(modal)) = self.modal.take() {
+                    self.handle_clone_report_key(
+                        KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+                        modal,
+                    )
+                } else {
                     Vec::new()
                 }
-                None => Vec::new(),
-            },
+            }
+            ActionId::CloneKeep => {
+                if let Some(Modal::CloneReport(modal)) = self.modal.take() {
+                    self.handle_clone_report_key(
+                        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                        modal,
+                    )
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::CompletePath => {
+                if let Some(Modal::AddProject(mut form)) = self.modal.take() {
+                    if form.focus == AddFocus::Path {
+                        self.complete_add_path(&mut form);
+                    }
+                    self.modal = Some(Modal::AddProject(form));
+                }
+                Vec::new()
+            }
+            ActionId::Zoxide => {
+                if let Some(Modal::AddProject(mut form)) = self.modal.take() {
+                    if form.focus == AddFocus::Path {
+                        self.toggle_zoxide(&mut form);
+                    }
+                    self.modal = Some(Modal::AddProject(form));
+                }
+                Vec::new()
+            }
             ActionId::SubmitVm => match self.modal.take() {
                 Some(Modal::CreateVm(form)) => self.submit_create_vm(form),
                 Some(other) => {
@@ -136,7 +187,7 @@ impl App {
                     self.modal = Some(other);
                     Vec::new()
                 }
-                None => Vec::new(),
+                None => vec![Effect::DownloadImages],
             },
             ActionId::Help => {
                 self.modal = Some(Modal::Help(HelpState::default()));
@@ -166,9 +217,7 @@ impl App {
                 }
                 Vec::new()
             }
-            ActionId::ToggleRaw => {
-                self.handle_key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE))
-            }
+            ActionId::ToggleRaw => self.attach_active_vm_ssh(),
             ActionId::InsertMode => {
                 if self.screen == Screen::Project {
                     let effects = self.open_terminal();
@@ -206,7 +255,7 @@ impl App {
                     self.open_selected_projects_vm()
                 }
             }
-            ActionId::StartVm | ActionId::Shell => self.attach_active_vm(),
+            ActionId::StartVm | ActionId::Shell => self.attach_active_vm_ssh(),
             ActionId::StopVm => self.stop_selected_vm(),
             ActionId::ApplyVm => self.apply_selected_vm(),
             ActionId::DeleteVm => self.confirm_delete_vm(),
@@ -351,6 +400,124 @@ impl App {
                 self.scroll_dragging = false;
                 Vec::new()
             }
+            ActionId::Pane1 => {
+                self.focus_pane(1);
+                Vec::new()
+            }
+            ActionId::Pane2 => {
+                self.focus_pane(2);
+                Vec::new()
+            }
+            ActionId::Pane3 => {
+                self.focus_pane(3);
+                Vec::new()
+            }
+            ActionId::Pane4 => {
+                self.focus_pane(4);
+                Vec::new()
+            }
+            ActionId::Palette => {
+                self.open_palette();
+                Vec::new()
+            }
+            ActionId::Filter => {
+                if self.screen == Screen::Dashboard {
+                    self.focus = Focus::Projects;
+                    self.searching = true;
+                }
+                Vec::new()
+            }
+            ActionId::FilterStop => {
+                if self.screen == Screen::Dashboard {
+                    self.searching = false;
+                }
+                Vec::new()
+            }
+            ActionId::OpenCloneProject => {
+                self.open_add_project(AddTab::Clone);
+                Vec::new()
+            }
+            ActionId::GitCheckpoint => self.git_checkpoint(),
+        }
+    }
+
+    /// Focus the numbered pane/section of the current screen.
+    pub(super) fn focus_pane(&mut self, number: u8) {
+        match self.screen {
+            Screen::Dashboard => {
+                self.focus = match number {
+                    1 => Focus::Projects,
+                    2 => Focus::Vms,
+                    3 => Focus::Details,
+                    _ => Focus::Preview,
+                };
+            }
+            Screen::Project => {
+                let section = match number {
+                    1 => ProjectSection::Vm,
+                    2 => ProjectSection::Snapshots,
+                    3 => ProjectSection::Health,
+                    _ => ProjectSection::Git,
+                };
+                self.focus = section.focus();
+                self.project_view = ProjectView::Split;
+                self.terminal_focus = false;
+            }
+            Screen::Vm => {
+                let section = match number {
+                    1 => VmSection::Projects,
+                    2 => VmSection::Snapshots,
+                    3 => VmSection::Tools,
+                    _ => VmSection::Health,
+                };
+                self.focus = section.focus();
+            }
+        }
+    }
+
+    pub(super) fn open_palette(&mut self) {
+        self.modal = Some(Modal::Palette(PaletteState::default()));
+    }
+
+    /// Run the entry under the palette cursor and close the palette.
+    pub(super) fn run_palette_entry(&mut self) -> Vec<Effect> {
+        let Some(Modal::Palette(state)) = self.modal.take() else {
+            return Vec::new();
+        };
+        let actions = state.actions();
+        let Some(entry) = actions.get(state.cursor).copied() else {
+            self.modal = Some(Modal::Palette(state));
+            return Vec::new();
+        };
+        self.handle_action(entry.action)
+    }
+
+    pub(super) fn git_checkpoint(&mut self) -> Vec<Effect> {
+        let path = self
+            .open_project
+            .clone()
+            .or_else(|| self.selected_project().map(|project| project.path.clone()));
+        let Some(path) = path else {
+            self.toast("no project selected", ToastLevel::Warn);
+            return Vec::new();
+        };
+        match crate::project::create_checkpoint(&path, "manual") {
+            Ok(branch) => {
+                self.toast(format!("checkpoint {branch}"), ToastLevel::Info);
+                self.refresh_project_git(&path);
+            }
+            Err(err) => self.toast(format!("checkpoint failed: {err}"), ToastLevel::Error),
+        }
+        Vec::new()
+    }
+
+    fn refresh_project_git(&mut self, path: &std::path::Path) {
+        if let Some(project) = self
+            .projects
+            .iter_mut()
+            .find(|project| project.path == path)
+        {
+            project.git = crate::project::read_git_summary(path);
         }
     }
 }
@@ -409,13 +576,13 @@ mod tests {
     }
 
     #[test]
-    fn footer_create_action_submits_without_discarding_input() {
+    fn footer_add_action_submits_without_discarding_input() {
         let (_dir, mut app) = test_app();
         app.handle_key(key(KeyCode::Char('c')));
         for c in "from-footer".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
-        app.handle_action(ActionId::SubmitCreate);
+        app.handle_action(ActionId::SubmitAdd);
         assert!(app.modal.is_none(), "{:?}", app.modal);
         assert!(app.config.projects_root.join("from-footer").is_dir());
     }
@@ -470,6 +637,20 @@ mod tests {
     }
 
     #[test]
+    fn assign_choose_hint_cycles_the_candidate_list() {
+        let (_dir, mut app) = test_app();
+        app.modal = Some(Modal::AssignProject(AssignProjectForm::for_project(
+            "demo",
+            vec!["rust".into(), "go".into()],
+        )));
+        app.handle_action(ActionId::NextField);
+        let Some(Modal::AssignProject(form)) = &app.modal else {
+            panic!("the assign modal stays open");
+        };
+        assert_eq!(form.cursor, 1);
+    }
+
+    #[test]
     fn vm_footer_actions_attach_stop_and_apply() {
         let (_dir, mut app) = test_app();
         app.vms = vec![fake_vm(&app, "rust", app.config.projects_root.join("demo"))];
@@ -477,7 +658,7 @@ mod tests {
 
         assert!(matches!(
             app.handle_action(ActionId::StartVm).as_slice(),
-            [Effect::AttachVm { vm }] if vm == "rust"
+            [Effect::AttachSsh { vm, .. }] if vm == "rust"
         ));
         assert!(matches!(
             app.handle_action(ActionId::StopVm).as_slice(),

@@ -1,9 +1,9 @@
 //! Primary-aware assignment of registered projects to VMs.
 //!
 //! The registry is the single source of truth for membership, while `vm.toml`
-//! records the primary project that drives `/workspace`. These helpers keep the
-//! two files consistent: an assignment that fails validation is rolled back,
-//! including a primary chosen as part of the same operation.
+//! records which member is the VM's primary. These helpers keep the two files
+//! consistent: an assignment that fails validation is rolled back, including a
+//! primary chosen as part of the same operation.
 
 use std::path::{Path, PathBuf};
 
@@ -87,7 +87,7 @@ pub fn assign_project_detailed(
     Ok(AssignOutcome { entry, vm, first })
 }
 
-/// Clear a project's VM. A departing primary hands `/workspace` to the next
+/// Clear a project's VM. A departing primary hands the primary role to the next
 /// exported member, or leaves the VM primary-less when it was the last one.
 pub fn unassign_project(config: &Config, selector: &str) -> Result<Option<UnassignOutcome>> {
     let store = VmStore::new(config);

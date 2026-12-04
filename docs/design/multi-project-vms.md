@@ -46,9 +46,8 @@ hegn open ~/code/parser            # boots the rust VM with both projects mounte
 Inside the guest:
 
 ```text
-/projects/parser   -> host ~/code/parser
+/projects/parser   -> host ~/code/parser   (the VM's primary member)
 /projects/cli      -> host ~/code/cli
-/workspace         -> symlink to /projects/parser   (the VM's primary project)
 ```
 
 `rustup`, the harness CLI and any manual `apt install` live in one rootfs and
@@ -164,7 +163,7 @@ vcpus = 8
 memory_mib = 16384
 extra_packages = ["rustup"]
 rootfs_image = "/abs/optional.qcow2"   # None = private copy of the base image
-primary = "parser"               # picker name; drives /workspace
+primary = "parser"               # picker name; default attach directory
 security = "enforce"
 periodic_snapshots = true
 snapshot_interval_secs = 300
@@ -181,9 +180,8 @@ object and avoids a second source of truth. Boot resolves the VM name to
 members by scanning the registry.
 
 `primary` is the only project-specific VM setting. It must name a current
-member; changing it requires a restart because `/workspace` is a boot-time
-symlink. When the first project is assigned to an empty VM it becomes primary
-automatically.
+member; changing it requires a restart. When the first project is assigned to
+an empty VM it becomes primary automatically.
 
 ### 4.3 Workspace kinds
 
@@ -238,26 +236,34 @@ lowercased; max 24 bytes), deduplicated with `-2`, `-3`. Tags are index-based,
 so renaming a project's picker name changes a mount path but not the device
 ordering. The profile share keeps `hegn-profile` at `/run/hegn/profile`.
 
-`/workspace` is a guest-side symlink to `/projects/<primary-slug>`. It is not
-a separate export and cannot point outside `/projects`.
+The VM's primary member is the default working directory for attaches. It is
+not a separate export: it is one of the member mounts below the project base.
+A VM-level attach is read-only, so a member whose host directory is gone is
+skipped with one warning instead of failing the command: the recorded primary
+wins while it is present, otherwise the first present member is used, and a VM
+with no present member starts in `$HOME`. Boot (`start`, `apply`, `create`)
+stays strict and refuses a missing member.
 
 ### 5.2 Cloud-init
 
-The seed renders one `mounts:` entry and one `runcmd` mount per member:
+hegn owns one marked block in the guest `/etc/fstab`, and
+`hegn-mounts.service` rewrites exactly that block from the current plan on every
+boot:
 
-```yaml
-mounts:
-  - [ 'hegn-prj-0', '/projects/parser', virtiofs, "defaults,nofail", "0", "0" ]
-  - [ 'hegn-prj-1', '/projects/cli',    virtiofs, "defaults,nofail,ro", "0", "0" ]
-
-runcmd:
-  - mkdir -p '/projects' || true
-  - mkdir -p '/projects/parser' || true
-  - mountpoint -q '/projects/parser' || mount -t virtiofs 'hegn-prj-0' '/projects/parser' || true
-  - mkdir -p '/projects/cli' || true
-  - mountpoint -q '/projects/cli' || mount -t virtiofs -o ro 'hegn-prj-1' '/projects/cli' || true
-  - ln -sfn '/projects/parser' '/workspace'
+```text
+# >>> hegn mounts
+hegn-prj-0 /projects/parser virtiofs defaults,nofail 0 0
+hegn-prj-1 /projects/cli virtiofs defaults,nofail,ro 0 0
+# <<< hegn mounts
 ```
+
+The script runs before provisioning and health. It unmounts virtiofs paths below
+the base that are no longer planned, removes their rows (including rows from an
+older seed), creates the base and every target with `mkdir -p`, then mounts each
+member that is not already a mountpoint. Nothing is silenced: a failed `mkdir`
+or `mount` prints a `hegn:` line on stderr naming the tag and target, the
+remaining mounts still run, and the step exits non-zero so cloud-init and
+systemd show the error.
 
 Health output gains a mount count, for example:
 
@@ -265,12 +271,14 @@ Health output gains a mount count, for example:
 hegn-health v3 apt=0 checked=... reason=ok provision=ok mounts=2/2
 ```
 
-A missing share makes `mounts` fail and the host's `hegn doctor` reports it.
-`/etc/gitconfig` gets a `safe.directory` entry for every mount and for
-`/workspace`.
+A missing share therefore shows up both in the serial log and in the health
+line that the host's `hegn doctor` reads. `/etc/gitconfig` gets a
+`safe.directory` entry for every member mount.
 
-The login shell starts in `/workspace` when it exists, so the primary project
-is the default working directory. Other projects are reached with
+Attaches start in the selected project's mount. A login shell that starts in
+`$HOME` with no explicit directory enters the primary member, but only when that
+path is a real mountpoint; otherwise it stays in `$HOME` and prints one hint.
+An explicit directory is never overridden. Other projects are reached with
 `cd /projects/<slug>`.
 
 ### 5.3 Boot flow
@@ -285,8 +293,8 @@ is the default working directory. Other projects are reached with
    (`§7`).
 6. Ensure the per-VM SSH key, reserve the slot's control TAP and, with guarded
    networking, its data TAP; materialize the VM profile.
-7. Write the NoCloud seed with all mounts, the `/workspace` symlink, the
-   control netplan, sshd configuration and the authorized public key.
+7. Write the NoCloud seed with all mounts, the control netplan,
+   sshd configuration and the authorized public key.
 8. Spawn one sandboxed `virtiofsd` per member on its indexed socket, plus the
    optional profile daemon.
 9. Spawn Cloud Hypervisor with one `--fs` per member, then the profile device,
@@ -310,14 +318,14 @@ serial log is kept, exactly as today.
   succeeds with a warning; changing mounts requires
   `hegn vm apply <vm>` (restart). hegn never kills a running agent
   automatically.
-- `hegn attach <vm>` is raw and unguarded, like the serial path. `hegn open
+- `hegn attach --vm <vm>` is raw and unguarded, like the serial path. `hegn open
   <project>` waits for provisioning/SSH readiness, attaches and shows the
   project's guest path. `--command` is executed through SSH in that guest
   directory. `hegn vm shell <vm> --project <name>` starts the shell/harness
   over SSH.
-- The embedded TUI terminal remains the serial console; `F2` and the external
-  attach path open an SSH session. There are no TUI tabs and no VT emulator
-  (see §13).
+- The embedded TUI terminal remains the serial console; the palette’s external-attach
+  entry, the TUI attach keys (`Enter`/`s`) and the external attach path open an
+  SSH session. There are no TUI tabs and no VT emulator (see §13).
 
 ### 5.5 Stop
 
@@ -465,11 +473,10 @@ The existing invariants stay; the following are new or strengthened.
 4. **Duplicate export is rejected.** A project assigned to one VM is checked
    again at boot, and a cross-VM scan refuses two running VMs exporting the
    same canonical path.
-5. **Dynamic guardrail roots.** `tirith-core` destructive and exfiltration
-   checks currently hardcode `/workspace`. The engine receives the VM's
-   guest roots (`/projects/*` plus `/workspace`) and treats all of them as
-   workspace. `rm -rf /projects/parser` is guarded exactly like
-   `rm -rf /workspace`.
+5. **Dynamic guardrail roots.** The engine receives the VM's exported guest
+   roots (the member mounts below the project base) and treats all of them as
+   workspace. `rm -rf /projects/parser` is guarded. A policy with no members
+   guards no guest path; read-only members are still readable.
 6. **Projects in one VM are mutually visible.** The guest user can read and
    (unless read-only) write every member. Read-only protects writes, not
    reads. Membership is the trust boundary; unrelated or untrusted projects
@@ -478,9 +485,8 @@ The existing invariants stay; the following are new or strengthened.
 7. **Project deletion no longer deletes a VM.** Removing a project unassigns
    it. Deleting files never touches sibling projects, other members or a VM.
    A VM is deleted only by `hegn vm delete`, with its own confirmation.
-8. **`/workspace` is a validated symlink** to a mounted primary project,
-   created inside the guest. It cannot point at the host or outside
-   `/projects`.
+8. **The primary member is always an exported mount.** It is the default
+   working directory for attaches and is never a separate export.
 9. **Explicit rootfs images are unique per VM** and checked before boot.
 10. **SSH is a management channel.** Each VM's client key and `known_hosts`
     live in its private `ssh/` directory. SSH terminates on the control TAP,
@@ -519,7 +525,7 @@ hegn project delete <project> [--keep-files|--delete-files]
 hegn projects [query]             # now shows the VM column
 
 hegn open <project> [--serial] [--command C]
-hegn attach <vm|project> [--serial] [--no-bar] [--command C]
+hegn attach [<project>] [--vm <vm>] [--serial] [--no-bar] [--command C]
 hegn launch <project> [--command C] [--integration I] [--serial] [--no-bar]
 hegn snapshot create|restore|list|delete --vm <name> ...
 hegn logs ...                     # per VM, filterable by project
@@ -547,11 +553,11 @@ The project picker stays the home screen.
   (harness, packages, resources, provisioning state), `4 Health`.
   Start/stop/apply/shell live here.
 - **Attach:** `Enter` on a project attaches its VM. External attachments
-  (`F2`, external/tmux/herdr integrations) open an SSH session in the current
+  (the palette’s external-attach entry, external/tmux/herdr integrations) open an SSH session in the current
   terminal; the host title is `hegn: <vm> · <project>`. The embedded terminal
   remains the serial relay, with no tabs or VT emulator. Missing
   `guest_ip`/`ssh_user` produces a TUI error that points at `--serial`.
-- **Settings:** `F4` global, `F5` VM (`vm.toml`), `F6` project presentation
+- **Settings:** palette global settings, `e` VM (`vm.toml`), palette project presentation
   preferences. The project settings modal no longer contains `harness`.
 - **Modals:** create VM, edit VM, assign project to VM, fork workspace
   (clone/worktree), detach project, delete VM.
@@ -580,17 +586,19 @@ No automatic migration.
 
 The SSH attach release upgrades an existing v2 installation in place:
 
-1. Run `sudo hegn network setup --user "$USER"` again; the marker moves to
-   version 3 and the control TAP family is created.
+1. Run `sudo hegn network setup --user "$USER" --persist` again; the marker
+   moves to version 3 and the control TAP family is created. `--persist` also
+   installs the boot service, which reapplies the volatile guard after every
+   reboot; omit it only if you prefer to run the setup manually.
 2. Install the host OpenSSH client (`ssh`, `ssh-keygen`); `hegn doctor` checks
    both.
-3. `hegn vm apply <vm>` regenerates the seed (version 13) and restarts the VM,
+3. `hegn vm apply <vm>` regenerates the seed (version 15) and restarts the VM,
    which re-runs cloud-init, configures sshd/control netplan and rotates the
    guest host keys.
-4. Snapshots from before seed version 13 or the v3 fingerprint domain are not
+4. Snapshots from before seed version 15 or the v3 fingerprint domain are not
    resumed; the next start cold boots.
 5. A VM whose `session.json` predates `guest_ip`/`ssh_user` refuses SSH attach;
-   use `hegn attach <vm> --serial` until `hegn vm apply` has refreshed it.
+   use `hegn attach --vm <vm> --serial` until `hegn vm apply` has refreshed it.
 
 v1 projects are obviously importable via:
 
@@ -656,7 +664,7 @@ although I'm the only user...
   global keys.
 - Membership: deterministic ordering, slug dedupe, fingerprint stability and
   change sensitivity.
-- Cloud-init: N mounts, per-member read-only, `/workspace` symlink, health
+- Cloud-init: N mounts, per-member read-only, health
   mount count, injection-safe names.
 - VMM argv: N `--fs` devices in order, indexed sockets, profile device,
   restore device omission.
@@ -666,7 +674,7 @@ although I'm the only user...
   re-spawns the recorded daemons and reserves control (+ optional data) TAPs.
 - SSH: exact argv, key permissions, missing guest IP/user, readiness probe,
   host-key rotation and `--serial` selection.
-- Security: destructive commands in any `/projects/*` root; membership file is
+- Security: destructive commands in any member mount; membership file is
   not agent-writable; duplicate/nested export refused.
 - TUI: `TestBackend` coverage for the VM badge, VM screen, assign/fork modals,
   attach title, and footer hits.
@@ -703,8 +711,12 @@ its own commit and review.
 2. **Guest multiplexing (resolved).** Parallel sessions use SSH over the
    control TAP, one guest PTY per attach; no vsock broker (ADR-011). Guest
    `tmux` is optional persistence, not the transport.
-3. **Cwd injection (resolved).** The SSH login shell starts in `/workspace`;
-   `--command` runs through SSH exec with the selected project's guest CWD. hegn
-   does not type `cd` into a shared serial shell.
+3. **Cwd injection (resolved).** Attaches start in the selected project's
+   mount, and the login-shell fallback only enters the primary member when the
+   shell still sits in `$HOME` and that path is a real mountpoint. A single
+   `cd` that fails warns and lets the command (or login shell) continue from the
+   current directory, and a gone host member is skipped with a warning instead
+   of failing the attach. `--command` runs through SSH exec with the selected
+   project's guest CWD. hegn does not type `cd` into a shared serial shell.
 4. **Tool reconciliation.** When should package changes be applied: manual in
    the guest, an explicit `vm rebuild`, or a guest-side manifest reconciler?

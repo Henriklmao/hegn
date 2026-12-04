@@ -34,6 +34,21 @@ pub const MIN_VM_ROOTFS_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 ///
 /// Returns `true` when the file was extended.
 pub fn grow_to_minimum(path: &Path, format: RootfsFormat, max_bytes: u64) -> Result<bool> {
+    grow_to_minimum_with_qemu_img(path, format, max_bytes, None)
+}
+
+/// [`grow_to_minimum`] with a pre-resolved `qemu-img` path.
+///
+/// `prepare_rootfs` resolves the binary through [`crate::config::Config`] so
+/// the TUI and CLI share the same PATH/fallback rules as virtiofsd and Cloud
+/// Hypervisor. `None` resolves the default `qemu-img` when the fallback is
+/// actually needed.
+pub(crate) fn grow_to_minimum_with_qemu_img(
+    path: &Path,
+    format: RootfsFormat,
+    max_bytes: u64,
+    qemu_img: Option<&Path>,
+) -> Result<bool> {
     if max_bytes < MIN_VM_ROOTFS_BYTES {
         bail!(
             "rootfs ceiling is {} bytes, below the {} byte minimum needed for the harness \
@@ -42,12 +57,22 @@ pub fn grow_to_minimum(path: &Path, format: RootfsFormat, max_bytes: u64) -> Res
             MIN_VM_ROOTFS_BYTES
         );
     }
-    grow(path, format, MIN_VM_ROOTFS_BYTES, max_bytes)
+    grow_with_qemu_img(path, format, MIN_VM_ROOTFS_BYTES, max_bytes, qemu_img)
 }
 
 /// Extend `path` to `target` bytes, refusing to exceed `max_bytes`. A larger
 /// file is left untouched.
 pub fn grow(path: &Path, format: RootfsFormat, target: u64, max_bytes: u64) -> Result<bool> {
+    grow_with_qemu_img(path, format, target, max_bytes, None)
+}
+
+fn grow_with_qemu_img(
+    path: &Path,
+    format: RootfsFormat,
+    target: u64,
+    max_bytes: u64,
+    qemu_img: Option<&Path>,
+) -> Result<bool> {
     if target > max_bytes {
         bail!(
             "refusing to grow {} to {} bytes: the configured ceiling is {} bytes",
@@ -63,12 +88,15 @@ pub fn grow(path: &Path, format: RootfsFormat, target: u64, max_bytes: u64) -> R
         RootfsFormat::Raw => raw::grow_raw(path, target),
         RootfsFormat::Qcow2 => match qcow2::grow_qcow2(path, target) {
             Ok(grew) => Ok(grew),
-            Err(err) => match qcow2::qemu_img_resize(path, target) {
-                Ok(grew) => Ok(grew),
-                Err(fallback) => {
-                    Err(err).context(format!("qemu-img fallback also failed: {fallback:#}"))
+            Err(qcow2::GrowError::Fatal(err)) => Err(err),
+            Err(qcow2::GrowError::Unsupported(err)) => {
+                match qcow2::qemu_img_resize(path, target, qemu_img) {
+                    Ok(grew) => Ok(grew),
+                    Err(fallback) => {
+                        Err(err).context(format!("qemu-img fallback also failed: {fallback:#}"))
+                    }
                 }
-            },
+            }
         },
     }
 }

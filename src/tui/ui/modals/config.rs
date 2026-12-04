@@ -4,19 +4,16 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use unicode_width::UnicodeWidthStr;
 
 use crate::config::form::{ConfigField, ConfigForm, ConfigRow, FieldKind};
-use crate::tui::app::{ActionId, App, ConfigStepHit, ConfigTabHit, FooterHit, RowHit, ScrollHit};
+use crate::tui::app::{ActionId, App, ConfigStepHit, ConfigTabHit, RowHit};
 
 use super::super::ModalHits;
-use super::super::screens::footer::{FooterDef, hint_buttons};
-use super::super::text::{fit_line, tail, truncate};
-use super::super::theme::{
-    ACCENT, BORDER, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW, centered,
-};
-use super::super::widgets::{render_scrollbar, scroll_pane};
+use super::super::text::{fit_line, tail, truncate, wrap_text};
+use super::super::theme::{ACCENT, BORDER, CYAN, GREEN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::widgets::{Chrome, Hint, chrome, hint_line, render_scrollbar, scroll_pane};
 use super::message::render_message;
 
 pub(crate) const CONFIG_LABEL_WIDTH: usize = 20;
@@ -31,25 +28,12 @@ pub(crate) fn render_config_form(
     form: &ConfigForm,
     area: Rect,
 ) -> ModalHits {
-    let rect = centered(area, 84, 88);
-    frame.render_widget(Clear, rect);
     let title = if form.dirty() {
-        format!(" {} · unsaved ", form.title)
+        format!("{} · unsaved", form.title)
     } else {
-        format!(" {} ", form.title)
+        form.title.clone()
     };
-    let border = if form.error.is_some() { RED } else { ACCENT };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border))
-        .title(Span::styled(
-            title,
-            Style::default().fg(border).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
+    let inner = chrome(frame, area, &Chrome::new(&title, 84, 88));
     if inner.width < 24 || inner.height < 4 {
         return ModalHits::default();
     }
@@ -79,7 +63,8 @@ pub(crate) fn render_config_form(
     let pane = scroll_pane(body, rows.len() * row_height, offset * row_height);
     let list = pane.content;
 
-    // Page tabs. Every page is a click target; `[`/`]` cycles them.
+    // Page tabs. Every page is a click target; `[`/`]` cycles them and the
+    // leading number selects one directly.
     let mut config_tabs = Vec::new();
     let mut tab_spans = Vec::new();
     let mut tab_x = chunks[0].x;
@@ -88,7 +73,7 @@ pub(crate) fn render_config_form(
             tab_spans.push(Span::raw(" "));
             tab_x = tab_x.saturating_add(1);
         }
-        let label = format!(" {} ", page.label());
+        let label = format!(" {} {} ", index + 1, page.label());
         let width = (label.width() as u16).min(chunks[0].width.saturating_sub(tab_x - chunks[0].x));
         if width == 0 {
             break;
@@ -221,9 +206,9 @@ pub(crate) fn render_config_form(
         )
     } else {
         let pages_hint = if form.pages().len() > 1 {
-            " · [ ] page"
+            format!(" · [ ] or 1-{} page", form.pages().len())
         } else {
-            ""
+            String::new()
         };
         Span::styled(
             format!(" ↑↓ select · ←→ or click change · Enter edit/toggle{pages_hint} · Esc close"),
@@ -235,31 +220,15 @@ pub(crate) fn render_config_form(
         chunks[3],
     );
 
-    let footer = hint_buttons(
+    let footer = hint_line(
         frame,
         app,
         chunks[4],
         &[
-            FooterDef {
-                key: "Ctrl-S",
-                label: "Save",
-                action: ActionId::SaveConfig,
-            },
-            FooterDef {
-                key: "e",
-                label: "Edit file",
-                action: ActionId::EditConfig,
-            },
-            FooterDef {
-                key: "r",
-                label: "Revert",
-                action: ActionId::ReloadConfig,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Close",
-                action: ActionId::Close,
-            },
+            Hint::new("Ctrl-S", "save", ActionId::SaveConfig, "hegn config set"),
+            Hint::new("e", "edit file", ActionId::EditConfig, "hegn config edit"),
+            Hint::new("r", "revert", ActionId::ReloadConfig, "hegn config show"),
+            Hint::new("Esc", "close", ActionId::Close, "—"),
         ],
     );
 
@@ -268,6 +237,8 @@ pub(crate) fn render_config_form(
         config: config_hits,
         config_steppers: steppers,
         config_tabs,
+        fields: Vec::new(),
+        rows: Vec::new(),
         scroll: pane.hit,
     }
 }
@@ -405,12 +376,15 @@ pub(crate) fn config_field_lines(
     (lines, steppers)
 }
 
+const PROJECT_CONFIG_WIDTH: u16 = 76;
+const PROJECT_CONFIG_HEIGHT: u16 = 66;
+
 pub(crate) fn render_project_config(
     frame: &mut Frame,
     app: &App,
     form: &crate::tui::app::ProjectConfigForm,
     area: Rect,
-) -> (Vec<FooterHit>, Option<ScrollHit>) {
+) -> ModalHits {
     let marker = |row: usize| if form.row == row { "›" } else { " " };
     let launch_value = match &form.launch {
         Some(name) if name == crate::agent::launch::HARNESS => "harness".to_string(),
@@ -441,6 +415,18 @@ pub(crate) fn render_project_config(
             }
         ),
     };
+    let read_only_value = if form.vm.is_none() {
+        "unavailable (assign to a VM first)".to_string()
+    } else if !form.read_only_editable {
+        format!(
+            "inherited from parent ({})",
+            if form.read_only { "on" } else { "off" }
+        )
+    } else if form.read_only {
+        "on".to_string()
+    } else {
+        "off".to_string()
+    };
     let availability: Vec<String> = [
         crate::agent::launch::Integration::Tmux,
         crate::agent::launch::Integration::Herdr,
@@ -462,8 +448,10 @@ pub(crate) fn render_project_config(
         "Project  {}\nFile     {}\n\n\
          {} Launch command   {}\n\
          {} Integration      {}\n\
-         {} Auto-launch      {}\n\n\
+         {} Auto-launch      {}\n\
+         {} Read-only export {}\n\n\
          Presentation only: the harness and tools live in the VM's vm.toml.\n\
+         Read-only is a registry export flag and applies on the next VM start.\n\
          ↑/↓ row · ←/→ value · Enter save · r save + launch\n\
          {}\n\
          Inside tmux, Ctrl-B is the tmux prefix — Ctrl-] detaches hegn.",
@@ -477,41 +465,84 @@ pub(crate) fn render_project_config(
         integration_value,
         marker(2),
         auto_start_value,
+        marker(3),
+        read_only_value,
         availability.join(" · "),
     );
     if let Some(error) = &form.error {
         body.push_str(&format!("\n\n{error}"));
     }
+    let chrome_rect =
+        super::super::theme::centered(area, PROJECT_CONFIG_WIDTH, PROJECT_CONFIG_HEIGHT);
+    let inner = Rect {
+        x: chrome_rect.x.saturating_add(1),
+        y: chrome_rect.y.saturating_add(1),
+        width: chrome_rect.width.saturating_sub(2),
+        height: chrome_rect.height.saturating_sub(2),
+    };
+    // `render_message` wraps every body line independently, so a long project
+    // or file path shifts the Launch/Integration/Auto-launch rows down. Count
+    // the wrapped lines up to each row instead of assuming a fixed offset. The
+    // message is rendered without scrolling, so no offset is applied here.
+    let wrap_width = inner.width.saturating_sub(1) as usize;
+    let mut body_starts = Vec::new();
+    let mut wrapped_lines = 0usize;
+    for line in body.lines() {
+        body_starts.push(wrapped_lines);
+        wrapped_lines += wrap_text(line, wrap_width).len().max(1);
+    }
+    let body_height = inner.height.saturating_sub(1) as usize;
+    let mut rows = Vec::new();
+    for index in 0..crate::tui::app::ProjectConfigForm::ROWS {
+        let Some(start) = body_starts.get(3 + index).copied() else {
+            break;
+        };
+        if start >= body_height {
+            break;
+        }
+        rows.push(RowHit {
+            rect: Rect {
+                x: inner.x.saturating_add(1),
+                y: inner.y.saturating_add(start as u16),
+                width: inner.width.saturating_sub(2),
+                height: 1,
+            },
+            index,
+        });
+    }
     let (footer, scroll) = render_message(
         frame,
         app,
         area,
-        76,
-        66,
+        PROJECT_CONFIG_WIDTH,
+        PROJECT_CONFIG_HEIGHT,
         1,
         "project settings",
         &body,
         CYAN,
         0,
         &[
-            FooterDef {
-                key: "Enter",
-                label: "Save",
-                action: ActionId::ProjectConfigSave,
-            },
-            FooterDef {
-                key: "r",
-                label: "Save + launch",
-                action: ActionId::ProjectConfigLaunch,
-            },
-            FooterDef {
-                key: "Esc",
-                label: "Cancel",
-                action: ActionId::Cancel,
-            },
+            Hint::new(
+                "Enter",
+                "Save",
+                ActionId::ProjectConfigSave,
+                "hegn project info",
+            ),
+            Hint::new(
+                "r",
+                "Save + launch",
+                ActionId::ProjectConfigLaunch,
+                "hegn project info",
+            ),
+            Hint::new("Esc", "Cancel", ActionId::Cancel, "hegn project info"),
         ],
     );
-    (footer, scroll)
+    ModalHits {
+        footer,
+        rows,
+        scroll,
+        ..ModalHits::default()
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +566,7 @@ mod tests {
                     integration: Some(crate::agent::launch::Integration::Herdr),
                     ..crate::project::ProjectMeta::default()
                 },
+                None,
             ),
         ));
         let (text, hits) = render(&app);
@@ -542,12 +574,67 @@ mod tests {
         assert!(text.contains("Launch command"), "{text}");
         assert!(text.contains("herdr"), "{text}");
         assert!(text.contains("Presentation only"), "{text}");
+        assert!(text.contains("Read-only export"), "{text}");
         assert!(text.contains("Save + launch"), "{text}");
         assert!(
             hits.footer
                 .iter()
                 .any(|hit| hit.action == ActionId::ProjectConfigLaunch)
         );
+        assert_eq!(
+            hits.rows.iter().map(|hit| hit.index).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3],
+            "launch, integration, auto-launch and read-only are clickable"
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        for (hit, needle) in hits.rows.iter().zip([
+            "Launch command",
+            "Integration",
+            "Auto-launch",
+            "Read-only export",
+        ]) {
+            let expected = lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}:\n{text}"));
+            assert_eq!(
+                hit.rect.y as usize, expected,
+                "{needle} must map to its rendered body row"
+            );
+        }
+    }
+
+    #[test]
+    fn project_settings_rows_follow_wrapped_paths() {
+        let (_dir, mut app) = app();
+        let project = app.config.projects_root.join("x".repeat(140));
+        app.screen = Screen::Project;
+        app.open_project = Some(project.clone());
+        app.modal = Some(Modal::ProjectConfig(
+            crate::tui::app::ProjectConfigForm::new(
+                project,
+                &crate::project::ProjectMeta::default(),
+                None,
+            ),
+        ));
+        let (text, hits, _) = render_buffer(&app, 100, 40);
+        assert_eq!(hits.rows.len(), 4);
+        let lines: Vec<&str> = text.lines().collect();
+        for (hit, needle) in hits.rows.iter().zip([
+            "Launch command",
+            "Integration",
+            "Auto-launch",
+            "Read-only export",
+        ]) {
+            let expected = lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap_or_else(|| panic!("missing {needle}:\n{text}"));
+            assert_eq!(
+                hit.rect.y as usize, expected,
+                "{needle} must stay clickable when the header wraps"
+            );
+        }
     }
 
     #[test]
@@ -559,9 +646,13 @@ mod tests {
             path,
         )));
         let (text, hits) = render_sized(&app, 100, 40);
+        assert!(text.contains(" 1 General "), "{text}");
+        assert!(text.contains(" 2 Profiles "), "{text}");
+        assert!(text.contains(" 3 Local LLM "), "{text}");
         assert!(text.contains("General"), "{text}");
         assert!(text.contains("Profiles"), "{text}");
         assert!(text.contains("Local LLM"), "{text}");
+        assert!(text.contains("1-3 page"), "{text}");
         assert_eq!(hits.config_tabs.len(), 3);
         assert!(
             hits.config_tabs
@@ -668,6 +759,8 @@ mod tests {
         )));
         let (text, hits) = render(&app);
         assert!(text.contains("VM 'demo' settings"), "{text}");
+        assert!(text.contains(" 1 General "), "{text}");
+        assert!(!text.contains(" 2 Profiles"), "{text}");
         assert!(text.contains("read-only"), "{text}");
         assert!(text.contains("demo"), "{text}");
         assert!(

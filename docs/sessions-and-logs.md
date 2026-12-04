@@ -1,157 +1,220 @@
-# Sessions, attach and logs
+# Sessions, terminals and logs
 
-A **session** is your connection to a running VM. `hegn attach` opens SSH by
-default, so every session gets its own guest PTY and several can run in parallel.
-The serial console remains the boot, provisioning and recovery channel. Starting
-or attaching any member starts or attaches the whole VM.
+A **session** is a shell or agent running inside a VM. `hegn attach` and `hegn open`
+connect over SSH, so every session has its own guest terminal and several can run
+at once. The serial console is the boot, provisioning and recovery channel.
 
-- [Session branches](#session-branches)
+```bash
+hegn open my-app                          # boot if needed, SSH into the project
+hegn attach my-app                        # SSH into a running VM (never boots)
+hegn attach --vm dev --command 'cargo test'
+hegn attach --vm dev --serial             # serial console (recovery)
+hegn launch my-app                        # start the configured agent (see below)
+hegn logs                                 # list serial logs
+```
+
+- [Terminal integrations (herdr and tmux)](#terminal-integrations-herdr-and-tmux)
 - [Attaching over SSH](#attaching-over-ssh)
-- [The serial console and attach bar](#the-serial-console-and-attach-bar)
+- [The serial console](#the-serial-console)
 - [Session logs](#session-logs)
 - [Start diagnostics](#start-diagnostics)
 
 ---
 
-## Session branches
+## Terminal integrations (herdr and tmux)
 
-With `auto_branch = true` (the default), `hegn open <project>` checks out a branch
-named `agent/hegn-session-<timestamp>` in that project on the host once the VM
-has booted. Each opened project therefore gets its own branch, and the agent's
-commits end up there instead of on your main branch. With `auto_branch = false`,
-`hegn open` creates no branch automatically. `hegn open --no-branch` forces the
-branch off for one run.
+In the TUI, both attaching (`Enter` / `s`) and launching an agent (`L`) use the configured
+**integration** to decide where the session appears — inside `herdr` or `tmux`, hegn opens a new
+tab or window and keeps the TUI running. The agent always runs inside the VM, never on the host.
 
-The setting lives in `config.toml` (see [Configuration](configuration.md)).
-`hegn attach` never creates a branch, because it does not open a project.
+On the CLI, `hegn launch` uses integrations, while `hegn open` and `hegn attach` always attach in
+the current terminal.
+
+### Modes
+
+| Mode | Where the session appears |
+| --- | --- |
+| `auto` (default) | herdr if `HERDR_ENV=1`, else tmux if `TMUX` is set, else `external` |
+| `herdr` | A new herdr tab running `hegn attach`. Requires running inside herdr. |
+| `tmux` | A new tmux window running `hegn attach`. Requires running inside tmux. |
+| `external` | Suspends the TUI and runs `hegn attach` in the current terminal. |
+| `embedded` | The TUI's embedded terminal, which is the serial console (scrollback, not a full terminal emulator). TUI only. |
+
+### What happens
+
+- **tmux:** hegn runs `tmux new-window` with the project's name, in the project
+  directory on the host. The window runs `hegn attach <project>`.
+- **herdr:** hegn runs `herdr tab create --focus` with the project's name, then
+  runs `hegn attach <project>` in the new tab's root pane. If the command cannot
+  start, hegn closes the new tab.
+- The tab or window name is the project name. Without a project it is the VM name.
+- Each window is its own SSH session with its own guest PTY. Several windows can
+  point at the same VM.
+- `hegn launch --serial` passes `--serial` to the new window, so it attaches the
+  serial console instead of SSH.
+
+### Choosing the integration
+
+Each setting overrides the one below it:
+
+| Priority | Setting | Scope |
+| --- | --- | --- |
+| 1 (highest) | `hegn launch --integration <mode>` | This run |
+| 2 | `integration` in the project's `hegn.toml` | This project |
+| 3 | `integration` in a `[[launch.commands]]` entry | This command |
+| 4 (lowest) | `integration` in the `[launch]` table of `config.toml` | Everything else (default `auto`) |
+
+```toml
+# config.toml
+[launch]
+integration = "auto"
+
+[[launch.commands]]
+name        = "review"
+command     = "opencode"
+integration = "tmux"        # only this command
+
+# hegn.toml in a project
+integration = "herdr"       # only this project
+```
+
+In the TUI, press `P` (project settings) and change the **Integration** row with
+`←`/`→`. `r` saves and launches. The plain attach action in the TUI uses only the
+global `[launch] integration` value.
+
+### Errors and fallbacks
+
+| Situation | Result |
+| --- | --- |
+| `hegn launch` with `tmux` outside tmux | Error: `tmux launch integration requires running hegn inside tmux`. The VM still starts. |
+| `hegn launch` with `herdr` outside herdr | Error: `herdr launch integration requires running hegn inside herdr`. |
+| `herdr` not installed when the TUI attaches | Warning `herdr not found – attaching in this terminal`, then `external`. |
+| `tmux` or `herdr` fails in the TUI | Error toast. An attach failure also opens an error dialog. |
+| `auto` outside tmux and herdr | `external`. |
+
+Multiple herdr tabs or tmux windows can attach to the same VM in parallel over SSH while the TUI
+stays open. Only the serial console (`--serial`) is single-client.
 
 ---
 
 ## Attaching over SSH
 
 ```bash
-hegn attach          # SSH to the only running VM
-hegn a dev           # SSH to VM dev
-hegn attach parser   # SSH to the VM that hosts project parser
-hegn attach dev --command 'cargo test'
-                     # one-off SSH exec in the project's guest directory
-hegn attach dev --serial
-                     # serial console (boot, provisioning, recovery)
+hegn attach                       # the only running VM
+hegn a --vm dev                   # VM dev (alias: a)
+hegn attach parser                # the VM that hosts project parser
+hegn attach --vm dev --command 'cargo test'
 ```
 
-`hegn attach` never boots or restarts a VM. It fails when no VM is running. A
-selector may be a VM name or a project name; `hegn open <project>` boots the
-project's VM if needed, waits for provisioning and SSH readiness, and also
-prints the project's guest path.
+| Flag | Effect |
+| --- | --- |
+| `--vm <vm>` | Target a VM directly. Conflicts with a project argument. |
+| `--command <cmd>` | Run one command over SSH in the project's guest directory, then exit. The exit code is passed through. |
+| `--serial` | Use the serial console instead of SSH. |
+| `--no-bar` | Serial only: do not reserve the status line. |
 
-If several VMs run at the same time, pass the VM name (or a project that names
-exactly one VM). Without an argument, `attach` only connects when exactly one VM
-is running.
+- `attach` never boots or restarts a VM. It fails if the VM is not running.
+- With no argument, `attach` connects only when exactly one VM is running.
+- A project argument also sets the guest working directory.
+- `exit` or `Ctrl-D` ends only that session. The VM keeps running.
+- Connection or authentication failures are reported as errors. hegn never falls
+  back to the serial console.
+- If the project membership changed while the VM was running, `attach` prints a
+  warning. Run `hegn vm apply <vm>` to restart with the new membership. This ends
+  running agents and SSH sessions.
 
-Each SSH invocation is a separate guest PTY, so you can open several terminals,
-tmux panes or herdr panes for the same VM. `exit` or `Ctrl-D` ends only that
-session; the VM keeps running. Full-screen programs resize with the host
-terminal.
+### Other commands
 
-`--command` is executed through SSH exec in the project's guest directory, and
-its exit code is propagated. A transport or authentication failure is reported
-as a hegn error with a hint; hegn never falls back to the serial console.
+| Command | Use |
+| --- | --- |
+| `hegn open <project>` | Boots the VM if needed, waits for provisioning and SSH, prints the guest path. `--command` runs one command. `--serial` uses the serial console. `--editor` or `--lazygit` open the project on the host instead. |
+| `hegn vm shell <vm>` | Boots the VM if needed, then opens SSH in the project directory. It runs the VM's harness command, or a login shell for the `shell` preset. `--project <name>` picks a member, `--serial` uses the serial console. |
 
-If the registry changed while the VM was running, attach prints a warning. The
-running VM keeps the shares it booted with. Run `hegn vm apply <vm>` to restart
-with the new membership; that kills running agents and SSH sessions.
+### Session branches
+
+`hegn open` can create a git branch for the agent's work. It is off by default.
+
+- Set `auto_branch = true` in `config.toml` to create a branch named
+  `agent/hegn-session-<timestamp>` in the project when the VM is ready.
+- `hegn open --no-branch` skips the branch for one run.
+- Without this option the agent commits to the branch you have checked out.
+- `attach` never creates a branch.
 
 ---
 
-## The serial console and attach bar
+## The serial console
 
-`hegn attach <vm> --serial` opens the single serial console. The bottom line of
-the terminal is reserved for a status bar. It shows the project (or the VM's
-primary project), the harness, the VM process ID, the log file and the input
-mode:
+```bash
+hegn attach --vm dev --serial
+hegn open my-app --serial
+```
+
+The bottom row of the terminal is a status bar:
 
 ```
  hegn ▸ my-app · OpenCode · pid 4242 · log session-…-my-app-4242.log   INPUT DIRECT · Ctrl-B/Ctrl-] detach
 ```
 
-The bar is repainted after every burst of guest output. It stays in place even
-when a full-screen program moves the cursor or resets the scroll region.
+It shows the project, harness, VM process ID, the session log, and the input mode.
 
-Input goes straight to the guest's serial port. The `INPUT DIRECT` label shows
-that this path skips the `tirith-core` check. SSH sessions bypass the check too,
-but have no bar; they are labelled by the host terminal title
-(`hegn: <vm> · <project>`). For checked input, use the project terminal in the
-TUI. For scripts, use `hegn check`.
-
-The serial console cannot change size over the legacy serial port. So the bar
-takes one row of the host terminal, and full-screen guest programs keep their own
-size. Use `--no-bar` (also accepted by `hegn open --serial`) when a guest TUI
-needs every row. `--no-bar` is serial-only; SSH sessions get a real PTY and
-resize normally.
-
-Detach from the serial console with `Ctrl-B` or `Ctrl-]`. Inside tmux, `Ctrl-B`
-is tmux's own prefix key, so use `Ctrl-]` there. Both keys are shown in the bar.
-Detaching leaves the VM running.
+- **Detach:** `Ctrl-B` or `Ctrl-]`. Detaching leaves the VM running. Inside tmux,
+  `Ctrl-B` is tmux's prefix, so use `Ctrl-]`.
+- **Input is not checked.** `INPUT DIRECT` means input goes straight to the guest
+  and skips the `tirith-core` check. For checked input, use the TUI terminal, or
+  run `hegn check` on a command first.
+- **Size:** the serial port cannot resize the guest, so the bar takes one row.
+  Use `--no-bar` when a full-screen guest program needs every row. SSH sessions do
+  not have this limit.
 
 ---
 
 ## Session logs
 
-Every VM boot writes its serial output to:
+Each VM boot writes its serial output to:
 
 ```text
-<state_dir>/logs/session-<timestamp>-<project>-<pid>.log
+~/.local/state/hegn/logs/session-<timestamp>-<project>-<pid>.log
 ```
 
-The log is created with private permissions. It covers the serial console (boot,
-cloud-init, provisioning and `--serial` attach). SSH session I/O is not copied
-into it; there is no per-session transcript. Stopping the VM does not delete the
-log; only `hegn logs prune` removes old logs.
+The log covers boot, cloud-init, provisioning and serial-console use. SSH session
+output is not recorded.
 
-```bash
-hegn logs                       # list, newest first
-hegn logs list --vm dev         # only logs from dev's member projects
-hegn logs path my-app           # absolute path (newest by default)
-hegn logs show --lines 120      # tail with ANSI/control sequences stripped
-hegn logs show --raw            # exact bytes; only for trusted logs
-hegn logs prune --keep 20       # only hegn's session-*.log files
-```
+| Command | Use |
+| --- | --- |
+| `hegn logs` | List logs, newest first. |
+| `hegn logs path [name]` | Print a log's path. Defaults to the newest. |
+| `hegn logs show [name] --lines 80` | Print the end of a log, with terminal control sequences removed. |
+| `hegn logs show --raw` | Print the exact bytes. Use only for logs you trust. |
+| `hegn logs list --vm dev` | Only logs from the VM's member projects. `--vm` also works with `path` and `show`. |
+| `hegn logs prune --keep 20` | Delete all but the newest N logs. |
 
-`--vm` is accepted by `logs list`, `logs path` and `logs show`. The old
-`--instance` spelling is accepted as a hidden alias.
+Logs can contain secrets an agent printed, so hegn:
 
-Logs can contain secrets that an agent printed. So:
+- creates them as `0600` files in a `0700` directory,
+- refuses symlinks,
+- strips control and bidi-override characters in `show` unless you pass `--raw`.
 
-- files are `0600` in a `0700` directory,
-- symlinks are rejected,
-- `show` removes terminal control sequences and bidi-override characters unless
-  you ask for `--raw`.
-
-A log is not truncated while the VM is running. Retention is based on the count
-(default 50). Run `hegn logs prune` whenever you like. Pruning never touches the
-log of the currently running session.
-
-Logs from v1 are ordinary files and remain readable. They are diagnostics, not
-state; hegn does not migrate or delete them.
+Pruning keeps the newest 50 logs by default. hegn prunes automatically on each
+VM start. It only deletes `session-*.log` files and never deletes a log that a
+running VM is writing to.
 
 ---
 
 ## Start diagnostics
 
-If a start fails, the details are in the VM's run directory:
+If a VM fails to start, check these files in its run directory,
+`~/.local/share/hegn/vms/<vm>/run/`:
+
+| File | Contains |
+| --- | --- |
+| `hegn.log` | Lifecycle and start errors. The CLI error message points here. |
+| `cloud-hypervisor.log` | Cloud Hypervisor (VMM) log. |
+| `console-relay.log` | Serial relay errors. |
+| `autosave.log` | Automatic checkpoint errors. |
 
 ```bash
-# <vms_dir> defaults to ~/.local/share/hegn/vms
-cat ~/.local/share/hegn/vms/<vm>/run/hegn.log             # lifecycle and start errors
-cat ~/.local/share/hegn/vms/<vm>/run/cloud-hypervisor.log # VMM log
-cat ~/.local/share/hegn/vms/<vm>/run/console-relay.log    # relay stderr
-cat ~/.local/share/hegn/vms/<vm>/run/autosave.log         # automatic checkpoint errors
-hegn logs list                  # serial logs, including failed starts
-hegn logs show <name>           # VMM API and guest output
+hegn logs show <name>     # serial output, including failed starts
 ```
 
-The error message in the CLI includes the path of `hegn.log` and the last lines of
-the VMM or relay log. A boot failure is therefore not reported as a generic relay
-error. If one member's `virtiofsd` fails, every daemon started for that VM is
-killed and the serial log is kept, so the Cloud Hypervisor messages that caused
-the failure stay available. See also [Troubleshooting](troubleshooting.md).
+If one `virtiofsd` fails, hegn stops every daemon for that VM and keeps the serial
+log, so the error stays available. See [Troubleshooting](troubleshooting.md).

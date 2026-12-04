@@ -1,5 +1,6 @@
 //! `/proc` and filesystem probing for process and disk costs.
 
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -41,7 +42,7 @@ pub(super) fn usage_excluding(root: &Path, exclude: Option<&Path>) -> Usage {
 #[cfg(unix)]
 fn allocated_bytes(metadata: &fs::Metadata) -> u64 {
     use std::os::unix::fs::MetadataExt;
-    metadata.blocks() * 512
+    metadata.blocks().saturating_mul(512)
 }
 
 #[cfg(not(unix))]
@@ -64,40 +65,59 @@ fn proc_usage(pid: u32) -> Option<(u64, u64)> {
     Some((rss?, virt?))
 }
 
+/// Snapshot of parent -> child PID relationships from `/proc`, built once per
+/// benchmark collection so querying multiple VMs and daemons does not re-scan
+/// `/proc` for every PID.
+pub(super) struct ProcessTree {
+    children: HashMap<u32, Vec<u32>>,
+}
+
+impl ProcessTree {
+    pub(super) fn snapshot() -> Self {
+        let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+        if let Ok(entries) = fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                    continue;
+                };
+                if let Some(parent) = read_ppid(pid) {
+                    children.entry(parent).or_default().push(pid);
+                }
+            }
+        }
+        Self { children }
+    }
+
+    /// RSS and virtual size of `root` plus all of its descendants.
+    pub(super) fn usage(&self, root: u32) -> Option<(u64, u64)> {
+        let mut total = (0u64, 0u64);
+        let mut found = false;
+        let mut visited = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(pid) = stack.pop() {
+            if !visited.insert(pid) {
+                continue;
+            }
+            if let Some((rss, virt)) = proc_usage(pid) {
+                total.0 = total.0.saturating_add(rss);
+                total.1 = total.1.saturating_add(virt);
+                found = true;
+            }
+            if let Some(kids) = self.children.get(&pid) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        found.then_some(total)
+    }
+}
+
 /// RSS and virtual size of a process plus all of its descendants.
 ///
 /// `virtiofsd` re-executes itself into a sandboxed worker, so the pid recorded
 /// in `session.json` is only the parent half of the file server.
+#[cfg(test)]
 pub(super) fn process_tree_usage(root: u32) -> Option<(u64, u64)> {
-    let mut parents = Vec::new();
-    if let Ok(entries) = fs::read_dir("/proc") {
-        for entry in entries.flatten() {
-            let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            if let Some(parent) = read_ppid(pid) {
-                parents.push((pid, parent));
-            }
-        }
-    }
-
-    let mut total = (0u64, 0u64);
-    let mut found = false;
-    let mut stack = vec![root];
-    while let Some(pid) = stack.pop() {
-        if let Some((rss, virt)) = proc_usage(pid) {
-            total.0 += rss;
-            total.1 += virt;
-            found = true;
-        }
-        stack.extend(
-            parents
-                .iter()
-                .filter(|(_, parent)| *parent == pid)
-                .map(|(child, _)| *child),
-        );
-    }
-    found.then_some(total)
+    ProcessTree::snapshot().usage(root)
 }
 
 /// Parent pid from `/proc/<pid>/stat`; `comm` may contain spaces and `)`.
@@ -109,7 +129,7 @@ fn read_ppid(pid: u32) -> Option<u32> {
 
 fn parse_kib(value: &str) -> Option<u64> {
     let kib: u64 = value.split_whitespace().next()?.parse().ok()?;
-    Some(kib * 1024)
+    Some(kib.saturating_mul(1024))
 }
 
 pub(super) use crate::shared::process::process_alive;

@@ -4,7 +4,7 @@
 //! [`crate::tui::app`] and the pure renderer in [`crate::tui::ui`]. They carry
 //! no behaviour beyond small pure helpers on the forms and health line.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ pub use crate::config::form::{ConfigForm, ConfigKind};
 use crate::config::{Config, Harness};
 use crate::diagnostics::doctor::DoctorReport;
 use crate::project::ForkMode;
-use crate::project::{GitSummary, Project, ProjectEntry, ProjectMeta};
+use crate::project::{GitSummary, Project, ProjectEntry, ProjectKind, ProjectMeta, RepoReport};
 use crate::security::{Inspection, SecurityEngine};
 use crate::session::console::TerminalConsole;
 use crate::session::snapshot::SnapshotMeta;
@@ -78,7 +78,7 @@ impl ProjectSection {
             Focus::Snapshots => Self::Snapshots,
             Focus::Health => Self::Health,
             Focus::Git => Self::Git,
-            Focus::Projects | Focus::Vm | Focus::Tools => Self::Vm,
+            _ => Self::Vm,
         }
     }
 }
@@ -128,7 +128,7 @@ impl VmSection {
             Focus::Snapshots => Self::Snapshots,
             Focus::Tools => Self::Tools,
             Focus::Health => Self::Health,
-            Focus::Vm | Focus::Git => Self::Projects,
+            _ => Self::Projects,
         }
     }
 }
@@ -136,12 +136,11 @@ impl VmSection {
 /// Terminal geometry on the project screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectView {
-    /// One-line terminal strip; the composed project page fills the window.
-    Compact,
-    /// Terminal on the right at 55%; section headers collapsed on the left.
+    /// Sections stacked on the left at 45 %, terminal on the right.
     Split,
-    /// One section expanded on the left at 70%; terminal on the right at 30%.
-    Section,
+    /// The focused section fills the body; siblings collapse to one-line
+    /// headers and the terminal becomes a one-line strip.
+    Focus,
 }
 
 /// Vim-style input mode for the terminal view.
@@ -151,7 +150,12 @@ pub enum TerminalMode {
     Normal,
     /// Command line, inspected by tirith-core before it is submitted.
     Insert,
-    /// Every key is forwarded to the guest unchanged.
+    /// Legacy alias of [`TerminalMode::Insert`].
+    ///
+    /// Raw used to forward every key to the guest unchanged. That bypassed the
+    /// command inspector, so the variant now follows the same buffered and
+    /// inspected path as insert mode. It is kept only for the existing mode
+    /// labels and tests.
     Raw,
 }
 
@@ -165,6 +169,12 @@ pub enum Focus {
     Git,
     /// Tool profile, packages and resources section of the VM screen.
     Tools,
+    /// Dashboard VM list.
+    Vms,
+    /// Dashboard project details.
+    Details,
+    /// Dashboard preview.
+    Preview,
 }
 
 /// Side effects that need the terminal to be released (editor/lazygit), an
@@ -192,6 +202,15 @@ pub enum Effect {
     AttachVm {
         vm: String,
     },
+    /// Boot the VM when needed, wait for SSH, then attach an external SSH
+    /// session. The optional project selects the guest working directory and
+    /// session context. The embedded serial console is not touched.
+    AttachSsh {
+        vm: String,
+        project: Option<PathBuf>,
+        /// Generation of the one in-flight SSH attach request.
+        request: u64,
+    },
     /// Restart a running VM so a changed config or membership takes effect.
     ApplyVm {
         vm: String,
@@ -208,7 +227,7 @@ pub enum Effect {
         harness: Harness,
         vcpus: u8,
         memory_mib: u32,
-        packages: Vec<String>,
+        profiles: Vec<String>,
     },
     AssignProject {
         project: String,
@@ -234,15 +253,18 @@ pub enum Effect {
         vm: String,
         project: PathBuf,
     },
-    /// Leave the TUI and attach the real serial console client.
+    /// Leave the TUI and attach the VM over SSH.
     AttachConsole {
         vm: String,
+        project: Option<PathBuf>,
     },
     /// Remove a project from the dashboard and optionally its files.
     DeleteProject {
         project: PathBuf,
         delete_files: bool,
     },
+    /// Clone and scan a repository in a background worker.
+    CloneProject(crate::project::ClonePlan),
     RefreshVms,
 }
 
@@ -285,6 +307,44 @@ pub struct PendingLaunch {
     pub ready: bool,
 }
 
+/// An SSH attach request waiting for the VM and sshd to become ready.
+#[derive(Debug, Clone)]
+pub struct PendingAttach {
+    pub vm: String,
+    pub project: Option<PathBuf>,
+    /// Generation of the worker that produced this result.
+    pub request: u64,
+}
+
+/// The SSH attach request currently in flight.
+///
+/// Only one request may run at a time per VM. A newer request for another VM
+/// bumps the generation and makes the older worker's result stale.
+#[derive(Debug, Clone)]
+pub struct SshAttachRequest {
+    pub vm: String,
+    pub project: Option<PathBuf>,
+    pub request: u64,
+    pub started: Instant,
+}
+
+/// One background worker job tracked while in flight.
+#[derive(Debug, Clone)]
+pub struct BusyJob {
+    pub id: u64,
+    pub label: String,
+    pub started: Instant,
+    /// Hidden once [`App::download`] starts streaming byte progress.
+    pub is_download: bool,
+}
+
+/// One active wait or loading operation rendered in the bottom-right corner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitIndicator {
+    pub label: String,
+    pub started: Option<Instant>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VmUiState {
     Stopped,
@@ -317,6 +377,8 @@ pub struct VmStatus {
     pub socket: Option<PathBuf>,
     pub note: Option<String>,
     pub started_at: Option<Instant>,
+    pub starting_label: Option<String>,
+    pub starting_since: Option<Instant>,
 }
 
 /// Last guest-reported health line from the serial log.
@@ -382,6 +444,8 @@ impl VmStatus {
             socket: None,
             note: None,
             started_at: None,
+            starting_label: None,
+            starting_since: None,
         }
     }
 
@@ -400,8 +464,7 @@ pub enum ActionId {
     Confirm,
     Cancel,
     NextField,
-    SubmitCreate,
-    SubmitImport,
+    SubmitAdd,
     SubmitVm,
     SubmitAssign,
     SubmitFork,
@@ -411,6 +474,9 @@ pub enum ActionId {
     Help,
     HelpSearch,
     HelpSearchStop,
+    /// Start typing into the dashboard project filter.
+    Filter,
+    FilterStop,
     Quit,
     Back,
     ToggleRaw,
@@ -451,7 +517,203 @@ pub enum ActionId {
     ToggleForkMode,
     ToggleReadOnly,
     SaveConfig,
+    AddTabNew,
+    AddTabLink,
+    AddTabClone,
+    CloneDelete,
+    CloneKeep,
+    CompletePath,
+    Zoxide,
     Close,
+    /// Focus the numbered pane/section (`1`-`4`).
+    Pane1,
+    Pane2,
+    Pane3,
+    Pane4,
+    /// Open the action palette.
+    Palette,
+    /// Create a manual git checkpoint for the active project.
+    GitCheckpoint,
+    /// Open the add-project modal on its clone tab.
+    OpenCloneProject,
+}
+
+/// One entry in the action palette. `shortcut` is documentation only; the
+/// palette runs the [`ActionId`] directly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaletteAction {
+    pub label: &'static str,
+    pub action: ActionId,
+    pub shortcut: Option<&'static str>,
+}
+
+pub const PALETTE_ACTIONS: &[PaletteAction] = &[
+    PaletteAction {
+        label: "Open project + attach",
+        action: ActionId::Open,
+        shortcut: Some("Enter"),
+    },
+    PaletteAction {
+        label: "New project…",
+        action: ActionId::Create,
+        shortcut: Some("c"),
+    },
+    PaletteAction {
+        label: "Link existing project…",
+        action: ActionId::Import,
+        shortcut: Some("h"),
+    },
+    PaletteAction {
+        label: "Clone repository…",
+        action: ActionId::OpenCloneProject,
+        shortcut: Some("c"),
+    },
+    PaletteAction {
+        label: "Assign project to VM…",
+        action: ActionId::AssignProject,
+        shortcut: Some("a"),
+    },
+    PaletteAction {
+        label: "Fork workspace…",
+        action: ActionId::ForkWorkspace,
+        shortcut: Some("f"),
+    },
+    PaletteAction {
+        label: "Detach project…",
+        action: ActionId::DetachProject,
+        shortcut: Some("D"),
+    },
+    PaletteAction {
+        label: "Delete project…",
+        action: ActionId::DeleteProject,
+        shortcut: Some("d"),
+    },
+    PaletteAction {
+        label: "New VM…",
+        action: ActionId::NewVm,
+        shortcut: Some("n"),
+    },
+    PaletteAction {
+        label: "Delete VM…",
+        action: ActionId::DeleteVm,
+        shortcut: Some("D"),
+    },
+    PaletteAction {
+        label: "VM config…",
+        action: ActionId::VmConfig,
+        shortcut: Some("e"),
+    },
+    PaletteAction {
+        label: "Project settings…",
+        action: ActionId::ProjectConfig,
+        shortcut: Some("P"),
+    },
+    PaletteAction {
+        label: "Settings…",
+        action: ActionId::GlobalConfig,
+        shortcut: Some(","),
+    },
+    PaletteAction {
+        label: "Run doctor",
+        action: ActionId::Doctor,
+        shortcut: Some("!"),
+    },
+    PaletteAction {
+        label: "Download VM images",
+        action: ActionId::DownloadImages,
+        shortcut: None,
+    },
+    PaletteAction {
+        label: "Refresh projects and VMs",
+        action: ActionId::Refresh,
+        shortcut: Some("r"),
+    },
+    PaletteAction {
+        label: "New snapshot",
+        action: ActionId::NewSnapshot,
+        shortcut: Some("n"),
+    },
+    PaletteAction {
+        label: "Restore snapshot…",
+        action: ActionId::Restore,
+        shortcut: Some("Enter"),
+    },
+    PaletteAction {
+        label: "Delete snapshot…",
+        action: ActionId::DeleteSnapshot,
+        shortcut: Some("d"),
+    },
+    PaletteAction {
+        label: "Start / attach VM",
+        action: ActionId::StartVm,
+        shortcut: Some("s"),
+    },
+    PaletteAction {
+        label: "Stop VM…",
+        action: ActionId::StopVm,
+        shortcut: Some("S"),
+    },
+    PaletteAction {
+        label: "Apply VM (restart)",
+        action: ActionId::ApplyVm,
+        shortcut: Some("A"),
+    },
+    PaletteAction {
+        label: "Attach external console",
+        action: ActionId::ToggleRaw,
+        shortcut: Some("Enter"),
+    },
+    PaletteAction {
+        label: "Launch agent / command",
+        action: ActionId::Launch,
+        shortcut: Some("L"),
+    },
+    PaletteAction {
+        label: "Open editor",
+        action: ActionId::Edit,
+        shortcut: Some("e"),
+    },
+    PaletteAction {
+        label: "Open lazygit",
+        action: ActionId::Lazygit,
+        shortcut: Some("g"),
+    },
+    PaletteAction {
+        label: "Git checkpoint",
+        action: ActionId::GitCheckpoint,
+        shortcut: Some("c"),
+    },
+    PaletteAction {
+        label: "Key bindings",
+        action: ActionId::Help,
+        shortcut: Some("?"),
+    },
+    PaletteAction {
+        label: "Back to dashboard",
+        action: ActionId::Back,
+        shortcut: Some("Esc"),
+    },
+    PaletteAction {
+        label: "Quit hegn",
+        action: ActionId::Quit,
+        shortcut: Some("q"),
+    },
+];
+
+/// Filtered palette entries for the current query.
+pub fn filter_palette(query: &str) -> Vec<PaletteAction> {
+    let query = query.trim().to_lowercase();
+    PALETTE_ACTIONS
+        .iter()
+        .copied()
+        .filter(|action| {
+            query.is_empty()
+                || action.label.to_lowercase().contains(&query)
+                || action
+                    .shortcut
+                    .is_some_and(|shortcut| shortcut.to_lowercase().contains(&query))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,6 +743,13 @@ pub struct VmSectionHit {
     pub section: VmSection,
 }
 
+/// Clickable dashboard pane (title, border or body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PaneHit {
+    pub rect: Rect,
+    pub pane: Focus,
+}
+
 /// Scrollbar geometry and bounds recorded by the renderer for the open modal.
 /// The rectangle is the full track, so clicks and drags map to offsets.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -494,124 +763,207 @@ pub struct ScrollHit {
     pub offset: usize,
 }
 
-#[derive(Debug, Clone)]
-pub struct PackageOption {
-    pub name: &'static str,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigOption {
+    pub slug: String,
+    pub label: String,
+    pub description: String,
     pub selected: bool,
 }
 
-pub const PACKAGE_CHOICES: [&str; 10] = [
-    "git",
-    "nodejs",
-    "python3",
-    "build-essential",
-    "ripgrep",
-    "fd-find",
-    "curl",
-    "jq",
-    "less",
-    "golang",
-];
+impl ConfigOption {
+    pub fn from_entry(entry: &crate::agent::profile::ConfigEntry, selected: bool) -> Self {
+        Self {
+            slug: entry.slug.clone(),
+            label: entry.label.clone(),
+            description: entry.description.clone(),
+            selected,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CreateFocus {
-    Name,
-    Harness,
-    Packages,
-    Create,
+pub enum AddTab {
+    New,
+    Link,
+    Clone,
 }
 
-#[derive(Debug, Clone)]
-pub struct CreateProjectForm {
-    pub name: String,
-    pub harness: Harness,
-    pub focus: CreateFocus,
-    pub packages: Vec<PackageOption>,
-    pub package_cursor: usize,
-    pub error: Option<String>,
-}
+impl AddTab {
+    pub const ALL: [Self; 3] = [Self::New, Self::Link, Self::Clone];
 
-impl CreateProjectForm {
-    pub fn new(default_harness: Harness) -> Self {
-        Self {
-            name: String::new(),
-            harness: default_harness,
-            focus: CreateFocus::Name,
-            // The harness preset always provides its own runtime and base
-            // tools; these are additive convenience packages.
-            packages: PACKAGE_CHOICES
-                .iter()
-                .map(|name| PackageOption {
-                    name,
-                    selected: false,
-                })
-                .collect(),
-            package_cursor: 0,
-            error: None,
+    pub fn number(self) -> u8 {
+        match self {
+            Self::New => 1,
+            Self::Link => 2,
+            Self::Clone => 3,
         }
     }
 
-    pub fn selected_packages(&self) -> Vec<String> {
-        self.packages
-            .iter()
-            .filter(|p| p.selected)
-            .map(|p| p.name.to_string())
-            .collect()
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::New => "New",
+            Self::Link => "Link",
+            Self::Clone => "Clone",
+        }
     }
 
-    pub(super) fn cycle_focus(&mut self, backwards: bool) {
-        let order = [
-            CreateFocus::Name,
-            CreateFocus::Harness,
-            CreateFocus::Packages,
-            CreateFocus::Create,
-        ];
-        let current = order.iter().position(|f| *f == self.focus).unwrap_or(0);
-        let next = if backwards {
-            (current + order.len() - 1) % order.len()
-        } else {
-            (current + 1) % order.len()
-        };
-        self.focus = order[next];
+    pub fn next(self) -> Self {
+        match self {
+            Self::New => Self::Link,
+            Self::Link => Self::Clone,
+            Self::Clone => Self::New,
+        }
+    }
+
+    pub fn previous(self) -> Self {
+        match self {
+            Self::New => Self::Clone,
+            Self::Link => Self::New,
+            Self::Clone => Self::Link,
+        }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImportFocus {
+pub enum AddFocus {
+    Name,
     Path,
-    Name,
+    Url,
+    Vm,
+    Submit,
 }
 
 #[derive(Debug, Clone)]
-pub struct ImportProjectForm {
-    pub path: String,
+pub struct AddProjectForm {
+    pub tab: AddTab,
+    pub focus: AddFocus,
     pub name: String,
-    pub focus: ImportFocus,
+    /// Auto-derived names stop updating as soon as the user edits the name.
+    pub name_touched: bool,
+    pub path: String,
+    pub url: String,
+    pub vm: Option<String>,
+    pub suggestions: Vec<PathBuf>,
+    pub suggestion_cursor: Option<usize>,
+    pub zoxide_mode: bool,
+    /// `Some("clone")` or `Some("scan")` while a worker runs.
+    pub busy: Option<String>,
+    pub report: Option<RepoReport>,
     pub error: Option<String>,
 }
 
-impl ImportProjectForm {
-    pub fn new() -> Self {
+impl AddProjectForm {
+    pub fn new(tab: AddTab) -> Self {
+        let focus = match tab {
+            AddTab::New => AddFocus::Name,
+            AddTab::Link => AddFocus::Path,
+            AddTab::Clone => AddFocus::Url,
+        };
         Self {
-            path: String::new(),
+            tab,
+            focus,
             name: String::new(),
-            focus: ImportFocus::Path,
+            name_touched: false,
+            path: String::new(),
+            url: String::new(),
+            vm: None,
+            suggestions: Vec::new(),
+            suggestion_cursor: None,
+            zoxide_mode: false,
+            busy: None,
+            report: None,
             error: None,
         }
     }
 
-    pub(super) fn cycle_focus(&mut self) {
-        self.focus = match self.focus {
-            ImportFocus::Path => ImportFocus::Name,
-            ImportFocus::Name => ImportFocus::Path,
+    pub fn fields(&self) -> &'static [AddFocus] {
+        match self.tab {
+            AddTab::New => &[AddFocus::Name, AddFocus::Vm, AddFocus::Submit],
+            AddTab::Link => &[
+                AddFocus::Path,
+                AddFocus::Name,
+                AddFocus::Vm,
+                AddFocus::Submit,
+            ],
+            AddTab::Clone => &[
+                AddFocus::Url,
+                AddFocus::Name,
+                AddFocus::Vm,
+                AddFocus::Submit,
+            ],
+        }
+    }
+
+    pub fn set_tab(&mut self, tab: AddTab) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.focus = self.fields()[0];
+        self.suggestions.clear();
+        self.suggestion_cursor = None;
+        self.zoxide_mode = false;
+        self.error = None;
+    }
+
+    pub fn cycle_tab(&mut self, backwards: bool) {
+        self.set_tab(if backwards {
+            self.tab.previous()
+        } else {
+            self.tab.next()
+        });
+    }
+
+    pub fn cycle_focus(&mut self, backwards: bool) {
+        let fields = self.fields();
+        let current = fields
+            .iter()
+            .position(|field| *field == self.focus)
+            .unwrap_or(0);
+        let next = if backwards {
+            (current + fields.len() - 1) % fields.len()
+        } else {
+            (current + 1) % fields.len()
         };
+        self.focus = fields[next];
+        if self.focus != AddFocus::Vm {
+            self.suggestions.clear();
+            self.suggestion_cursor = None;
+        }
+    }
+
+    pub fn suggestions_open(&self) -> bool {
+        !self.suggestions.is_empty() && self.suggestion_cursor.is_some()
+    }
+
+    pub fn move_suggestion(&mut self, delta: isize) {
+        if self.suggestions.is_empty() {
+            return;
+        }
+        let current = self.suggestion_cursor.unwrap_or(0);
+        let len = self.suggestions.len() as isize;
+        self.suggestion_cursor = Some((current as isize + delta).rem_euclid(len) as usize);
+    }
+
+    pub fn selected_suggestion(&self) -> Option<PathBuf> {
+        let index = self.suggestion_cursor?;
+        self.suggestions.get(index).cloned()
+    }
+
+    pub fn clear_suggestions(&mut self) {
+        self.suggestions.clear();
+        self.suggestion_cursor = None;
     }
 }
 
-impl Default for ImportProjectForm {
-    fn default() -> Self {
-        Self::new()
-    }
+#[derive(Debug, Clone)]
+pub struct CloneReportModal {
+    pub name: String,
+    pub path: PathBuf,
+    pub vm: Option<String>,
+    pub report: RepoReport,
+    pub scroll: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -693,7 +1045,7 @@ pub enum CreateVmFocus {
     Harness,
     Vcpus,
     Memory,
-    Packages,
+    Configs,
     Create,
 }
 
@@ -705,8 +1057,8 @@ pub struct CreateVmForm {
     pub vcpus: u8,
     pub memory_mib: u32,
     pub focus: CreateVmFocus,
-    pub packages: Vec<PackageOption>,
-    pub package_cursor: usize,
+    pub configs: Vec<ConfigOption>,
+    pub config_cursor: usize,
     pub error: Option<String>,
 }
 
@@ -718,23 +1070,41 @@ impl CreateVmForm {
             vcpus,
             memory_mib,
             focus: CreateVmFocus::Name,
-            packages: PACKAGE_CHOICES
+            configs: crate::config::PRESETS
                 .iter()
-                .map(|name| PackageOption {
-                    name,
+                .map(|preset| ConfigOption {
+                    slug: preset.slug.to_string(),
+                    label: preset.label.to_string(),
+                    description: preset.description.to_string(),
                     selected: false,
                 })
                 .collect(),
-            package_cursor: 0,
+            config_cursor: 0,
             error: None,
         }
     }
 
-    pub fn selected_packages(&self) -> Vec<String> {
-        self.packages
+    /// Replace the list with the store's built-in and user configs while
+    /// keeping the current selection.
+    pub fn load_configs(&mut self, entries: &[crate::agent::profile::ConfigEntry]) {
+        let selected: Vec<String> = self
+            .configs
             .iter()
-            .filter(|package| package.selected)
-            .map(|package| package.name.to_string())
+            .filter(|config| config.selected)
+            .map(|config| config.slug.clone())
+            .collect();
+        self.configs = entries
+            .iter()
+            .map(|entry| ConfigOption::from_entry(entry, selected.contains(&entry.slug)))
+            .collect();
+        self.config_cursor = self.config_cursor.min(self.configs.len().saturating_sub(1));
+    }
+
+    pub fn selected_configs(&self) -> Vec<String> {
+        self.configs
+            .iter()
+            .filter(|config| config.selected)
+            .map(|config| config.slug.clone())
             .collect()
     }
 
@@ -744,7 +1114,7 @@ impl CreateVmForm {
             CreateVmFocus::Harness,
             CreateVmFocus::Vcpus,
             CreateVmFocus::Memory,
-            CreateVmFocus::Packages,
+            CreateVmFocus::Configs,
             CreateVmFocus::Create,
         ];
         let current = order.iter().position(|f| *f == self.focus).unwrap_or(0);
@@ -880,29 +1250,44 @@ pub struct DeleteProjectModal {
     pub scroll: usize,
 }
 
-/// Editable per-project presentation settings stored in `hegn.toml`.
+/// Editable per-project settings: presentation keys from `hegn.toml` and the
+/// registry's read-only export flag.
 ///
-/// V2 keeps only presentation keys here; the VM tool profile, packages and
-/// harness live in the VM config, and membership lives in the registry.
+/// V2 keeps only presentation keys in `hegn.toml`; the VM tool profile,
+/// packages and harness live in the VM config, and membership lives in the
+/// registry. Read-only is shown here for convenience but still persisted to the
+/// registry, never to `hegn.toml`.
 #[derive(Debug, Clone)]
 pub struct ProjectConfigForm {
     pub project: PathBuf,
     pub launch: Option<String>,
     pub integration: Option<Integration>,
     pub auto_start: Option<bool>,
+    /// VM the project is assigned to; `None` when unassigned.
+    pub vm: Option<String>,
+    /// Current registry read-only export flag.
+    pub read_only: bool,
+    /// False for unassigned projects and worktrees (which inherit their parent).
+    pub read_only_editable: bool,
     pub row: usize,
     pub error: Option<String>,
 }
 
 impl ProjectConfigForm {
-    pub const ROWS: usize = 3;
+    pub const ROWS: usize = 4;
 
-    pub fn new(project: PathBuf, meta: &ProjectMeta) -> Self {
+    pub fn new(project: PathBuf, meta: &ProjectMeta, entry: Option<&ProjectEntry>) -> Self {
+        let vm = entry.and_then(|entry| entry.vm.clone());
+        let read_only_editable =
+            vm.is_some() && entry.is_none_or(|entry| entry.kind != ProjectKind::Worktree);
         Self {
             project,
             launch: meta.launch.clone(),
             integration: meta.integration,
             auto_start: meta.auto_start,
+            vm,
+            read_only: entry.is_some_and(|entry| entry.read_only),
+            read_only_editable,
             row: 0,
             error: None,
         }
@@ -927,19 +1312,51 @@ impl HelpState {
     /// Case-insensitive search across the section title, keybinding and
     /// description. Every whitespace-separated term must match somewhere.
     pub fn matches(&self, section: &str, key: &str, description: &str) -> bool {
+        self.matches_fields(&[section, key, description])
+    }
+
+    /// Case-insensitive search across every visible help column. Every
+    /// whitespace-separated term must match somewhere.
+    pub fn matches_fields(&self, fields: &[&str]) -> bool {
         let query = self.query.trim().to_lowercase();
         if query.is_empty() {
             return true;
         }
-        let haystack = format!("{section} {key} {description}").to_lowercase();
+        let haystack = fields.join(" ").to_lowercase();
         query.split_whitespace().all(|term| haystack.contains(term))
+    }
+}
+
+/// Action palette: a typed substring filter over [`PALETTE_ACTIONS`] labels and
+/// shortcuts.
+#[derive(Debug, Clone, Default)]
+pub struct PaletteState {
+    pub query: String,
+    pub cursor: usize,
+    pub scroll: usize,
+}
+
+impl PaletteState {
+    pub fn actions(&self) -> Vec<PaletteAction> {
+        filter_palette(&self.query)
+    }
+
+    pub fn clamp(&mut self) {
+        let len = self.actions().len();
+        if len == 0 {
+            self.cursor = 0;
+            self.scroll = 0;
+        } else if self.cursor >= len {
+            self.cursor = len - 1;
+        }
     }
 }
 
 #[derive(Debug, Clone)]
 pub enum Modal {
-    CreateProject(CreateProjectForm),
-    ImportProject(ImportProjectForm),
+    Palette(PaletteState),
+    AddProject(AddProjectForm),
+    CloneReport(CloneReportModal),
     Doctor(DoctorModal),
     Security(SecurityPrompt),
     Confirm(ConfirmPrompt),
@@ -1006,6 +1423,12 @@ pub struct App {
     /// Indices into [`App::vms`] for the selected project.
     pub vm_visible: Vec<usize>,
     pub vm_selected: usize,
+    /// Selected row in the dashboard's all-VM pane.
+    pub dashboard_vm_selected: usize,
+    /// Clickable rows in the dashboard's all-VM pane.
+    pub dashboard_vm_rows: Vec<RowHit>,
+    /// Clickable dashboard panes for focus and wheel routing.
+    pub dashboard_panes: Vec<PaneHit>,
     pub(super) vm_project: Option<PathBuf>,
     pub vm_rows: Vec<RowHit>,
     /// Projects assigned to [`App::vm_open`].
@@ -1031,6 +1454,12 @@ pub struct App {
     pub provision: Option<crate::agent::provision::ProvisionProgress>,
     /// Command waiting for the VM (and its preset) to become ready.
     pub pending_launch: Option<PendingLaunch>,
+    /// VM whose SSH handshake finished; the event loop attaches it next.
+    pub pending_attach: Option<PendingAttach>,
+    /// SSH attach worker that is still waiting for sshd.
+    pub(super) ssh_attach_in_flight: Option<SshAttachRequest>,
+    /// Monotonic generation for [`App::ssh_attach_in_flight`].
+    pub(super) ssh_attach_sequence: u64,
     /// Provisioning progress arrived before the console was attached.
     pub(super) provision_running: bool,
     /// The "preset ready" marker arrived before the console was attached.
@@ -1040,6 +1469,10 @@ pub struct App {
     pub config_rows: Vec<RowHit>,
     pub config_steppers: Vec<ConfigStepHit>,
     pub config_tabs: Vec<ConfigTabHit>,
+    /// Clickable input rows inside the open modal.
+    pub modal_fields: Vec<RowHit>,
+    /// Clickable suggestion/choice rows inside the open modal.
+    pub modal_rows: Vec<RowHit>,
     /// Settings row under the mouse pointer.
     pub config_hover: Option<usize>,
     /// Footer button under the mouse pointer, for the inverted hover style.
@@ -1052,11 +1485,35 @@ pub struct App {
     pub scroll_dragging: bool,
     pub should_quit: bool,
     pub loading: bool,
+    pub(super) loading_since: Option<Instant>,
     pub session_closed_reported: bool,
     pub viewport: (u16, u16),
     pub tick: u64,
     pub(super) security_engine: SecurityEngine,
-    pub(super) last_click: Option<(Instant, PathBuf)>,
+    /// Plan and form waiting for the security prompt to allow a clone.
+    pub(super) pending_clone: Option<(crate::project::ClonePlan, AddProjectForm)>,
+    /// The add-project form that owns the running clone worker.
+    ///
+    /// Completion only updates that modal; replacing an unrelated modal would
+    /// steal focus from whatever the user opened while the clone ran.
+    pub(super) clone_modal: Option<AddProjectForm>,
+    pub(super) clone_started: Option<Instant>,
+    /// In-flight background jobs that are not represented by a dedicated field.
+    pub(super) busy_jobs: Vec<BusyJob>,
+    pub(super) busy_sequence: u64,
+    /// Resolved guest mount paths per VM, refreshed outside the render path.
+    pub(super) guest_paths: HashMap<String, HashMap<String, String>>,
+    /// Cached per-VM profile lists so `draw()` never parses `vm.toml` on disk.
+    pub(crate) vm_profiles: HashMap<String, Vec<String>>,
+    /// Cached `config.vm_assets_ready()` so `draw()` never stats images per frame.
+    pub(crate) assets_ready: bool,
+    /// O(1) lookup indexes from raw and canonical project paths into
+    /// `project_entries` and `projects`, avoiding per-frame `canonicalize()` storms.
+    pub(super) project_entry_index: HashMap<PathBuf, usize>,
+    pub(super) project_alias_index: HashMap<PathBuf, usize>,
+    /// Cached zoxide database: outer `None` means not queried yet.
+    pub(super) zoxide_cache: Option<Option<Vec<PathBuf>>>,
+    pub(super) last_click: Option<(Instant, String)>,
 }
 
 #[cfg(test)]
@@ -1080,62 +1537,73 @@ mod tests {
 
         help.query = "terminal".into();
         assert!(
-            help.matches("Terminal", "F2", "toggle raw passthrough"),
+            help.matches("Terminal", "Enter", "attach the VM"),
             "the section title is searchable too"
         );
     }
 
     #[test]
-    fn create_form_focus_cycles_and_only_selected_packages_are_returned() {
-        let mut form = CreateProjectForm::new(Harness::Shell);
-        assert_eq!(form.focus, CreateFocus::Name);
+    fn add_project_tabs_and_focus_follow_the_selected_variant() {
+        let mut form = AddProjectForm::new(AddTab::New);
+        assert_eq!(
+            form.fields(),
+            [AddFocus::Name, AddFocus::Vm, AddFocus::Submit]
+        );
         form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Harness);
+        assert_eq!(form.focus, AddFocus::Vm);
         form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Packages);
+        assert_eq!(form.focus, AddFocus::Submit);
         form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Create);
-        form.cycle_focus(false);
-        assert_eq!(form.focus, CreateFocus::Name, "forward cycles wrap");
-        form.cycle_focus(true);
-        assert_eq!(form.focus, CreateFocus::Create, "backward cycles wrap");
-
-        assert!(form.selected_packages().is_empty());
-        form.packages[2].selected = true;
-        form.packages[5].selected = true;
-        assert_eq!(form.selected_packages(), vec!["python3", "fd-find"]);
+        assert_eq!(form.focus, AddFocus::Name, "forward cycles wrap");
+        form.set_tab(AddTab::Link);
+        assert_eq!(
+            form.fields(),
+            [
+                AddFocus::Path,
+                AddFocus::Name,
+                AddFocus::Vm,
+                AddFocus::Submit
+            ]
+        );
+        form.set_tab(AddTab::Clone);
+        assert_eq!(form.focus, AddFocus::Url);
+        form.cycle_tab(false);
+        assert_eq!(form.tab, AddTab::New);
+        form.cycle_tab(true);
+        assert_eq!(form.tab, AddTab::Clone);
     }
 
     #[test]
-    fn create_vm_form_cycles_and_package_selection() {
+    fn create_vm_form_cycles_and_toggles_configs() {
         let mut form = CreateVmForm::new(Harness::Shell, 2, 2048);
         assert_eq!(form.focus, CreateVmFocus::Name);
         for expected in [
             CreateVmFocus::Harness,
             CreateVmFocus::Vcpus,
             CreateVmFocus::Memory,
-            CreateVmFocus::Packages,
+            CreateVmFocus::Configs,
             CreateVmFocus::Create,
             CreateVmFocus::Name,
         ] {
             form.cycle_focus(false);
             assert_eq!(form.focus, expected);
         }
-        form.packages[0].selected = true;
-        assert_eq!(form.selected_packages(), vec!["git"]);
+        assert!(form.selected_configs().is_empty());
+        form.configs[0].selected = true;
+        form.configs[2].selected = true;
+        assert_eq!(
+            form.selected_configs(),
+            vec!["rust".to_string(), "node".to_string()]
+        );
     }
 
     #[test]
-    fn import_and_project_config_forms_cycle_their_focus() {
-        let mut import = ImportProjectForm::new();
-        assert_eq!(import.focus, ImportFocus::Path);
-        import.cycle_focus();
-        assert_eq!(import.focus, ImportFocus::Name);
-        import.cycle_focus();
-        assert_eq!(import.focus, ImportFocus::Path);
-
-        let mut config =
-            ProjectConfigForm::new(PathBuf::from("/projects/demo"), &ProjectMeta::default());
+    fn project_config_form_cycles_its_focus() {
+        let mut config = ProjectConfigForm::new(
+            PathBuf::from("/projects/demo"),
+            &ProjectMeta::default(),
+            None,
+        );
         assert_eq!(config.row, 0);
         config.select(-1);
         assert_eq!(config.row, ProjectConfigForm::ROWS - 1);
@@ -1188,5 +1656,33 @@ mod tests {
         for section in VmSection::ALL {
             assert_eq!(VmSection::from_focus(section.focus()), section);
         }
+    }
+
+    #[test]
+    fn palette_filters_labels_and_shortcuts() {
+        assert!(
+            filter_palette("P")
+                .iter()
+                .any(|entry| entry.action == ActionId::ProjectConfig)
+        );
+        assert!(
+            filter_palette(",")
+                .iter()
+                .any(|entry| entry.action == ActionId::GlobalConfig)
+        );
+        assert!(
+            filter_palette("!")
+                .iter()
+                .any(|entry| entry.action == ActionId::Doctor)
+        );
+        assert!(
+            filter_palette("doctor")
+                .iter()
+                .any(|entry| entry.action == ActionId::Doctor)
+        );
+        assert!(!filter_palette("space").iter().any(|entry| matches!(
+            entry.action,
+            ActionId::ProjectConfig | ActionId::GlobalConfig | ActionId::Doctor
+        )));
     }
 }

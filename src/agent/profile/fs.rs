@@ -188,9 +188,85 @@ impl DirFd {
         let name = c_name(name)?;
         let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) };
         if rc != 0 {
-            return Err(std::io::Error::last_os_error()).context("failed to remove temporary file");
+            return Err(std::io::Error::last_os_error()).context("failed to remove entry");
         }
         Ok(())
+    }
+
+    pub(super) fn rmdir_at(&self, name: &OsStr) -> Result<()> {
+        let name = c_name(name)?;
+        let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error()).context("failed to remove directory");
+        }
+        Ok(())
+    }
+
+    /// Recursively remove `name` below this directory descriptor without ever
+    /// following symlinks.
+    pub(super) fn remove_entry_at(&self, name: &OsStr) -> Result<()> {
+        match self.kind_at(name)? {
+            None => Ok(()),
+            Some(EntryKind::Dir) => {
+                let child = self.open_dir_at(name)?;
+                for entry in child.entries()? {
+                    child.remove_entry_at(&entry)?;
+                }
+                drop(child);
+                self.rmdir_at(name)
+            }
+            Some(_) => self.unlink_at(name),
+        }
+    }
+
+    /// Ensure `name` is a real `0700` directory directly below `self`,
+    /// replacing any guest-planted symlink or non-directory without ever
+    /// traversing it.
+    pub(super) fn ensure_real_dir_at(&self, name: &OsStr) -> Result<Self> {
+        match self.kind_at(name)? {
+            Some(EntryKind::Dir) => {}
+            Some(_) => self.unlink_at(name)?,
+            None => {}
+        }
+        let dir = self.create_dir_at(name)?;
+        // Tighten permissions directly on the open directory descriptor.
+        let rc = unsafe { libc::fchmod(dir.fd.as_raw_fd(), 0o700) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to secure {}", dir.path.display()));
+        }
+        Ok(dir)
+    }
+
+    /// Atomically copy regular file `source` into `self`/`name` using
+    /// descriptor-relative `O_CREAT | O_EXCL | O_NOFOLLOW` + `renameat`, so a
+    /// live guest cannot redirect host writes via a symlink race.
+    pub(super) fn copy_file_at(
+        &self,
+        source: &Path,
+        name: &OsStr,
+        follow_source_symlinks: bool,
+    ) -> Result<()> {
+        if matches!(self.kind_at(name)?, Some(EntryKind::Dir)) {
+            self.remove_entry_at(name)?;
+        }
+        let tmp_name = temporary_name();
+        let mut output = self.create_file_at(OsStr::new(&tmp_name))?;
+        let result = (|| -> Result<()> {
+            let source_metadata = copy_source_to_file(source, &mut output, follow_source_symlinks)?;
+            let mode = (source_metadata.permissions().mode() & 0o700) | 0o600;
+            output
+                .set_permissions(fs::Permissions::from_mode(mode))
+                .with_context(|| format!("failed to set permissions on {name:?}"))?;
+            output.sync_all()?;
+            self.rename_at(OsStr::new(&tmp_name), name)?;
+            Ok(())
+        })();
+        drop(output);
+        if result.is_err() {
+            let _ = self.unlink_at(OsStr::new(&tmp_name));
+        }
+        result
     }
 
     pub(super) fn sync(&self) -> Result<()> {
@@ -200,6 +276,13 @@ impl DirFd {
         }
         Ok(())
     }
+}
+
+pub(super) fn temporary_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(".hegn-sync-{}-{seq}", std::process::id())
 }
 
 fn c_name(name: &OsStr) -> Result<CString> {
@@ -364,9 +447,9 @@ pub(super) fn copy_file_private(source: &Path, dest: &Path, follow_symlinks: boo
     let result = (|| -> Result<()> {
         let source_metadata = copy_source_to_file(source, &mut output, follow_symlinks)?;
         output.sync_all()?;
-        // Keep executable skill helpers usable while never widening the owner
-        // permissions (the profile directory itself is 0700).
-        let mode = (source_metadata.permissions().mode() & 0o755) | 0o600;
+        // Keep executable skill helpers usable for the owner while never
+        // propagating group/other mode bits (the profile directory is 0700).
+        let mode = (source_metadata.permissions().mode() & 0o700) | 0o600;
         output
             .set_permissions(fs::Permissions::from_mode(mode))
             .with_context(|| format!("failed to set permissions on {}", dest.display()))?;

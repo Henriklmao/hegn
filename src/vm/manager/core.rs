@@ -148,8 +148,8 @@ impl VmManager {
                 )
             })
             .collect();
-        // `/workspace` is a boot-time symlink to the primary member, so a
-        // primary change is as much a drift as an added or removed export.
+        // A primary change is as much a drift as an added or removed export:
+        // it decides which member the VM treats as its default project.
         let current_primary = self
             .vm
             .primary
@@ -222,6 +222,7 @@ impl VmManager {
             .truncate(false)
             .write(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&paths.lock)
             .with_context(|| format!("failed to open {}", paths.lock.display()))?;
         // Safety: `file` is a valid, open descriptor for the lock file.
@@ -275,6 +276,14 @@ impl VmManager {
     /// host-key cache is cleared before every probe and once more at the end,
     /// so the next attach accepts the host key that is current at that time.
     fn wait_for_guest_ssh(&self, report: &VmReport) -> Result<()> {
+        self.wait_for_ssh(report, true)
+    }
+
+    /// Probe SSH, optionally waiting for the cloud-init marker first.
+    ///
+    /// A running VM has already finished cloud-init; waiting for the marker in
+    /// its serial log would only add the full timeout when the log rotated.
+    fn wait_for_ssh(&self, report: &VmReport, wait_for_cloud_init: bool) -> Result<()> {
         if !self.config.cloud_init {
             return Ok(());
         }
@@ -299,11 +308,17 @@ impl VmManager {
         // Cloud-init rotates the guest host keys near the end of its run. Wait
         // for that marker before probing SSH; a missing or unreadable log is
         // not fatal, the SSH timeout below still applies.
-        if let Some(log) = &report.serial_log {
+        if wait_for_cloud_init && let Some(log) = &report.serial_log {
             let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
                 if cloud_init_finished(log) {
                     break;
+                }
+                if !self.is_running() {
+                    bail!(
+                        "VM '{}' exited while cloud-init was still running",
+                        self.vm.name
+                    );
                 }
                 std::thread::sleep(Duration::from_millis(500));
             }
@@ -355,7 +370,7 @@ impl VmManager {
         }
         identity.remove_known_hosts().ok();
         bail!(
-            "VM '{}' restarted, but SSH did not become ready: {}. Use 'hegn attach {} --serial' \
+            "VM '{}' restarted, but SSH did not become ready: {}. Use 'hegn attach --vm {} --serial' \
              if the guest did not boot.",
             self.vm.name,
             last.as_deref().unwrap_or("no probe completed"),
@@ -376,16 +391,22 @@ impl VmManager {
                 ProvisionState::Ready => return Ok(()),
                 ProvisionState::Failed(reason) => bail!(
                     "VM '{}' is running, but the harness setup failed: {reason}. \
-                     Attach with 'hegn attach {} --serial' to inspect the guest.",
+                     Attach with 'hegn attach --vm {} --serial' to inspect the guest.",
                     self.vm.name,
                     self.vm.name
                 ),
                 ProvisionState::Pending => {}
             }
+            if !self.is_running() {
+                bail!(
+                    "VM '{}' exited while harness provisioning was still in progress",
+                    self.vm.name
+                );
+            }
             if Instant::now() >= deadline {
                 bail!(
                     "VM '{}' is running, but the harness setup did not finish within 15 minutes. \
-                     Attach with 'hegn attach {} --serial' to follow the provisioning log.",
+                     Attach with 'hegn attach --vm {} --serial' to follow the provisioning log.",
                     self.vm.name,
                     self.vm.name
                 );
@@ -405,6 +426,20 @@ impl VmManager {
             self.start()?;
         }
         self.attach_console()
+    }
+
+    /// Boot a stopped VM and wait until the guest accepts SSH connections.
+    ///
+    /// The external attach path uses this instead of [`Self::ensure_console`]:
+    /// it must not fall back to the embedded serial console, and SSH is only
+    /// usable after cloud-init finished and the host key is current.
+    pub fn ensure_ssh_ready(&self) -> Result<()> {
+        if self.is_running() {
+            let report = self.status()?;
+            return self.wait_for_ssh(&report, false);
+        }
+        let report = self.start()?;
+        self.wait_for_guest_ssh(&report)
     }
 }
 

@@ -16,13 +16,67 @@ use std::time::{Duration, Instant};
 use crate::agent::provision::{ProvisionEvent, ProvisionPlan, ProvisionWatcher};
 use crate::config::{Config, Harness};
 use crate::project::{
-    self, ProjectKind, ProjectRegistry, assign_project_detailed, unassign_project,
+    self, ClonePlan, ProjectKind, ProjectRegistry, assign_project_detailed, unassign_project,
 };
 use crate::project::{ForkMode, WorkspaceService};
+use crate::session::snapshot::SnapshotMeta;
 use crate::tui::app::ToastLevel;
 use crate::tui::messages::ScanMessage;
 use crate::vm::config::{VmConfig, VmStore};
 use crate::vm::registry::VmRegistry;
+
+/// Sends [`ScanMessage::JobFinished`] when a background worker exits or fails
+/// to spawn, so the UI wait indicator never leaks on panics or early returns.
+struct JobGuard {
+    id: Option<u64>,
+    tx: mpsc::Sender<ScanMessage>,
+}
+
+impl JobGuard {
+    fn new(id: Option<u64>, tx: mpsc::Sender<ScanMessage>) -> Self {
+        Self { id, tx }
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            let _ = self.tx.send(ScanMessage::JobFinished(id));
+        }
+    }
+}
+
+/// Sends a fallback failure message if a worker panics before reporting its
+/// normal result. Workers that drive UI state directly (start, attach, clone)
+/// use this so a panic cannot leave a wait indicator or half-started state
+/// behind.
+struct CompletionGuard {
+    fallback: Option<ScanMessage>,
+    tx: mpsc::Sender<ScanMessage>,
+}
+
+impl CompletionGuard {
+    fn new(fallback: ScanMessage, tx: mpsc::Sender<ScanMessage>) -> Self {
+        Self {
+            fallback: Some(fallback),
+            tx,
+        }
+    }
+
+    /// Send the worker's real result and stop treating the exit as a panic.
+    fn finish(&mut self, message: ScanMessage) {
+        self.fallback = None;
+        let _ = self.tx.send(message);
+    }
+}
+
+impl Drop for CompletionGuard {
+    fn drop(&mut self) {
+        if let Some(message) = self.fallback.take() {
+            let _ = self.tx.send(message);
+        }
+    }
+}
 
 pub(super) fn spawn_scan(config: Config, tx: mpsc::Sender<ScanMessage>) {
     let thread_tx = tx.clone();
@@ -46,15 +100,48 @@ pub(super) fn spawn_scan(config: Config, tx: mpsc::Sender<ScanMessage>) {
     }
 }
 
+pub(super) fn spawn_clone(plan: ClonePlan, tx: mpsc::Sender<ScanMessage>) {
+    let thread_tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-clone".into())
+        .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::CloneFailed(
+                    "clone worker stopped unexpectedly before reporting a result".into(),
+                ),
+                thread_tx,
+            );
+            match project::execute_clone(&plan) {
+                Ok(outcome) => {
+                    result_guard.finish(ScanMessage::CloneReady {
+                        path: outcome.path,
+                        report: outcome.report,
+                    });
+                }
+                Err(err) => {
+                    result_guard.finish(ScanMessage::CloneFailed(format!("{err:#}")));
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::CloneFailed(format!(
+            "could not start the clone worker: {err}"
+        )));
+    }
+}
+
 pub(super) fn spawn_image_download(
     config: Config,
     tx: mpsc::Sender<ScanMessage>,
     setup_notes: Vec<String>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-images".into())
         .spawn(move || {
+            let _guard = guard;
             let progress_tx = thread_tx.clone();
             let result = crate::vm::images::download_missing_with_progress(
                 &config,
@@ -86,6 +173,12 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
     let spawned = std::thread::Builder::new()
         .name("hegn-attach-vm".into())
         .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::StartFailed(
+                    "attach worker stopped unexpectedly before reporting a result".into(),
+                ),
+                thread_tx.clone(),
+            );
             let registry = VmRegistry::new(config);
             let harness = registry
                 .store()
@@ -107,7 +200,7 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
                 .and_then(|manager| manager.ensure_console());
             match result {
                 Ok(console) => {
-                    let _ = thread_tx.send(ScanMessage::Started {
+                    result_guard.finish(ScanMessage::Started {
                         console: Box::new(console),
                         branch: None,
                         harness,
@@ -115,13 +208,150 @@ pub(super) fn spawn_attach_vm(config: Config, vm: String, tx: mpsc::Sender<ScanM
                     });
                 }
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                    result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                 }
             }
         });
     if let Err(err) = spawned {
         let _ = tx.send(ScanMessage::StartFailed(format!(
             "could not start the attach thread: {err}"
+        )));
+    }
+}
+
+pub(super) fn spawn_attach_ssh(
+    config: Config,
+    vm: String,
+    project: Option<PathBuf>,
+    request: u64,
+    tx: mpsc::Sender<ScanMessage>,
+) {
+    let thread_tx = tx.clone();
+    let thread_vm = vm.clone();
+    let thread_project = project.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-attach-ssh".into())
+        .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::SshFailed {
+                    vm: thread_vm.clone(),
+                    error: "SSH attach worker stopped unexpectedly before reporting a result"
+                        .into(),
+                    request,
+                },
+                thread_tx.clone(),
+            );
+            let registry = VmRegistry::new(config);
+            let manager = match registry.manager_by_name(&thread_vm) {
+                Ok(manager) => manager,
+                Err(err) => {
+                    result_guard.finish(ScanMessage::SshFailed {
+                        vm: thread_vm.clone(),
+                        error: err.to_string(),
+                        request,
+                    });
+                    return;
+                }
+            };
+            if let Some(warning) = manager.membership_warning() {
+                let _ = thread_tx.send(ScanMessage::VmsChanged {
+                    note: warning,
+                    level: ToastLevel::Warn,
+                });
+            }
+            match manager.ensure_ssh_ready() {
+                Ok(()) => {
+                    result_guard.finish(ScanMessage::SshReady {
+                        vm: thread_vm,
+                        project: thread_project,
+                        request,
+                    });
+                }
+                Err(err) => {
+                    result_guard.finish(ScanMessage::SshFailed {
+                        vm: thread_vm.clone(),
+                        error: format!("{err:#}"),
+                        request,
+                    });
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::SshFailed {
+            vm,
+            error: format!("could not start the SSH attach thread: {err}"),
+            request,
+        });
+    }
+}
+
+/// Restore a snapshot in a worker and report the reattached console back.
+///
+/// `VmManager::restore_snapshot` is async and can take a while; it must never
+/// run on the UI thread.
+pub(super) fn spawn_restore_snapshot(
+    config: Config,
+    snapshot: SnapshotMeta,
+    tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
+) {
+    let guard = JobGuard::new(job, tx.clone());
+    let thread_tx = tx.clone();
+    let snapshot_name = snapshot.name.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-restore-snapshot".into())
+        .spawn(move || {
+            let _guard = guard;
+            let failed = |error: String| {
+                let _ = thread_tx.send(ScanMessage::SnapshotRestoreFailed(error));
+            };
+            let registry = VmRegistry::new(config.clone());
+            let Some(vm_name) = snapshot.vm().map(str::to_string) else {
+                failed(format!("snapshot {} has no VM", snapshot.name));
+                return;
+            };
+            let vm = match registry.store().load(&vm_name) {
+                Ok(vm) => vm,
+                Err(err) => {
+                    failed(format!("{err:#}"));
+                    return;
+                }
+            };
+            let manager = match registry.manager(vm) {
+                Ok(manager) => manager,
+                Err(err) => {
+                    failed(format!("{err:#}"));
+                    return;
+                }
+            };
+            let runtime = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => runtime,
+                Err(err) => {
+                    failed(format!("could not build the restore runtime: {err}"));
+                    return;
+                }
+            };
+            match runtime.block_on(manager.restore_snapshot(&snapshot)) {
+                Ok(()) => match manager.attach_console() {
+                    Ok(console) => {
+                        let _ = thread_tx.send(ScanMessage::SnapshotRestored {
+                            console: Box::new(console),
+                            snapshot: snapshot_name,
+                        });
+                    }
+                    Err(err) => failed(format!(
+                        "snapshot {snapshot_name} restored, but console attach failed: {err}"
+                    )),
+                },
+                Err(err) => failed(format!("{err:#}")),
+            }
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::SnapshotRestoreFailed(format!(
+            "could not start the snapshot restore worker: {err}"
         )));
     }
 }
@@ -136,16 +366,22 @@ pub(super) fn spawn_start_vm(
     let spawned = std::thread::Builder::new()
         .name("hegn-start-vm".into())
         .spawn(move || {
+            let mut result_guard = CompletionGuard::new(
+                ScanMessage::StartFailed(format!(
+                    "VM {vm} start worker stopped unexpectedly before reporting a result"
+                )),
+                thread_tx.clone(),
+            );
             let registry = VmRegistry::new(config.clone());
             let manager = match registry.manager_by_name(&vm) {
                 Ok(manager) => manager,
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                    result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                     return;
                 }
             };
             let harness = manager.vm().harness;
-            let plan = ProvisionPlan::new(harness, &manager.vm().extra_packages).ok();
+            let plan = ProvisionPlan::for_vm(&config, manager.vm()).ok();
             let was_running = manager.is_running();
             let started = if was_running {
                 manager.status().ok()
@@ -153,7 +389,7 @@ pub(super) fn spawn_start_vm(
                 match manager.start() {
                     Ok(report) => Some(report),
                     Err(err) => {
-                        let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                        result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                         return;
                     }
                 }
@@ -180,7 +416,7 @@ pub(super) fn spawn_start_vm(
                             },
                         )
                     });
-                    let _ = thread_tx.send(ScanMessage::Started {
+                    result_guard.finish(ScanMessage::Started {
                         console: Box::new(console),
                         branch,
                         harness,
@@ -188,7 +424,7 @@ pub(super) fn spawn_start_vm(
                     });
                 }
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::StartFailed(err.to_string()));
+                    result_guard.finish(ScanMessage::StartFailed(err.to_string()));
                 }
             }
         });
@@ -199,12 +435,22 @@ pub(super) fn spawn_start_vm(
     }
 }
 
-pub(super) fn spawn_stop_vm(config: Config, vm: String, tx: mpsc::Sender<ScanMessage>) {
-    spawn_lifecycle(config, vm, Lifecycle::Stop, tx);
+pub(super) fn spawn_stop_vm(
+    config: Config,
+    vm: String,
+    tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
+) {
+    spawn_lifecycle(config, vm, Lifecycle::Stop, tx, job);
 }
 
-pub(super) fn spawn_apply_vm(config: Config, vm: String, tx: mpsc::Sender<ScanMessage>) {
-    spawn_lifecycle(config, vm, Lifecycle::Apply, tx);
+pub(super) fn spawn_apply_vm(
+    config: Config,
+    vm: String,
+    tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
+) {
+    spawn_lifecycle(config, vm, Lifecycle::Apply, tx, job);
 }
 
 enum Lifecycle {
@@ -217,17 +463,19 @@ fn spawn_lifecycle(
     vm: String,
     operation: Lifecycle,
     tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-vm-lifecycle".into())
         .spawn(move || {
+            let _guard = guard;
             let registry = VmRegistry::new(config);
             let result = match operation {
                 Lifecycle::Stop => registry.stop(&vm),
                 Lifecycle::Apply => registry.manager_by_name(&vm).and_then(|manager| {
-                    let plan =
-                        ProvisionPlan::new(manager.vm().harness, &manager.vm().extra_packages).ok();
+                    let plan = ProvisionPlan::for_vm(registry.config(), manager.vm()).ok();
                     let report = manager.apply()?;
                     if let (Some(log), Some(plan)) = (report.serial_log.clone(), plan) {
                         spawn_provision_watch(log, plan, thread_tx.clone());
@@ -263,19 +511,33 @@ fn spawn_lifecycle(
     }
 }
 
+pub(super) struct CreateVmRequest {
+    pub name: String,
+    pub harness: Harness,
+    pub vcpus: u8,
+    pub memory_mib: u32,
+    pub profiles: Vec<String>,
+}
+
 pub(super) fn spawn_create_vm(
     config: Config,
-    name: String,
-    harness: Harness,
-    vcpus: u8,
-    memory_mib: u32,
-    packages: Vec<String>,
+    request: CreateVmRequest,
     tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-create-vm".into())
         .spawn(move || {
+            let _guard = guard;
+            let CreateVmRequest {
+                name,
+                harness,
+                vcpus,
+                memory_mib,
+                profiles,
+            } = request;
             let result = (|| -> anyhow::Result<()> {
                 let store = VmStore::new(&config);
                 if store.dir(&name)?.exists() {
@@ -284,19 +546,11 @@ pub(super) fn spawn_create_vm(
                 let mut vm = VmConfig::from_config(&config, &name, Some(harness));
                 vm.vcpus = vcpus;
                 vm.memory_mib = memory_mib;
-                for package in packages {
-                    if !crate::config::safe_package_name(&package) {
-                        anyhow::bail!("invalid package name: {package:?}");
-                    }
-                    if !vm
-                        .extra_packages
-                        .iter()
-                        .any(|existing| existing == &package)
-                    {
-                        vm.extra_packages.push(package);
-                    }
-                }
+                vm.profiles = profiles;
                 vm.validate()?;
+                // Resolve once so an unknown config fails with the available
+                // list before the VM directory is written.
+                crate::agent::profile::ProfileStore::new(&config).resolve(&vm)?;
                 store.save(&vm)?;
                 Ok(())
             })();
@@ -324,11 +578,14 @@ pub(super) fn spawn_assign_project(
     vm: String,
     read_only: bool,
     tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-assign-project".into())
         .spawn(move || {
+            let _guard = guard;
             let result = (|| -> anyhow::Result<bool> {
                 // Prefer the picker name so an imported symlink keeps its
                 // registered name; fall back to the path for outside-root
@@ -373,16 +630,19 @@ pub(super) fn spawn_unassign_project(
     config: Config,
     project: String,
     tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-unassign-project".into())
         .spawn(move || {
+            let _guard = guard;
             let result = unassign_project(&config, &project);
             let (note, level) = match result {
                 Ok(Some(outcome)) if outcome.was_primary => {
                     let next = match &outcome.primary {
-                        Some(next) => format!("; /workspace → {next}"),
+                        Some(next) => format!("; primary → {next}"),
                         None => "; no exported members remain".to_string(),
                     };
                     (
@@ -421,11 +681,14 @@ pub(super) fn spawn_set_primary(
     vm: String,
     project: String,
     tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-vm-primary".into())
         .spawn(move || {
+            let _guard = guard;
             let result = (|| -> anyhow::Result<()> {
                 let store = VmStore::new(&config);
                 let mut config_vm = store.load(&vm)?;
@@ -466,11 +729,14 @@ pub(super) fn spawn_fork_workspace(
     name: String,
     mode: ForkMode,
     tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-fork-workspace".into())
         .spawn(move || {
+            let _guard = guard;
             let result = (|| -> anyhow::Result<String> {
                 let store = VmStore::new(&config);
                 let mut registry = ProjectRegistry::load(&config.state_dir)?;
@@ -503,11 +769,14 @@ pub(super) fn spawn_delete_vm(
     vm: String,
     delete_files: bool,
     tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
 ) {
+    let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-delete-vm".into())
         .spawn(move || {
+            let _guard = guard;
             let result = (|| -> anyhow::Result<String> {
                 let registry = VmRegistry::new(config.clone());
                 let (worktrees, clones) = vm_workspace_entries(&config, &vm)?;
@@ -673,12 +942,15 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         spawn_create_vm(
             config.clone(),
-            "rust".into(),
-            Harness::Shell,
-            2,
-            2048,
-            vec!["git".into()],
+            CreateVmRequest {
+                name: "rust".into(),
+                harness: Harness::Shell,
+                vcpus: 2,
+                memory_mib: 2048,
+                profiles: vec!["rust".into()],
+            },
             tx,
+            None,
         );
         let ScanMessage::VmsChanged { note, level } = rx
             .recv_timeout(Duration::from_secs(2))
@@ -689,17 +961,20 @@ mod tests {
         assert_eq!(level, ToastLevel::Info, "{note}");
         let vm = VmStore::new(&config).load("rust").unwrap();
         assert_eq!(vm.vcpus, 2);
-        assert!(vm.extra_packages.contains(&"git".to_string()));
+        assert_eq!(vm.profiles, vec!["rust".to_string()]);
 
         let (tx, rx) = mpsc::channel();
         spawn_create_vm(
             config,
-            "rust".into(),
-            Harness::Shell,
-            2,
-            2048,
-            Vec::new(),
+            CreateVmRequest {
+                name: "rust".into(),
+                harness: Harness::Shell,
+                vcpus: 2,
+                memory_mib: 2048,
+                profiles: Vec::new(),
+            },
             tx,
+            None,
         );
         let ScanMessage::VmsChanged { level, .. } =
             rx.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -707,6 +982,26 @@ mod tests {
             panic!("expected VmsChanged");
         };
         assert_eq!(level, ToastLevel::Error);
+    }
+
+    #[test]
+    fn restoring_a_snapshot_without_a_vm_reports_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let snapshot = crate::session::snapshot::SnapshotMeta {
+            name: "before-upgrade".into(),
+            vm: None,
+            ..crate::session::snapshot::SnapshotMeta::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        spawn_restore_snapshot(config, snapshot, tx, None);
+        let ScanMessage::SnapshotRestoreFailed(error) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not report a result")
+        else {
+            panic!("expected SnapshotRestoreFailed");
+        };
+        assert!(error.contains("no VM"), "{error}");
     }
 
     #[test]
@@ -731,6 +1026,7 @@ mod tests {
             "rust".into(),
             false,
             tx,
+            None,
         );
         let ScanMessage::ProjectAssigned { vm, note, first } =
             rx.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -751,7 +1047,7 @@ mod tests {
         );
 
         let (tx, rx) = mpsc::channel();
-        spawn_unassign_project(config.clone(), "demo".into(), tx);
+        spawn_unassign_project(config.clone(), "demo".into(), tx, None);
         let ScanMessage::VmsChanged { level, note } =
             rx.recv_timeout(Duration::from_secs(2)).unwrap()
         else {
@@ -826,6 +1122,7 @@ mod tests {
             "full".into(),
             false,
             tx,
+            None,
         );
         let ScanMessage::VmsChanged { level, note } =
             rx.recv_timeout(Duration::from_secs(2)).unwrap()
@@ -858,7 +1155,7 @@ mod tests {
     }
 
     #[test]
-    fn detaching_the_primary_hands_workspace_to_the_next_exported_member() {
+    fn detaching_the_primary_hands_primary_to_the_next_exported_member() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         save_vm(&config, "rust", Some("alpha"));
@@ -869,7 +1166,7 @@ mod tests {
         }
 
         let (tx, rx) = mpsc::channel();
-        spawn_unassign_project(config.clone(), "alpha".into(), tx);
+        spawn_unassign_project(config.clone(), "alpha".into(), tx, None);
         let ScanMessage::VmsChanged { level, note } =
             rx.recv_timeout(Duration::from_secs(2)).unwrap()
         else {
@@ -905,7 +1202,7 @@ mod tests {
         register(&config, "alpha", &path, Some("rust"));
 
         let (tx, rx) = mpsc::channel();
-        spawn_unassign_project(config.clone(), "alpha".into(), tx);
+        spawn_unassign_project(config.clone(), "alpha".into(), tx, None);
         let ScanMessage::VmsChanged { level, note } =
             rx.recv_timeout(Duration::from_secs(2)).unwrap()
         else {
@@ -947,7 +1244,7 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = mpsc::channel();
-        spawn_unassign_project(config.clone(), "experiment".into(), tx);
+        spawn_unassign_project(config.clone(), "experiment".into(), tx, None);
         let ScanMessage::VmsChanged { level, note } =
             rx.recv_timeout(Duration::from_secs(2)).unwrap()
         else {
@@ -978,7 +1275,7 @@ mod tests {
             .unwrap();
 
         let (tx, rx) = mpsc::channel();
-        spawn_delete_vm(config.clone(), "demo".into(), true, tx);
+        spawn_delete_vm(config.clone(), "demo".into(), true, tx, None);
         let ScanMessage::VmsChanged { level, note } =
             rx.recv_timeout(Duration::from_secs(3)).unwrap()
         else {
@@ -994,6 +1291,51 @@ mod tests {
                 .unwrap()
                 .vm
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn job_guard_reports_the_job_id_when_a_worker_unwinds() {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard = JobGuard::new(Some(7), tx);
+            panic!("simulated worker panic");
+        });
+        assert!(worker.join().is_err());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(ScanMessage::JobFinished(7))
+        ));
+    }
+
+    #[test]
+    fn completion_guard_reports_a_fallback_when_a_worker_unwinds() {
+        let (tx, rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _guard =
+                CompletionGuard::new(ScanMessage::CloneFailed("clone worker panicked".into()), tx);
+            panic!("simulated worker panic");
+        });
+        assert!(worker.join().is_err());
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(2)),
+            Ok(ScanMessage::CloneFailed(message)) if message == "clone worker panicked"
+        ));
+    }
+
+    #[test]
+    fn completion_guard_sends_only_the_real_result() {
+        let (tx, rx) = mpsc::channel();
+        let mut guard = CompletionGuard::new(ScanMessage::CloneFailed("fallback".into()), tx);
+        guard.finish(ScanMessage::CloneFailed("real failure".into()));
+        drop(guard);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ScanMessage::CloneFailed(message)) if message == "real failure"
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "the fallback must not follow a reported result"
         );
     }
 }

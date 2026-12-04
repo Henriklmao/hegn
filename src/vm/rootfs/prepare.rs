@@ -29,16 +29,15 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     if vm.rootfs_image.is_some() {
         bail!("VM rootfs_image {} does not exist", dest.display());
     }
-    if !crate::vm::images::is_regular_file(&config.rootfs_image) {
-        bail!("base rootfs {} is missing", config.rootfs_image.display());
-    }
+    let source_path = canonical_rootfs_image(&config.rootfs_image)?;
     crate::shared::fs::create_private_dir(dest.parent().unwrap_or(&dest))?;
     let tmp = dest.with_file_name(format!(".rootfs.part-{}", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let result = (|| -> Result<()> {
         let mut source = fs::OpenOptions::new()
             .read(true)
-            .open(&config.rootfs_image)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&source_path)
             .with_context(|| format!("failed to open {}", config.rootfs_image.display()))?;
         let mut target = fs::OpenOptions::new()
             .create_new(true)
@@ -47,14 +46,15 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
             .with_context(|| format!("failed to create {}", tmp.display()))?;
-        // FICLONE is supported by btrfs/XFS/overlayfs. Fall back to a full
-        // copy on filesystems without reflink support.
+        // FICLONE is supported by btrfs/XFS/overlayfs. Fall back to a
+        // sparse-aware copy on filesystems without reflink support so multi-GiB
+        // sparse raw images do not materialize gigabytes of zero blocks.
         use std::os::unix::io::AsRawFd;
-        const FICLONE: libc::c_ulong = 0x4004_9409;
+        const FICLONE: libc::Ioctl = 0x4004_9409 as libc::Ioctl;
         let cloned = unsafe { libc::ioctl(target.as_raw_fd(), FICLONE, source.as_raw_fd()) } == 0;
         if !cloned {
             target.set_len(0)?;
-            std::io::copy(&mut source, &mut target)?;
+            copy_sparse(&mut source, &mut target)?;
         }
         target.sync_all()?;
         fs::rename(&tmp, &dest).with_context(|| format!("failed to install {}", dest.display()))?;
@@ -68,20 +68,94 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     Ok(dest)
 }
 
+/// Resolve the configured base image to a canonical regular file.
+///
+/// The configured path may be a symlink to a versioned image, but the target
+/// must be a regular file. Callers open the returned path with `O_NOFOLLOW`,
+/// so the final component cannot be swapped for a symlink after validation.
+/// Errors name the configured path, not the resolved target.
+fn canonical_rootfs_image(configured: &Path) -> Result<PathBuf> {
+    let canonical = configured
+        .canonicalize()
+        .with_context(|| format!("base rootfs {} is missing", configured.display()))?;
+    if !crate::vm::images::is_regular_file(&canonical) {
+        bail!("base rootfs {} is not a regular file", configured.display());
+    }
+    Ok(canonical)
+}
+
+/// Copy `source` to `target`, preserving sparse holes via `SEEK_DATA`/`SEEK_HOLE`
+/// when supported by the filesystem.
+fn copy_sparse(source: &mut fs::File, target: &mut fs::File) -> Result<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    use std::os::unix::io::AsRawFd;
+
+    let total_len = source.metadata()?.len();
+    target.set_len(total_len)?;
+    if total_len == 0 {
+        return Ok(());
+    }
+
+    let src_fd = source.as_raw_fd();
+    let mut offset: u64 = 0;
+    let mut buf = vec![0u8; 256 * 1024];
+    while offset < total_len {
+        let data_start = unsafe { libc::lseek(src_fd, offset as libc::off_t, libc::SEEK_DATA) };
+        if data_start < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENXIO) {
+                // Rest of the file is a trailing sparse hole; `set_len` already sized it.
+                return Ok(());
+            }
+            // Filesystem does not support SEEK_DATA: fall back to a regular buffered copy.
+            source.seek(SeekFrom::Start(0))?;
+            target.seek(SeekFrom::Start(0))?;
+            std::io::copy(source, target)?;
+            return Ok(());
+        }
+        let data_start = data_start as u64;
+        let hole_start = unsafe { libc::lseek(src_fd, data_start as libc::off_t, libc::SEEK_HOLE) };
+        let data_end = if hole_start < 0 {
+            total_len
+        } else {
+            (hole_start as u64).min(total_len)
+        };
+        source.seek(SeekFrom::Start(data_start))?;
+        target.seek(SeekFrom::Start(data_start))?;
+        let mut remaining = data_end.saturating_sub(data_start);
+        while remaining > 0 {
+            let to_read = (remaining as usize).min(buf.len());
+            let read = source.read(&mut buf[..to_read])?;
+            if read == 0 {
+                break;
+            }
+            target.write_all(&buf[..read])?;
+            remaining -= read as u64;
+        }
+        offset = data_end;
+    }
+    Ok(())
+}
+
 /// Grow the guest disk before the first boot. Cloud-init installs the harness
 /// inside the guest, so the upstream 2.2 GiB image is too small.
 fn grow_rootfs(config: &Config, path: &Path) -> Result<()> {
     if !config.cloud_init {
         return Ok(());
     }
-    crate::vm::rootfs::grow_to_minimum(path, config.rootfs_format, config.max_rootfs_bytes())
-        .with_context(|| {
-            format!(
-                "failed to grow the VM rootfs {} (the first boot needs room for the harness \
-                 preset)",
-                path.display()
-            )
-        })?;
+    crate::vm::rootfs::grow_to_minimum_with_qemu_img(
+        path,
+        config.rootfs_format,
+        config.max_rootfs_bytes(),
+        config.resolved_qemu_img().as_deref(),
+    )
+    .with_context(|| {
+        format!(
+            "failed to grow the VM rootfs {} (the first boot needs room for the harness \
+             preset)",
+            path.display()
+        )
+    })?;
     Ok(())
 }
 
@@ -147,6 +221,47 @@ mod tests {
 
         let err = prepare_rootfs(&cfg, &vm("demo")).unwrap_err().to_string();
         assert!(err.contains("base rootfs"), "{err}");
+        assert!(!vm("demo").rootfs_path(&cfg).exists());
+    }
+
+    #[test]
+    fn prepare_rootfs_follows_a_symlinked_base_image() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.cloud_init = false;
+        let real = dir.path().join("base-v1.qcow2");
+        fs::write(&real, b"base-bytes").unwrap();
+        let link = dir.path().join("base.qcow2");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        cfg.rootfs_image = link.clone();
+
+        let rootfs = prepare_rootfs(&cfg, &vm("demo")).unwrap();
+        assert!(rootfs.starts_with(cfg.vms_dir.join("demo")));
+        assert_eq!(fs::read(&rootfs).unwrap(), b"base-bytes");
+        assert_eq!(fs::read(&real).unwrap(), b"base-bytes");
+    }
+
+    #[test]
+    fn prepare_rootfs_rejects_dangling_and_directory_base_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.cloud_init = false;
+
+        let dangling = dir.path().join("dangling.qcow2");
+        std::os::unix::fs::symlink(dir.path().join("missing.qcow2"), &dangling).unwrap();
+        cfg.rootfs_image = dangling;
+        let err = prepare_rootfs(&cfg, &vm("demo")).unwrap_err().to_string();
+        assert!(err.contains("base rootfs"), "{err}");
+        assert!(err.contains("dangling.qcow2"), "{err}");
+
+        let target = dir.path().join("images");
+        fs::create_dir(&target).unwrap();
+        let directory_link = dir.path().join("directory.qcow2");
+        std::os::unix::fs::symlink(&target, &directory_link).unwrap();
+        cfg.rootfs_image = directory_link;
+        let err = prepare_rootfs(&cfg, &vm("demo")).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        assert!(err.contains("directory.qcow2"), "{err}");
         assert!(!vm("demo").rootfs_path(&cfg).exists());
     }
 

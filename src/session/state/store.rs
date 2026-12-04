@@ -58,27 +58,30 @@ impl StateStore {
     }
 
     pub fn save(&self) -> Result<()> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            crate::shared::fs::create_private_dir(parent)
                 .with_context(|| format!("failed to create {}", parent.display()))?;
         }
         let raw = serde_json::to_string_pretty(&self.state)?;
-        let tmp = self.path.with_extension("json.tmp");
-        // A stale temp entry may be a symlink planted by an attacker; removing
-        // the directory entry itself is safe and lets the O_NOFOLLOW write below
-        // create a fresh private regular file instead of following it.
-        match fs::remove_file(&tmp) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to remove stale {}", tmp.display()));
-            }
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = self
+            .path
+            .with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+        if let Err(err) = crate::shared::fs::write_private(&tmp, raw.as_bytes())
+            .with_context(|| format!("failed to write {}", tmp.display()))
+            .and_then(|()| {
+                fs::rename(&tmp, &self.path)
+                    .with_context(|| format!("failed to replace {}", self.path.display()))
+            })
+        {
+            let _ = fs::remove_file(&tmp);
+            return Err(err);
         }
-        crate::shared::fs::write_private(&tmp, raw.as_bytes())
-            .with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &self.path)
-            .with_context(|| format!("failed to replace {}", self.path.display()))?;
         Ok(())
     }
 }

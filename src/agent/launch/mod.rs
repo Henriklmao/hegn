@@ -19,4 +19,7 @@ mod integration;
 
 pub use command::{LaunchSpec, resolve};
 pub use config::{HARNESS, LaunchCommand, LaunchConfig, SHELL};
-pub use integration::{Integration, LaunchAction, action, attach_shell_command, spawn_herdr};
+pub use integration::{
+    Integration, LaunchAction, action, attach_shell_command, herdr_available, spawn_herdr_tab,
+    tab_label,
+};

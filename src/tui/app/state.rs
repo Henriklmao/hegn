@@ -2,6 +2,7 @@
 //! periodic poll.
 
 use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::config::Config;
@@ -18,6 +19,13 @@ use crate::vm::registry::VmSummary;
 use super::util::clamp_index;
 use super::*;
 
+fn load_vm_profiles(config: &Config) -> HashMap<String, Vec<String>> {
+    crate::vm::config::VmStore::new(config)
+        .list()
+        .map(|vms| vms.into_iter().map(|vm| (vm.name, vm.profiles)).collect())
+        .unwrap_or_default()
+}
+
 impl App {
     pub fn new(config: Config) -> Self {
         let store = StateStore::load(config.state_dir.join("state.json"));
@@ -30,9 +38,11 @@ impl App {
         let project_entries = ProjectRegistry::load(&config.state_dir)
             .map(|registry| registry.entries().to_vec())
             .unwrap_or_default();
+        let assets_ready = config.vm_assets_ready();
+        let vm_profiles = load_vm_profiles(&config);
         let vm = VmStatus::from_config(&config);
         let security_engine = SecurityEngine::new(config.security);
-        Self {
+        let mut app = Self {
             config,
             store,
             projects: Vec::new(),
@@ -44,7 +54,7 @@ impl App {
             screen: Screen::Dashboard,
             open_project: None,
             vm_open: None,
-            project_view: ProjectView::Compact,
+            project_view: ProjectView::Split,
             terminal_focus: false,
             section_hits: Vec::new(),
             vm_section_hits: Vec::new(),
@@ -65,6 +75,9 @@ impl App {
             vms,
             vm_visible: Vec::new(),
             vm_selected: 0,
+            dashboard_vm_selected: 0,
+            dashboard_vm_rows: Vec::new(),
+            dashboard_panes: Vec::new(),
             vm_project: None,
             vm_rows: Vec::new(),
             vm_members: Vec::new(),
@@ -82,12 +95,17 @@ impl App {
             download: None,
             provision: None,
             pending_launch: None,
+            pending_attach: None,
+            ssh_attach_in_flight: None,
+            ssh_attach_sequence: 0,
             provision_running: false,
             provision_ready_seen: false,
             footer_hits: Vec::new(),
             config_rows: Vec::new(),
             config_steppers: Vec::new(),
             config_tabs: Vec::new(),
+            modal_fields: Vec::new(),
+            modal_rows: Vec::new(),
             config_hover: None,
             hovered: None,
             modal_scroll: None,
@@ -95,12 +113,27 @@ impl App {
             scroll_dragging: false,
             should_quit: false,
             loading: true,
+            loading_since: Some(Instant::now()),
             session_closed_reported: false,
             viewport: (120, 40),
             tick: 0,
             security_engine,
+            pending_clone: None,
+            clone_modal: None,
+            clone_started: None,
+            busy_jobs: Vec::new(),
+            busy_sequence: 0,
+            guest_paths: HashMap::new(),
+            vm_profiles,
+            assets_ready,
+            project_entry_index: HashMap::new(),
+            project_alias_index: HashMap::new(),
+            zoxide_cache: None,
             last_click: None,
-        }
+        };
+        app.rebuild_project_entry_index();
+        app.refresh_guest_paths();
+        app
     }
 
     /// Install a fresh project list (usually from the background scanner).
@@ -113,6 +146,7 @@ impl App {
         let previous = self.selected_project().map(|p| p.path.clone());
         self.projects = projects;
         self.loading = false;
+        self.loading_since = None;
         self.refresh_project_entries();
         self.merge_registry_projects();
         self.refresh_filter();
@@ -125,6 +159,7 @@ impl App {
         {
             self.selected = index;
         }
+        self.refresh_guest_paths();
     }
 
     pub fn add_project(&mut self, project: Project) {
@@ -142,6 +177,7 @@ impl App {
         self.projects
             .sort_by_key(|project| project.name.to_lowercase());
         self.loading = false;
+        self.loading_since = None;
         self.query.clear();
         self.refresh_project_entries();
         self.merge_registry_projects();
@@ -153,6 +189,7 @@ impl App {
         {
             self.selected = index;
         }
+        self.refresh_guest_paths();
     }
 
     /// Reload the private project registry (assignment and membership).
@@ -160,6 +197,51 @@ impl App {
         self.project_entries = ProjectRegistry::load(&self.config.state_dir)
             .map(|registry| registry.entries().to_vec())
             .unwrap_or_default();
+        self.rebuild_project_entry_index();
+    }
+
+    pub(super) fn rebuild_project_entry_index(&mut self) {
+        let mut index = HashMap::with_capacity(self.project_entries.len() * 2);
+        for (i, entry) in self.project_entries.iter().enumerate() {
+            index.entry(entry.path.clone()).or_insert(i);
+            if let Ok(canonical) = entry.path.canonicalize() {
+                index.entry(canonical).or_insert(i);
+            }
+        }
+        // Also map raw picker paths (e.g. import symlinks) to their canonical entry
+        // so rendering `self.projects` hits O(1) without calling `canonicalize()`.
+        for project in &self.projects {
+            if !index.contains_key(&project.path)
+                && let Ok(canonical) = project.path.canonicalize()
+                && let Some(&entry_idx) = index.get(&canonical)
+            {
+                index.insert(project.path.clone(), entry_idx);
+            }
+        }
+        self.project_entry_index = index;
+    }
+
+    pub(super) fn rebuild_project_alias_index(&mut self) {
+        let mut index = HashMap::with_capacity(self.projects.len() * 2);
+        for (i, project) in self.projects.iter().enumerate() {
+            index.entry(project.path.clone()).or_insert(i);
+            if let Ok(canonical) = project.path.canonicalize() {
+                index.entry(canonical).or_insert(i);
+            }
+        }
+        self.project_alias_index = index;
+    }
+
+    /// Whether `path` is still the key an index maps to `idx`.
+    ///
+    /// The indexes are built from the exact entry path plus its canonical and
+    /// picker-alias keys, all pointing at the same entry. A hit is therefore
+    /// only trustworthy while the entry stored at `idx` still owns its own
+    /// path key: after the list was mutated without a rebuild, the old slot
+    /// holds a different entry and this check fails. Keeping the check in the
+    /// index avoids re-canonicalizing every alias lookup on the render path.
+    fn index_slot_is_current(index: &HashMap<PathBuf, usize>, path: &Path, idx: usize) -> bool {
+        index.get(path) == Some(&idx)
     }
 
     /// Merge registry-only External projects that discovery cannot see.
@@ -174,6 +256,11 @@ impl App {
             .projects_root
             .canonicalize()
             .unwrap_or_else(|_| self.config.projects_root.clone());
+        let mut known_canonical: std::collections::HashSet<PathBuf> = self
+            .projects
+            .iter()
+            .map(|p| p.path.canonicalize().unwrap_or_else(|_| p.path.clone()))
+            .collect();
         for entry in self.project_entries.clone() {
             if entry.kind != ProjectKind::External || entry.hidden {
                 continue;
@@ -183,11 +270,7 @@ impl App {
             if canonical.starts_with(&root) {
                 continue;
             }
-            if self
-                .projects
-                .iter()
-                .any(|project| crate::vm::same_project(&project.path, &canonical))
-            {
+            if !known_canonical.insert(canonical.clone()) {
                 continue;
             }
             let mut project = Project::load(canonical.clone());
@@ -195,18 +278,80 @@ impl App {
             project.last_opened = opened.get(&canonical).copied();
             self.projects.push(project);
         }
+        self.rebuild_project_alias_index();
+        self.rebuild_project_entry_index();
     }
 
     /// Registry entry for a project path, tolerating a symlinked projects root.
     pub fn project_entry(&self, path: &std::path::Path) -> Option<&ProjectEntry> {
-        self.project_entries
+        if let Some(&idx) = self.project_entry_index.get(path)
+            && let Some(entry) = self.project_entries.get(idx)
+            && (entry.path == path
+                || Self::index_slot_is_current(&self.project_entry_index, &entry.path, idx))
+        {
+            return Some(entry);
+        }
+        if let Some(entry) = self.project_entries.iter().find(|entry| entry.path == path) {
+            return Some(entry);
+        }
+        // If `project_entries` was mutated directly (e.g. in tests) without
+        // rebuilding the index, fall back to `same_project`.
+        let index_stale = self
+            .project_entries
             .iter()
-            .find(|entry| entry.path == path)
-            .or_else(|| {
-                self.project_entries
-                    .iter()
-                    .find(|entry| crate::vm::same_project(&entry.path, path))
-            })
+            .any(|entry| !self.project_entry_index.contains_key(&entry.path));
+        if index_stale {
+            return self
+                .project_entries
+                .iter()
+                .find(|entry| crate::vm::same_project(&entry.path, path));
+        }
+        if !self.project_alias_index.contains_key(path)
+            && let Ok(canonical) = path.canonicalize()
+            && let Some(&idx) = self.project_entry_index.get(&canonical)
+            && let Some(entry) = self.project_entries.get(idx)
+            && Self::index_slot_is_current(&self.project_entry_index, &entry.path, idx)
+        {
+            return Some(entry);
+        }
+        None
+    }
+
+    /// Picker name of the project that aliases `path`, when one exists.
+    ///
+    /// Registry entries keep the canonical name while the picker may list the
+    /// same directory under a differently named symlink; use this for display
+    /// only and keep the registry entry for assignment and security decisions.
+    pub fn project_alias(&self, path: &std::path::Path) -> Option<&str> {
+        if let Some(&idx) = self.project_alias_index.get(path)
+            && let Some(project) = self.projects.get(idx)
+            && (project.path == path
+                || Self::index_slot_is_current(&self.project_alias_index, &project.path, idx))
+        {
+            return Some(project.name.as_str());
+        }
+        if let Some(project) = self.projects.iter().find(|project| project.path == path) {
+            return Some(project.name.as_str());
+        }
+        let index_stale = self
+            .projects
+            .iter()
+            .any(|project| !self.project_alias_index.contains_key(&project.path));
+        if index_stale {
+            return self
+                .projects
+                .iter()
+                .find(|project| crate::vm::same_project(&project.path, path))
+                .map(|project| project.name.as_str());
+        }
+        if let Ok(canonical) = path.canonicalize()
+            && let Some(&idx) = self.project_alias_index.get(&canonical)
+            && let Some(project) = self.projects.get(idx)
+            && Self::index_slot_is_current(&self.project_alias_index, &project.path, idx)
+        {
+            return Some(project.name.as_str());
+        }
+        None
     }
 
     /// Name of the VM a project is assigned to.
@@ -233,52 +378,76 @@ impl App {
         self.project_vm_name(&project).map(str::to_string)
     }
 
-    pub fn active_vm_summary(&self) -> Option<&VmSummary> {
-        self.active_vm_name()
-            .and_then(|name| self.vms.iter().find(|summary| summary.name == name))
-            .or_else(|| self.selected_vm())
-            .or_else(|| self.vms.first())
-    }
-
-    /// VM badge shown next to a dashboard project row.
-    pub fn project_vm_badge(&self, path: &std::path::Path) -> String {
-        match self.project_vm_name(path) {
-            Some(name) => {
-                let members = self
-                    .vms
-                    .iter()
-                    .find(|summary| summary.name == name)
-                    .map(|summary| summary.members)
-                    .unwrap_or(0);
-                if members > 1 {
-                    format!("⬢ {name} · {members}p")
-                } else {
-                    format!("⬢ {name}")
-                }
-            }
-            None => "unassigned".to_string(),
-        }
-    }
-
-    /// Guest paths of every exported member of a VM.
+    /// The one VM the UI may act on without asking, if any.
     ///
-    /// Uses the boot plan when the registry is valid; otherwise falls back to
-    /// the deterministic `<guest_projects_base>/<slug>` mapping so the TUI can
-    /// still show a path for a broken membership.
-    pub fn vm_guest_paths(&self, vm: &str) -> HashMap<String, String> {
+    /// Only an explicitly attached console or the VM screen's open VM is
+    /// unambiguous. The dashboard's filtered VM list and the first entry are
+    /// not: using them let delete/config/launch act on an arbitrary VM.
+    pub fn active_vm_summary(&self) -> Option<&VmSummary> {
+        let name = if let Some(vm) = &self.attached_vm {
+            Some(vm.as_str())
+        } else if self.screen == Screen::Vm {
+            self.vm_open.as_deref()
+        } else {
+            None
+        }?;
+        self.vms.iter().find(|summary| summary.name == name)
+    }
+
+    /// Recompute the cached guest mount paths for the VMs this session knows.
+    ///
+    /// [`crate::vm::manager::BootPlan::build`] reads the VM config and the
+    /// membership manifest. Keeping it here means neither `draw()` nor effect
+    /// dispatch ever builds a boot plan; callers refresh after VM start/stop,
+    /// assignment/detach and membership changes, and once a screen opens.
+    pub fn refresh_guest_paths(&mut self) {
+        let mut names = BTreeSet::new();
+        if let Some(vm) = &self.attached_vm {
+            names.insert(vm.clone());
+        }
+        if let Some(vm) = self.session.as_ref().map(|session| session.vm_name()) {
+            names.insert(vm.to_string());
+        }
+        if let Some(vm) = &self.vm_open {
+            names.insert(vm.clone());
+        }
+        if let Some(vm) = self.active_vm_name() {
+            names.insert(vm);
+        }
+        for vm in &self.vms {
+            names.insert(vm.name.clone());
+        }
+        for entry in &self.project_entries {
+            if let Some(vm) = &entry.vm {
+                names.insert(vm.clone());
+            }
+        }
         let store = crate::vm::config::VmStore::new(&self.config);
         let Ok(registry) = ProjectRegistry::load(&self.config.state_dir) else {
-            return HashMap::new();
+            self.guest_paths.clear();
+            return;
         };
+        let mut cache = HashMap::with_capacity(names.len());
+        for name in names {
+            let paths = self.resolve_vm_guest_paths(&store, &registry, &name);
+            cache.insert(name, paths);
+        }
+        self.guest_paths = cache;
+    }
+
+    /// Resolve the guest paths of one VM from disk. Only cache refreshes call
+    /// this; the renderer and effect dispatcher read [`App::guest_paths`].
+    fn resolve_vm_guest_paths(
+        &self,
+        store: &crate::vm::config::VmStore,
+        registry: &ProjectRegistry,
+        vm: &str,
+    ) -> HashMap<String, String> {
         if let Ok(config) = store.load(vm) {
             let paths = VmPaths::from_vm(&self.config, &config);
-            if let Ok(plan) = crate::vm::manager::BootPlan::build(
-                &self.config,
-                &config,
-                &store,
-                &registry,
-                &paths,
-            ) {
+            if let Ok(plan) =
+                crate::vm::manager::BootPlan::build(&self.config, &config, store, registry, &paths)
+            {
                 return plan
                     .members
                     .into_iter()
@@ -302,11 +471,38 @@ impl App {
             .collect()
     }
 
+    /// Guest paths of every exported member of a VM, from the cache.
+    pub fn vm_guest_paths(&self, vm: &str) -> HashMap<String, String> {
+        self.guest_paths.get(vm).cloned().unwrap_or_default()
+    }
+
     /// Guest path of one project, when it is an exported member.
+    ///
+    /// Cache-only: this is called from `draw()`, so it must never touch disk.
     pub fn project_guest_path(&self, path: &std::path::Path) -> Option<String> {
         let entry = self.project_entry(path)?;
         let vm = entry.vm.as_deref()?;
-        self.vm_guest_paths(vm).remove(&entry.name)
+        self.guest_paths.get(vm)?.get(&entry.name).cloned()
+    }
+
+    /// VM badge shown next to a dashboard project row.
+    pub fn project_vm_badge(&self, path: &std::path::Path) -> String {
+        match self.project_vm_name(path) {
+            Some(name) => {
+                let members = self
+                    .vms
+                    .iter()
+                    .find(|summary| summary.name == name)
+                    .map(|summary| summary.members)
+                    .unwrap_or(0);
+                if members > 1 {
+                    format!("⬢ {name} · {members}p")
+                } else {
+                    format!("⬢ {name}")
+                }
+            }
+            None => "unassigned".to_string(),
+        }
     }
 
     /// Newest snapshot owned by `vm`.
@@ -326,34 +522,71 @@ impl App {
             self.toast(format!("unknown VM {name}"), ToastLevel::Warn);
             return Vec::new();
         }
+        let preferred = self.active_project().map(|project| project.path.clone());
         self.vm_open = Some(name);
         self.screen = Screen::Vm;
         self.focus = Focus::Projects;
         self.terminal_focus = false;
         self.refresh_vm_members();
+        if let Some(path) = preferred {
+            self.select_vm_member(&path);
+        }
         self.refresh_vm_snapshots();
+        self.refresh_guest_paths();
         Vec::new()
     }
 
-    /// Load the member list of [`App::vm_open`].
+    /// Load the member list of the open VM or the active project's VM.
+    ///
+    /// The project screen does not set [`App::vm_open`], so using it alone
+    /// cleared the member list on every poll and made a multi-member VM look
+    /// like it had no siblings.
     pub fn refresh_vm_members(&mut self) {
-        let Some(vm) = self.vm_open.clone() else {
-            self.vm_members.clear();
-            self.vm_member_selected = 0;
+        let Some(vm) = self.vm_open.clone().or_else(|| self.active_vm_name()) else {
+            self.clear_vm_members();
             return;
         };
+        self.refresh_vm_members_for(&vm);
+    }
+
+    /// Load the member list of `vm` without opening its screen.
+    pub(super) fn refresh_vm_members_for(&mut self, vm: &str) {
+        let previous = self
+            .vm_members
+            .get(self.vm_member_selected)
+            .map(|member| member.path.clone());
         self.vm_members = ProjectRegistry::load(&self.config.state_dir)
             .map(|registry| {
                 registry
-                    .members(&vm)
+                    .members(vm)
                     .into_iter()
                     .cloned()
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
+        if let Some(path) = previous {
+            self.select_vm_member(&path);
+        }
         if self.vm_member_selected >= self.vm_members.len() {
             self.vm_member_selected = self.vm_members.len().saturating_sub(1);
         }
+    }
+
+    /// Select the member row whose project path matches `path`.
+    pub(super) fn select_vm_member(&mut self, path: &Path) {
+        if let Some(index) = self
+            .vm_members
+            .iter()
+            .position(|member| crate::vm::same_project(&member.path, path))
+        {
+            self.vm_member_selected = index;
+        }
+    }
+
+    /// Drop a member list whose project is not assigned to a VM.
+    pub(super) fn clear_vm_members(&mut self) {
+        self.vm_members.clear();
+        self.vm_member_selected = 0;
     }
 
     /// Rebuild the VM-scoped snapshot list.
@@ -413,10 +646,18 @@ impl App {
     }
 
     /// Project shown on the project screen, frozen when it was entered.
+    ///
+    /// The picker (symlink alias) and the registry (canonical path) may name
+    /// the same directory differently, so every stage compares paths through
+    /// [`crate::vm::same_project`].
     pub fn active_project(&self) -> Option<&Project> {
         match &self.open_project {
             Some(path) => {
-                if let Some(project) = self.projects.iter().find(|project| &project.path == path) {
+                if let Some(project) = self
+                    .projects
+                    .iter()
+                    .find(|project| crate::vm::same_project(&project.path, path))
+                {
                     return Some(project);
                 }
                 // Clone consoles record their private workspace as the session
@@ -437,7 +678,7 @@ impl App {
                     })?;
                 self.projects
                     .iter()
-                    .find(|project| project.path == project_path)
+                    .find(|project| crate::vm::same_project(&project.path, &project_path))
             }
             None => self.selected_project(),
         }
@@ -447,6 +688,20 @@ impl App {
         self.vm_visible
             .get(self.vm_selected)
             .and_then(|&index| self.vms.get(index))
+    }
+
+    /// VM selected in the dashboard's all-VM pane.
+    pub fn selected_dashboard_vm(&self) -> Option<&VmSummary> {
+        self.vms.get(self.dashboard_vm_selected)
+    }
+
+    /// Keep the dashboard VM selection inside the list after a refresh.
+    pub fn clamp_dashboard_vm_selection(&mut self) {
+        if self.vms.is_empty() {
+            self.dashboard_vm_selected = 0;
+        } else if self.dashboard_vm_selected >= self.vms.len() {
+            self.dashboard_vm_selected = self.vms.len() - 1;
+        }
     }
 
     /// Rebuild the VM list so it only contains the VM of the project selected
@@ -470,7 +725,19 @@ impl App {
         let vm = project
             .as_deref()
             .and_then(|project| self.project_vm_name(project))
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| {
+                // The registry may not have loaded yet (for example right after
+                // a scan). A VM whose summary names this exact project is still
+                // an unambiguous match; never pick the first VM instead.
+                let project = project.as_deref()?;
+                let mut matches = self
+                    .vms
+                    .iter()
+                    .filter(|summary| crate::vm::same_project(&summary.project, project));
+                let first = matches.next()?;
+                matches.next().is_none().then(|| first.name.clone())
+            });
         self.vm_visible = match vm {
             Some(vm) => self
                 .vms
@@ -504,6 +771,8 @@ impl App {
         if let Ok(vms) = registry.summaries() {
             self.vms = vms;
         }
+        self.vm_profiles = load_vm_profiles(&self.config);
+        self.assets_ready = self.config.vm_assets_ready();
         self.refresh_project_entries();
         self.merge_registry_projects();
         self.refresh_filter();
@@ -516,6 +785,7 @@ impl App {
             self.selected = index;
         }
         self.refresh_vm_filter_named(selected);
+        self.clamp_dashboard_vm_selection();
         self.refresh_vm_members();
         self.refresh_project_snapshots();
         self.refresh_vm_snapshots();
@@ -543,7 +813,12 @@ impl App {
 
     pub fn focus_next(&mut self) {
         if self.screen == Screen::Dashboard {
-            self.focus = Focus::Projects;
+            self.focus = match self.focus {
+                Focus::Projects => Focus::Vms,
+                Focus::Vms => Focus::Details,
+                Focus::Details => Focus::Preview,
+                _ => Focus::Projects,
+            };
             return;
         }
         if self.screen == Screen::Vm {
@@ -551,8 +826,7 @@ impl App {
                 Focus::Projects => Focus::Snapshots,
                 Focus::Snapshots => Focus::Tools,
                 Focus::Tools => Focus::Health,
-                Focus::Health => Focus::Projects,
-                Focus::Vm | Focus::Git => Focus::Projects,
+                _ => Focus::Projects,
             };
             return;
         }
@@ -560,11 +834,36 @@ impl App {
             Focus::Projects | Focus::Vm => Focus::Snapshots,
             Focus::Snapshots => Focus::Health,
             Focus::Health => Focus::Git,
-            Focus::Git | Focus::Tools => Focus::Vm,
+            _ => Focus::Vm,
         };
-        if self.project_view == ProjectView::Section {
-            self.project_section();
+    }
+
+    /// Move focus one pane/section backwards, mirroring [`Self::focus_next`].
+    pub fn focus_prev(&mut self) {
+        if self.screen == Screen::Dashboard {
+            self.focus = match self.focus {
+                Focus::Projects => Focus::Preview,
+                Focus::Vms => Focus::Projects,
+                Focus::Details => Focus::Vms,
+                _ => Focus::Details,
+            };
+            return;
         }
+        if self.screen == Screen::Vm {
+            self.focus = match self.focus {
+                Focus::Projects => Focus::Health,
+                Focus::Snapshots => Focus::Projects,
+                Focus::Tools => Focus::Snapshots,
+                _ => Focus::Tools,
+            };
+            return;
+        }
+        self.focus = match self.focus {
+            Focus::Snapshots => Focus::Vm,
+            Focus::Health => Focus::Snapshots,
+            Focus::Git => Focus::Health,
+            _ => Focus::Git,
+        };
     }
 
     pub fn select_next(&mut self, delta: isize) {
@@ -585,7 +884,14 @@ impl App {
                 self.selected = clamp_index(self.selected, delta, max);
                 self.refresh_vm_filter();
             }
-            Focus::Vm | Focus::Tools => {}
+            Focus::Vms => {
+                if self.screen == Screen::Dashboard && !self.vms.is_empty() {
+                    let max = self.vms.len() - 1;
+                    self.dashboard_vm_selected =
+                        clamp_index(self.dashboard_vm_selected, delta, max);
+                }
+            }
+            Focus::Vm | Focus::Tools | Focus::Details | Focus::Preview => {}
             Focus::Snapshots => {
                 let (selected, len, screen) = if self.screen == Screen::Vm {
                     (
@@ -680,15 +986,156 @@ impl App {
         self.viewport = (cols, rows);
     }
 
-    pub fn poll(&mut self) {
+    /// Mark the project scanner as active.
+    pub fn start_project_scan(&mut self) {
+        self.loading = true;
+        self.loading_since = Some(Instant::now());
+    }
+
+    /// Mark the project scanner as finished.
+    pub fn finish_project_scan(&mut self) {
+        self.loading = false;
+        self.loading_since = None;
+    }
+
+    /// Register an in-flight background job for the bottom-right wait indicator.
+    pub fn start_busy(&mut self, label: impl Into<String>) -> u64 {
+        self.push_busy(label, false)
+    }
+
+    /// Register an image download job, hidden once [`App::download`] reports bytes.
+    pub fn start_busy_download(&mut self, label: impl Into<String>) -> u64 {
+        self.push_busy(label, true)
+    }
+
+    fn push_busy(&mut self, label: impl Into<String>, is_download: bool) -> u64 {
+        self.busy_sequence = self.busy_sequence.wrapping_add(1);
+        let id = self.busy_sequence;
+        self.busy_jobs.push(BusyJob {
+            id,
+            label: label.into(),
+            started: Instant::now(),
+            is_download,
+        });
+        id
+    }
+
+    /// Remove a completed or failed background job.
+    ///
+    /// A download worker normally clears its byte progress with a `Doctor`
+    /// message before it exits. When it panics instead, only this path can
+    /// drop the stale progress box; otherwise it would keep the UI redrawing
+    /// forever.
+    pub fn finish_busy(&mut self, id: u64) {
+        let finished_download = self
+            .busy_jobs
+            .iter()
+            .any(|job| job.id == id && job.is_download);
+        self.busy_jobs.retain(|job| job.id != id);
+        if finished_download && !self.busy_jobs.iter().any(|job| job.is_download) {
+            self.download = None;
+        }
+    }
+
+    /// Active wait / loading operations to render in the bottom-right corner.
+    pub fn wait_indicators(&self) -> Vec<WaitIndicator> {
+        let mut items = Vec::new();
+        if let Some(ssh) = &self.ssh_attach_in_flight {
+            items.push(WaitIndicator {
+                label: format!("preparing SSH attach to {}", ssh.vm),
+                started: Some(ssh.started),
+            });
+        }
+        if self.vm.state == VmUiState::Starting {
+            let label = self.vm.starting_label.clone().unwrap_or_else(|| {
+                self.active_vm_name().map_or_else(
+                    || "starting VM".to_string(),
+                    |vm| format!("starting VM {vm}"),
+                )
+            });
+            items.push(WaitIndicator {
+                label,
+                started: self.vm.starting_since,
+            });
+        }
+        for job in self.busy_jobs.iter().rev() {
+            if job.is_download && self.download.is_some() {
+                continue;
+            }
+            items.push(WaitIndicator {
+                label: job.label.clone(),
+                started: Some(job.started),
+            });
+        }
+        if let Some(form) = &self.clone_modal {
+            let name = form.name.trim();
+            let label = if name.is_empty() {
+                "cloning repository".to_string()
+            } else {
+                format!("cloning {name}")
+            };
+            items.push(WaitIndicator {
+                label,
+                started: self.clone_started,
+            });
+        }
+        if self.provision.is_none()
+            && let Some(pending) = &self.pending_launch
+        {
+            items.push(WaitIndicator {
+                label: format!("waiting to launch {} on {}", pending.spec.name, pending.vm),
+                started: Some(pending.since),
+            });
+        }
+        if self.loading {
+            items.push(WaitIndicator {
+                label: "scanning projects".to_string(),
+                started: self.loading_since,
+            });
+        }
+        items
+    }
+
+    /// Whether the UI has an active spinner, download, provisioning progress,
+    /// attached console, or toast that requires regular tick wakeups.
+    pub fn needs_animation_tick(&self) -> bool {
+        self.loading
+            || self.download.is_some()
+            || self.provision.is_some()
+            || self.provision_running
+            || self.vm.state == VmUiState::Starting
+            || self.ssh_attach_in_flight.is_some()
+            || self.session.is_some()
+            || self.toast.is_some()
+            || self.clone_modal.is_some()
+            || self.pending_launch.is_some()
+            || !self.busy_jobs.is_empty()
+    }
+
+    /// Advance one tick. Returns `true` when visible state changed and the
+    /// terminal should be redrawn.
+    pub fn poll(&mut self) -> bool {
         self.tick = self.tick.wrapping_add(1);
+        let mut changed = self.loading
+            || self.download.is_some()
+            || self.provision.is_some()
+            || self.vm.state == VmUiState::Starting
+            || self.ssh_attach_in_flight.is_some()
+            || self.clone_modal.is_some()
+            || self.pending_launch.is_some()
+            || !self.busy_jobs.is_empty();
         if self.tick.is_multiple_of(40) {
             self.refresh_vms();
+            changed = true;
         }
         let mut closed = false;
         if let Some(session) = &mut self.session {
-            for bytes in session.drain() {
-                self.terminal.push_bytes(&bytes);
+            let drained = session.drain();
+            if !drained.is_empty() {
+                changed = true;
+                for bytes in drained {
+                    self.terminal.push_bytes(&bytes);
+                }
             }
             if session.is_exited() {
                 closed = true;
@@ -700,6 +1147,7 @@ impl App {
             self.vm.started_at = None;
             self.clear_provision();
             self.toast("session exited", ToastLevel::Info);
+            changed = true;
         }
         if self
             .toast
@@ -707,7 +1155,9 @@ impl App {
             .is_some_and(|toast| toast.expired(Instant::now()))
         {
             self.toast = None;
+            changed = true;
         }
+        changed
     }
 
     pub fn tick(&self) -> u64 {
@@ -841,6 +1291,77 @@ mod tests {
         app.refresh_vm_filter();
         assert_eq!(app.vm_visible.len(), 1);
         assert_eq!(app.selected_vm().unwrap().name, "other");
+    }
+
+    #[test]
+    fn vm_screen_selects_the_active_member_not_the_first_sorted_row() {
+        let (_dir, mut app) = test_app();
+        let disp = app.config.projects_root.join("disp");
+        let hegn = app.config.projects_root.join("hegn-tui");
+        std::fs::create_dir_all(&disp).unwrap();
+        std::fs::create_dir_all(&hegn).unwrap();
+        assign_fake_project(&mut app, &disp, "main");
+        assign_fake_project(&mut app, &hegn, "main");
+        app.vms = vec![fake_vm(&app, "main", hegn.clone())];
+        app.set_projects(vec![
+            Project {
+                name: "disp".into(),
+                path: disp.clone(),
+                git: GitSummary::default(),
+                last_opened: None,
+            },
+            Project {
+                name: "hegn-tui".into(),
+                path: hegn.clone(),
+                git: GitSummary::default(),
+                last_opened: None,
+            },
+        ]);
+
+        app.selected = app
+            .visible
+            .iter()
+            .position(|&index| app.projects[index].path == hegn)
+            .unwrap();
+        app.open_vm_screen("main".into());
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &hegn),
+            "selected {} instead of {}",
+            selected.path.display(),
+            hegn.display()
+        );
+
+        app.refresh_vm_members();
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &hegn),
+            "a refresh must preserve the selected member"
+        );
+
+        app.enter_project(disp.clone());
+        assert_eq!(
+            app.vm_members.len(),
+            2,
+            "entering a project must keep every VM member"
+        );
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &disp),
+            "entering a project must select its member row"
+        );
+
+        app.refresh_vm_members();
+        assert_eq!(
+            app.vm_members.len(),
+            2,
+            "the periodic refresh must not clear members while a project is open"
+        );
+        let selected = &app.vm_members[app.vm_member_selected];
+        assert!(
+            crate::vm::same_project(&selected.path, &disp),
+            "the periodic refresh must keep the open project selected"
+        );
     }
 
     #[test]
@@ -1011,11 +1532,192 @@ mod tests {
     }
 
     #[test]
+    fn active_vm_summary_does_not_fall_back_to_an_arbitrary_vm() {
+        let (_dir, mut app) = test_app();
+        let one = app.config.projects_root.join("one");
+        let two = app.config.projects_root.join("two");
+        app.vms = vec![fake_vm(&app, "one", one), fake_vm(&app, "two", two)];
+
+        assert!(
+            app.active_vm_summary().is_none(),
+            "a dashboard list selection is not an unambiguous target"
+        );
+
+        app.attached_vm = Some("two".into());
+        assert_eq!(app.active_vm_summary().unwrap().name, "two");
+
+        app.attached_vm = None;
+        app.screen = Screen::Vm;
+        app.vm_open = Some("one".into());
+        assert_eq!(app.active_vm_summary().unwrap().name, "one");
+    }
+
+    #[test]
+    fn cached_guest_paths_do_not_read_disk_on_lookup() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let canonical = project.canonicalize().unwrap();
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "rust",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        assign_fake_project(&mut app, &project, "rust");
+        app.guest_paths.clear();
+
+        assert!(
+            app.project_guest_path(&canonical).is_none(),
+            "the render-path lookup is cache-only"
+        );
+
+        app.refresh_guest_paths();
+        let cached = app
+            .project_guest_path(&canonical)
+            .expect("refresh resolves the guest path");
+
+        std::fs::remove_file(app.config.vms_dir.join("rust/vm.toml")).unwrap();
+        assert_eq!(
+            app.project_guest_path(&canonical).as_deref(),
+            Some(cached.as_str()),
+            "lookups keep using the cache after the VM config disappears"
+        );
+    }
+
+    #[test]
     fn vm_status_reflects_config() {
         let (_dir, app) = test_app();
         assert_eq!(app.vm.state, VmUiState::Stopped);
         assert_eq!(app.vm.backend, "cloud-hypervisor");
         assert_eq!(app.vm.vcpus, app.config.vcpus);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn active_project_resolves_symlink_alias_and_canonical_path() {
+        let AliasFixture {
+            dir: _dir,
+            mut app,
+            alias,
+            canonical,
+        } = symlink_alias_app();
+
+        app.open_project = Some(alias.clone());
+        let project = app.active_project().expect("alias entry resolves");
+        assert_eq!(project.name, "display-tui");
+        assert_eq!(project.path, alias);
+
+        app.open_project = Some(canonical.clone());
+        let project = app
+            .active_project()
+            .expect("canonical registry path resolves through the picker alias");
+        assert_eq!(project.name, "display-tui");
+        assert_eq!(project.path, alias);
+        assert_eq!(app.project_alias(&canonical), Some("display-tui"));
+        assert_eq!(app.project_vm_name(&alias), Some("main"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn project_lookups_hit_exact_canonical_and_picker_alias_paths() {
+        let AliasFixture {
+            dir: _dir,
+            mut app,
+            alias,
+            canonical,
+        } = symlink_alias_app();
+        // Production rebuilds both indexes after discovery replaces `projects`.
+        app.rebuild_project_entry_index();
+        app.rebuild_project_alias_index();
+
+        let entry = app
+            .project_entry(&canonical)
+            .expect("the registry entry is indexed by its canonical path");
+        assert_eq!(entry.name, "disp");
+        assert_eq!(entry.vm.as_deref(), Some("main"));
+
+        let entry = app
+            .project_entry(&alias)
+            .expect("the picker symlink resolves to the registry entry");
+        assert_eq!(entry.name, "disp");
+        assert_eq!(app.project_alias(&canonical), Some("display-tui"));
+        assert_eq!(app.project_alias(&alias), Some("display-tui"));
+        assert_eq!(app.project_vm_name(&alias), Some("main"));
+    }
+
+    #[test]
+    fn stale_entry_index_falls_back_to_the_exact_path() {
+        let (_dir, mut app) = test_app();
+        let alpha = app.config.projects_root.join("alpha");
+        let beta = app.config.projects_root.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        assign_fake_project(&mut app, &alpha, "main");
+        assign_fake_project(&mut app, &beta, "main");
+        assert_eq!(app.project_entries.len(), 2);
+
+        // Reorder the entries without rebuilding the index: every slot now
+        // holds the other project.
+        app.project_entries.swap(0, 1);
+
+        let entry = app
+            .project_entry(&alpha)
+            .expect("alpha is still registered");
+        assert_eq!(entry.name, "alpha");
+        let entry = app.project_entry(&beta).expect("beta is still registered");
+        assert_eq!(entry.name, "beta");
+    }
+
+    #[test]
+    fn stale_entry_index_returns_none_when_the_project_is_gone() {
+        let (_dir, mut app) = test_app();
+        let alpha = app.config.projects_root.join("alpha");
+        let beta = app.config.projects_root.join("beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        assign_fake_project(&mut app, &alpha, "main");
+        assign_fake_project(&mut app, &beta, "main");
+
+        // Remove alpha behind the index's back, leaving beta in alpha's slot.
+        let position = app
+            .project_entries
+            .iter()
+            .position(|entry| crate::vm::same_project(&entry.path, &alpha))
+            .expect("alpha is registered");
+        app.project_entries.swap(0, position);
+        app.project_entries.remove(0);
+
+        assert!(
+            app.project_entry(&alpha).is_none(),
+            "a stale slot must not resolve to a different project"
+        );
+        assert_eq!(
+            app.project_entry(&beta).map(|entry| entry.name.as_str()),
+            Some("beta")
+        );
+    }
+
+    #[test]
+    fn stale_alias_index_falls_back_to_the_exact_path() {
+        let (_dir, mut app) = test_app();
+        let mut alpha = fake_project("alpha");
+        alpha.path = PathBuf::from("/projects/alpha");
+        let mut beta = fake_project("beta");
+        beta.path = PathBuf::from("/projects/beta");
+        app.projects = vec![alpha, beta];
+        app.rebuild_project_alias_index();
+
+        // Reorder the picker list without rebuilding: the old slots now hold
+        // the other project.
+        app.projects.swap(0, 1);
+
+        assert_eq!(
+            app.project_alias(Path::new("/projects/alpha")),
+            Some("alpha")
+        );
+        assert_eq!(app.project_alias(Path::new("/projects/beta")), Some("beta"));
     }
 
     #[test]
@@ -1104,5 +1806,95 @@ mod tests {
             "unassigned"
         );
         assert!(app.project_guest_path(&demo).is_some());
+    }
+
+    #[test]
+    fn wait_indicators_and_animation_ticks_track_all_in_flight_work() {
+        let (_dir, mut app) = test_app();
+        // Initial startup scan is active.
+        assert!(app.needs_animation_tick());
+        assert!(
+            app.wait_indicators()
+                .iter()
+                .any(|item| item.label == "scanning projects")
+        );
+
+        app.finish_project_scan();
+        assert!(!app.needs_animation_tick());
+        assert!(app.wait_indicators().is_empty());
+
+        let job = app.start_busy("restarting VM rust");
+        assert!(app.needs_animation_tick());
+        assert!(app.poll());
+        assert_eq!(
+            app.wait_indicators()
+                .iter()
+                .map(|item| item.label.as_str())
+                .collect::<Vec<_>>(),
+            vec!["restarting VM rust"]
+        );
+
+        let dl_job = app.start_busy_download("downloading VM images");
+        assert_eq!(app.wait_indicators().len(), 2);
+        app.set_download_progress(crate::vm::images::DownloadProgress {
+            asset: "kernel",
+            received: 512,
+            total: Some(1024),
+        });
+        assert_eq!(
+            app.wait_indicators().len(),
+            1,
+            "byte-level download progress hides the generic download wait box"
+        );
+        app.clear_download_progress();
+        app.finish_busy(dl_job);
+        app.finish_busy(job);
+        assert!(app.wait_indicators().is_empty());
+        assert!(!app.needs_animation_tick());
+
+        app.queue_auto_launch("rust", Harness::Opencode, Path::new("/missing/demo"), true);
+        app.config.launch.auto_start = true;
+        app.config.launch.default = Some("opencode".into());
+        app.queue_auto_launch("rust", Harness::Opencode, Path::new("/missing/demo"), true);
+        assert!(app.needs_animation_tick());
+        assert!(
+            app.wait_indicators()
+                .iter()
+                .any(|item| item.label.contains("waiting to launch"))
+        );
+        let plan = crate::agent::provision::ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        app.set_provision_progress(crate::agent::provision::ProvisionProgress::new(&plan));
+        assert!(
+            !app.wait_indicators()
+                .iter()
+                .any(|item| item.label.contains("waiting to launch")),
+            "provisioning bar supersedes the generic launch wait box"
+        );
+    }
+
+    #[test]
+    fn finish_busy_clears_download_progress_left_by_a_panicking_worker() {
+        let (_dir, mut app) = test_app();
+        app.finish_project_scan();
+        let download = app.start_busy_download("downloading VM images");
+        let other = app.start_busy("restoring snap-1");
+        app.set_download_progress(crate::vm::images::DownloadProgress {
+            asset: "kernel",
+            received: 512,
+            total: Some(1024),
+        });
+
+        app.finish_busy(other);
+        assert!(
+            app.download.is_some(),
+            "finishing an unrelated job must not clear byte progress"
+        );
+
+        // Simulate a download worker that panicked after emitting progress:
+        // no Doctor message arrives, so finish_busy owns the cleanup.
+        app.finish_busy(download);
+        assert!(app.download.is_none());
+        assert!(app.wait_indicators().is_empty());
+        assert!(!app.needs_animation_tick());
     }
 }

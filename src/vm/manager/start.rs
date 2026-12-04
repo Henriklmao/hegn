@@ -19,7 +19,9 @@ use crate::session::logs::{DEFAULT_KEEP, LogStore};
 use crate::session::snapshot::{SnapshotMeta, SnapshotStore};
 use crate::session::ssh::SshIdentity;
 use crate::vm::cloud_init;
-use crate::vm::config::{SshUser, VmConfig, VmStore};
+#[cfg(test)]
+use crate::vm::config::VmStore;
+use crate::vm::config::{SshUser, VmConfig};
 use crate::vm::manager::autosave;
 use crate::vm::rootfs::prepare_rootfs;
 use crate::vm::virtiofs::VirtiofsProcess;
@@ -105,7 +107,7 @@ impl VmManager {
         // starts: it is a Landlock rule, and Landlock rules are validated at
         // create time.
         self.config.ensure_dirs()?;
-        SnapshotStore::new(&self.config.snapshots_dir).ensure_staging()?;
+        SnapshotStore::new(&self.config.snapshots_dir).ensure_staging_for_vm(&self.vm.name)?;
 
         // Membership is resolved from the private registry, not `vm.toml`.
         let registry = ProjectRegistry::load(&self.config.state_dir)?;
@@ -158,8 +160,8 @@ impl VmManager {
         // repair the per-VM key before any child process is spawned. This runs
         // under the lifecycle lock, so two starts cannot race on the keypair.
         let (ssh_user, ssh_public_key) = prepare_guest_ssh(&self.config, &self.vm)?;
-        // Save the primary the first time an empty VM gets a member. `/workspace`
-        // is a boot-time symlink, so this is the only place it is chosen.
+        // Save the primary the first time an empty VM gets a member: it is
+        // recorded in the boot plan and the membership manifest.
         if plan.primary_changed {
             let mut vm = self.vm.clone();
             vm.primary = Some(plan.primary.clone());
@@ -179,9 +181,10 @@ impl VmManager {
             );
         }
 
-        ensure_rootfs_unique(&self.config, &self.store, &self.vm)?;
+        let other_vms = self.store.list()?;
+        ensure_rootfs_unique_in(&self.config, &other_vms, &self.vm)?;
         let rootfs = prepare_rootfs(&self.config, &self.vm)?;
-        ensure_no_running_export(&self.config, &self.store, &plan)?;
+        ensure_no_running_export_in(&self.config, &other_vms, &plan)?;
         // Materialize the harness profile before the auto-resume decision: its
         // presence is part of the boot fingerprint, and a cold boot would use
         // the same plan. A bad profile must fail before any process spawns.
@@ -261,9 +264,7 @@ impl VmManager {
                 ),
             }
         }
-        let mut packages = self.vm.extra_packages.clone();
-        packages.extend(profile_plan.packages.iter().cloned());
-        let provision = ProvisionPlan::new(self.vm.harness, &packages)?;
+        let provision = ProvisionPlan::for_vm(&self.config, &self.vm)?;
         // Reserve the network slot before any process is spawned. `acquire`
         // also verifies that the host firewall marker is present in guarded
         // mode, so an unconfigured guard fails before virtiofsd or the VMM can
@@ -484,10 +485,10 @@ impl VmManager {
                 .map(|lease| endpoint_urls(&self.config, lease.host_ip))
                 .unwrap_or_default(),
             note: Some(format!(
-                "{} project(s) mounted below {}; /workspace points at {}",
+                "{} project(s) mounted below {}; primary member is {}",
                 plan.members.len(),
                 self.config.guest_projects_base,
-                plan.primary_guest_path().unwrap_or("/workspace")
+                plan.primary_guest_path().unwrap_or("unset")
             )),
         };
 
@@ -527,16 +528,18 @@ struct BootRollback<'a> {
 
 impl BootRollback<'_> {
     /// Keep the children alive; the caller owns the running VM now.
+    /// Detached children are handed to a background reaper so long-lived TUI
+    /// sessions never accumulate zombie processes.
     fn commit(&mut self) {
         self.armed = true;
         for process in self.members.drain(..) {
-            std::mem::forget(process);
+            super::process::reap_child(process.into_child());
         }
         if let Some(process) = self.profile.take() {
-            std::mem::forget(process);
+            super::process::reap_child(process.into_child());
         }
         if let Some(child) = self.vm.take() {
-            std::mem::forget(child);
+            super::process::reap_child(child);
         }
         self.relay_pid = 0;
     }
@@ -572,13 +575,19 @@ impl Drop for BootRollback<'_> {
 ///
 /// This compares effective paths, so an explicit `rootfs_image` that collides
 /// with another VM's private disk is caught too.
+#[cfg(test)]
 fn ensure_rootfs_unique(config: &Config, store: &VmStore, vm: &VmConfig) -> Result<()> {
+    let vms = store.list()?;
+    ensure_rootfs_unique_in(config, &vms, vm)
+}
+
+fn ensure_rootfs_unique_in(config: &Config, vms: &[VmConfig], vm: &VmConfig) -> Result<()> {
     let mine = effective_rootfs(config, vm);
-    for other in store.list()? {
+    for other in vms {
         if other.name == vm.name {
             continue;
         }
-        if effective_rootfs(config, &other) == mine {
+        if effective_rootfs(config, other) == mine {
             bail!(
                 "VM '{}' and VM '{}' share rootfs {}; every VM needs its own writable disk",
                 vm.name,
@@ -607,16 +616,37 @@ fn auto_resume_candidates(config: &Config, vm: &VmConfig) -> Option<Result<Vec<S
 }
 
 /// Reject a canonical member path already exported by a running VM.
+#[cfg(test)]
 fn ensure_no_running_export(config: &Config, store: &VmStore, plan: &BootPlan) -> Result<()> {
-    for other in store.list()? {
+    let vms = store.list()?;
+    ensure_no_running_export_in(config, &vms, plan)
+}
+
+fn ensure_no_running_export_in(config: &Config, vms: &[VmConfig], plan: &BootPlan) -> Result<()> {
+    let exported = plan.exported_paths();
+    let default_vm_bin = config.vm_binary();
+    for other in vms {
         if other.name == plan.vm {
             continue;
         }
-        let manager = VmManager::new(config.clone(), other.clone())?;
-        if !manager.is_running() {
+        let other_paths = VmPaths::from_vm(config, other);
+        let session: Option<SessionRecord> =
+            crate::shared::fs::read_to_string_bounded(&other_paths.session, 1024 * 1024)
+                .ok()
+                .and_then(|raw| serde_json::from_str(&raw).ok());
+        let alive = session.as_ref().is_some_and(|session| {
+            let binary = session
+                .vm_binary
+                .as_deref()
+                .filter(|path| path.is_absolute() && path.is_file())
+                .unwrap_or(&default_vm_bin);
+            super::process::process_matches(session.vm_pid, binary)
+        }) || super::process::read_pid(&other_paths.vm_pid)
+            .is_some_and(|pid| super::process::process_matches(pid, &default_vm_bin));
+        if !alive {
             continue;
         }
-        let Some(manifest) = manager.membership() else {
+        let Ok(manifest) = MembershipManifest::load(&other_paths.membership) else {
             bail!(
                 "cannot verify exports of running VM '{}' because its membership manifest is \
                  missing or unreadable; stop that VM first (or restore the manifest)",
@@ -624,11 +654,7 @@ fn ensure_no_running_export(config: &Config, store: &VmStore, plan: &BootPlan) -
             );
         };
         for member in &manifest.members {
-            if plan
-                .exported_paths()
-                .iter()
-                .any(|path| paths_equal(path, &member.path))
-            {
+            if exported.iter().any(|path| paths_equal(path, &member.path)) {
                 bail!(
                     "path {} is already exported by running VM '{}'; a host directory may only be \
                      exported by one running VM",

@@ -1,12 +1,12 @@
-//! Settings modals: the global (F4), VM (F5) and project presentation (F6)
-//! editors and their save/revert/launch transitions.
+//! Settings modals: global, VM and project presentation editors and their
+//! save/revert/launch transitions, opened from the action palette.
 
 use std::path::Path;
 
 use crate::agent::launch::{self, Integration};
 use crate::config::Config;
 use crate::config::form::{Applied, ConfigPage};
-use crate::project::{self, ProjectMeta};
+use crate::project::{self, ProjectMeta, ProjectRegistry};
 use crate::security::SecurityEngine;
 use crate::session::state::StateStore;
 
@@ -37,15 +37,11 @@ impl App {
 
     /// Open the `vm.toml` editor for the active VM.
     pub(super) fn open_vm_config(&mut self) -> Vec<Effect> {
-        let Some(vm) = self
-            .active_vm_name()
-            .or_else(|| self.selected_vm().map(|vm| vm.name.clone()))
-            .or_else(|| self.vms.first().map(|vm| vm.name.clone()))
-        else {
+        let Some(vm) = self.active_vm_summary().cloned() else {
             self.toast("select a VM first", ToastLevel::Warn);
             return Vec::new();
         };
-        self.show_vm_config_form(&vm, None);
+        self.show_vm_config_form(&vm.name, None);
         Vec::new()
     }
 
@@ -153,7 +149,7 @@ impl App {
         self.refresh_vms();
     }
 
-    /// Open the per-project presentation editor for the project screen.
+    /// Open the per-project settings editor for the project screen.
     pub(super) fn open_project_config(&mut self) -> Vec<Effect> {
         let Some(project) = self.open_project.clone() else {
             self.toast(
@@ -172,8 +168,13 @@ impl App {
                 return Vec::new();
             }
         };
+        let entry = self.project_entry(&project).cloned();
         self.project_meta = meta.clone();
-        self.modal = Some(Modal::ProjectConfig(ProjectConfigForm::new(project, &meta)));
+        self.modal = Some(Modal::ProjectConfig(ProjectConfigForm::new(
+            project,
+            &meta,
+            entry.as_ref(),
+        )));
         Vec::new()
     }
 
@@ -205,6 +206,7 @@ impl App {
                 let values = [None, Some(true), Some(false)];
                 form.auto_start = cycle_value(&values, &form.auto_start, delta);
             }
+            3 if form.read_only_editable => form.read_only = !form.read_only,
             _ => {}
         }
     }
@@ -227,10 +229,44 @@ impl App {
         }
     }
 
+    /// Write the read-only export flag to the registry when the form changed it.
+    ///
+    /// `hegn.toml` never carries membership, so this is the only save path that
+    /// touches the private registry. The change takes effect on the next start.
+    pub(super) fn persist_project_read_only(
+        &mut self,
+        form: &ProjectConfigForm,
+    ) -> anyhow::Result<()> {
+        if !form.read_only_editable {
+            return Ok(());
+        }
+        let Some(entry) = self.project_entry(&form.project) else {
+            return Ok(());
+        };
+        if entry.read_only == form.read_only {
+            return Ok(());
+        }
+        let name = entry.name.clone();
+        let vm = entry.vm.clone();
+        let mut registry = ProjectRegistry::load(&self.config.state_dir)?;
+        registry.set_read_only(&name, form.read_only)?;
+        self.refresh_project_entries();
+        if let Some(vm) = vm {
+            self.refresh_vm_members_for(&vm);
+        }
+        Ok(())
+    }
+
     pub(super) fn save_project_config(&mut self, form: ProjectConfigForm) -> Vec<Effect> {
         match Self::persist_project_config(&form) {
             Ok(meta) => {
                 self.apply_project_meta(&form.project, meta);
+                if let Err(err) = self.persist_project_read_only(&form) {
+                    let mut form = form;
+                    form.error = Some(format!("could not update read-only export: {err}"));
+                    self.modal = Some(Modal::ProjectConfig(form));
+                    return Vec::new();
+                }
                 self.modal = None;
                 self.toast(
                     format!(
@@ -263,11 +299,17 @@ impl App {
             }
         };
         self.apply_project_meta(&form.project, meta);
+        if let Err(err) = self.persist_project_read_only(&form) {
+            let mut form = form;
+            form.error = Some(format!("could not update read-only export: {err}"));
+            self.modal = Some(Modal::ProjectConfig(form));
+            return Vec::new();
+        }
         self.modal = None;
 
         let Some(vm) = self.active_vm_summary().cloned() else {
             self.toast(
-                "assign the project to a VM first; the command runs inside it",
+                "select a VM first; the command runs inside it",
                 ToastLevel::Warn,
             );
             return Vec::new();
@@ -320,7 +362,7 @@ mod tests {
         let (_dir, mut app) = test_app();
         let project = selected_project_app(&mut app);
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         assert!(matches!(app.modal, Some(Modal::ProjectConfig(_))));
 
         // Row 0 is the launch command; row 1 is the integration.
@@ -348,12 +390,75 @@ mod tests {
     fn project_settings_have_no_harness_field() {
         let (_dir, mut app) = test_app();
         selected_project_app(&mut app);
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         let Some(Modal::ProjectConfig(form)) = &app.modal else {
             panic!("expected project settings");
         };
         assert!(!form.project.join(project::PROJECT_META_FILE).exists());
-        assert_eq!(ProjectConfigForm::ROWS, 3);
+        assert_eq!(ProjectConfigForm::ROWS, 4);
+    }
+
+    #[test]
+    fn project_settings_toggle_the_registry_read_only_flag() {
+        let (_dir, mut app) = test_app();
+        let project = selected_project_app(&mut app);
+
+        app.handle_action(ActionId::ProjectConfig);
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert_eq!(form.vm.as_deref(), Some("rust"));
+        assert!(form.read_only_editable);
+        assert!(!form.read_only);
+
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        app.handle_key(key(KeyCode::Right));
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert_eq!(form.row, 3);
+        assert!(form.read_only);
+
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.modal.is_none(), "saving closes the form");
+        let registry = crate::project::ProjectRegistry::load(&app.config.state_dir).unwrap();
+        assert!(registry.get("demo").unwrap().read_only);
+        let raw = std::fs::read_to_string(project.join(project::PROJECT_META_FILE)).unwrap();
+        assert!(
+            !raw.contains("read_only"),
+            "hegn.toml stays presentation-only"
+        );
+    }
+
+    #[test]
+    fn project_settings_leave_read_only_alone_for_unassigned_projects() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        app.screen = Screen::Project;
+        app.open_project = Some(project);
+
+        app.handle_action(ActionId::ProjectConfig);
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert!(form.vm.is_none());
+        assert!(!form.read_only_editable);
+
+        for _ in 0..3 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        app.handle_key(key(KeyCode::Right));
+        let Some(Modal::ProjectConfig(form)) = &app.modal else {
+            panic!("expected project settings");
+        };
+        assert_eq!(form.row, 3);
+        assert!(
+            !form.read_only,
+            "an unassigned project cannot turn read-only"
+        );
     }
 
     #[test]
@@ -366,7 +471,7 @@ mod tests {
         app.terminal_focus = true;
         app.terminal_mode = TerminalMode::Insert;
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         assert!(matches!(app.modal, Some(Modal::ProjectConfig(_))));
     }
 
@@ -380,7 +485,7 @@ mod tests {
         app.screen = Screen::Project;
         app.open_project = Some(project);
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         assert!(app.modal.is_none(), "the editor must not open");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "launch = [\n");
     }
@@ -389,9 +494,10 @@ mod tests {
     fn project_settings_save_and_launch_returns_a_launch_effect() {
         let (_dir, mut app) = test_app();
         let project = selected_project_app(&mut app);
+        app.attached_vm = Some("rust".into());
         app.config.launch.default = Some(launch::HARNESS.to_string());
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         app.handle_key(key(KeyCode::Down));
         for _ in 0..4 {
             app.handle_key(key(KeyCode::Right));
@@ -419,7 +525,7 @@ mod tests {
     #[test]
     fn config_menus_open_for_global_and_vm() {
         let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         match &app.modal {
             Some(Modal::Config(form)) => {
                 assert_eq!(form.kind, ConfigKind::Global);
@@ -435,6 +541,7 @@ mod tests {
         app.focus = Focus::Vm;
         app.vms = vec![fake_vm(&app, "demo", inside.clone())];
         assign_fake_project(&mut app, &project, "demo");
+        app.attached_vm = Some("demo".into());
         let stored = crate::vm::config::VmConfig {
             name: "demo".into(),
             harness: Harness::Shell,
@@ -444,7 +551,7 @@ mod tests {
         crate::vm::config::VmStore::new(&app.config)
             .save(&stored)
             .unwrap();
-        app.handle_key(key(KeyCode::F(5)));
+        app.handle_action(ActionId::VmConfig);
         match &app.modal {
             Some(Modal::Config(form)) => assert_eq!(form.kind, ConfigKind::Vm),
             other => panic!("expected VM settings, got {other:?}"),
@@ -452,9 +559,48 @@ mod tests {
     }
 
     #[test]
+    fn vm_config_requires_an_unambiguous_vm() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        app.vms = vec![
+            fake_vm(&app, "one", project.clone()),
+            fake_vm(&app, "two", project),
+        ];
+
+        app.handle_action(ActionId::VmConfig);
+        assert!(
+            app.modal.is_none(),
+            "the first VM in the list is not a valid target"
+        );
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|toast| toast.text.contains("select a VM first"))
+        );
+
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "two",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        app.attached_vm = Some("two".into());
+        app.handle_action(ActionId::VmConfig);
+        match &app.modal {
+            Some(Modal::Config(form)) => {
+                assert_eq!(form.kind, ConfigKind::Vm);
+                assert_eq!(form.value(ConfigField::Harness), "shell");
+            }
+            other => panic!("expected VM settings, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn invalid_inline_edit_keeps_the_settings_page() {
         let (dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         let row = crate::config::form::row_of(ConfigKind::Global, ConfigField::SharedTag).unwrap();
         if let Some(Modal::Config(form)) = app.modal.as_mut() {
             form.path = dir.path().join("config.toml");
@@ -499,7 +645,7 @@ mod tests {
     fn saving_global_settings_applies_and_persists_them() {
         let (dir, mut app) = test_app();
         let path = dir.path().join("config.toml");
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         if let Some(Modal::Config(form)) = app.modal.as_mut() {
             // Never write the real user config from a unit test.
             form.path = path.clone();
@@ -541,9 +687,10 @@ mod tests {
             .unwrap();
         app.vms = vec![fake_vm(&app, "demo", inside)];
         assign_fake_project(&mut app, &project, "demo");
+        app.attached_vm = Some("demo".into());
         app.focus = Focus::Vm;
 
-        app.handle_key(key(KeyCode::F(5)));
+        app.handle_action(ActionId::VmConfig);
         app.handle_key(key(KeyCode::Down)); // Harness -> vCPUs
         app.handle_key(key(KeyCode::Right));
         assert!(matches!(
@@ -572,7 +719,7 @@ mod tests {
         app.screen = Screen::Project;
         app.open_project = Some(project.clone());
 
-        app.handle_key(key(KeyCode::F(6)));
+        app.handle_action(ActionId::ProjectConfig);
         app.handle_key(key(KeyCode::Down)); // launch -> integration
         app.handle_key(key(KeyCode::Right));
         app.handle_key(key(KeyCode::Esc));
@@ -587,7 +734,7 @@ mod tests {
     #[test]
     fn config_profiles_tab_opens_the_profile_editor() {
         let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         app.handle_key(key(KeyCode::Char(']')));
         match &app.modal {
             Some(Modal::Config(form)) => {
@@ -609,7 +756,7 @@ mod tests {
     #[test]
     fn config_modal_changes_values_with_keys_and_mouse() {
         let (_dir, mut app) = test_app();
-        app.handle_key(key(KeyCode::F(4)));
+        app.handle_action(ActionId::GlobalConfig);
         let harness_row = match &app.modal {
             Some(Modal::Config(form)) => form.selected_row(),
             _ => panic!("expected settings modal"),

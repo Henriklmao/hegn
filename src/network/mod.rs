@@ -19,7 +19,9 @@
 //! TAP creation and nftables need `CAP_NET_ADMIN`. `hegn network setup` is the
 //! explicit, one-time privileged step for every network mode; `hegn vm start` is
 //! fail-closed and refuses to boot any VM unless the host marker shows that the
-//! setup is active.
+//! setup is active. With `--persist`, setup also installs a systemd unit that
+//! re-runs the same fail-closed setup on every boot; the TAPs, nftables rules
+//! and the `/run` marker themselves stay volatile.
 
 use std::net::Ipv4Addr;
 
@@ -29,6 +31,7 @@ mod marker;
 mod pool;
 mod privilege;
 mod script;
+mod service;
 
 pub use addressing::{
     CONTROL_SUBNET, CONTROL_TAP_POOL, control_guest_ip, control_host_ip, control_mac,
@@ -41,9 +44,12 @@ pub use pool::{Lease, NetworkLease, TapLease, TapStatus, acquire, release, statu
 pub(crate) use privilege::privilege_helpers;
 pub use privilege::{
     ensure_ready, invoking_user, is_privileged, reload, safe_user, setup, setup_with_privilege,
-    teardown,
+    setup_with_privilege_and_persist, teardown,
 };
 pub use script::{reload_script, setup_script, teardown_script};
+pub use service::{
+    BootService, boot_service, install as install_boot_service, remove as remove_boot_service,
+};
 
 /// TAP devices created by `hegn network setup`.
 pub const TAP_POOL: u8 = 16;

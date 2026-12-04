@@ -15,8 +15,13 @@ use super::args::RelayArgs;
 
 /// Maximum number of historical bytes replayed to a newly attached client.
 const MAX_REPLAY_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum serial log file size on disk before rotating in place to retain the
+/// newest [`MAX_REPLAY_BYTES`] tail, preventing guest serial disk exhaustion.
+const MAX_LOG_BYTES: u64 = 128 * 1024 * 1024;
 /// Upper bound for unread terminal input held in the relay.
 const MAX_PENDING_INPUT: usize = 64 * 1024;
+/// Upper bound for queued outbound bytes to a slow attached client.
+const MAX_CLIENT_OUTBOUND: usize = 4 * 1024 * 1024;
 const READ_CHUNK: usize = 64 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -79,31 +84,48 @@ pub fn run(args: RelayArgs) -> Result<()> {
     let _guard = SocketGuard(args.frontend.clone());
     let mut client: Option<UnixStream> = None;
     let mut pending_input: Vec<u8> = Vec::new();
+    let mut client_outbound: Vec<u8> = Vec::new();
+    let mut read_buf = vec![0u8; READ_CHUNK];
+    let mut log_len = log.metadata().map(|m| m.len()).unwrap_or(0);
 
     loop {
-        let mut pollfds = Vec::with_capacity(3);
-        pollfds.push(libc::pollfd {
-            fd: backend.as_raw_fd(),
-            events: libc::POLLIN,
+        let mut pollfds = [libc::pollfd {
+            fd: -1,
+            events: 0,
             revents: 0,
-        });
-        pollfds.push(libc::pollfd {
+        }; 3];
+        pollfds[0] = libc::pollfd {
+            fd: backend.as_raw_fd(),
+            events: libc::POLLIN
+                | if pending_input.is_empty() {
+                    0
+                } else {
+                    libc::POLLOUT
+                },
+            revents: 0,
+        };
+        pollfds[1] = libc::pollfd {
             fd: listener.as_raw_fd(),
             events: libc::POLLIN,
             revents: 0,
-        });
+        };
+        let mut nfds = 2usize;
         if let Some(stream) = &client {
-            pollfds.push(libc::pollfd {
+            pollfds[2] = libc::pollfd {
                 fd: stream.as_raw_fd(),
-                events: libc::POLLIN,
+                events: libc::POLLIN
+                    | if client_outbound.is_empty() {
+                        0
+                    } else {
+                        libc::POLLOUT
+                    },
                 revents: 0,
-            });
+            };
+            nfds = 3;
         }
 
-        // Safety: `pollfds` is a correctly sized, initialized array of pollfd
-        // values; poll only reads the descriptors and writes the revents
-        // fields for the duration of this call.
-        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), pollfds.len() as _, 200) };
+        // Safety: `pollfds[..nfds]` contains initialized pollfd structs.
+        let ready = unsafe { libc::poll(pollfds.as_mut_ptr(), nfds as _, 200) };
         if ready < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() == std::io::ErrorKind::Interrupted {
@@ -113,27 +135,45 @@ pub fn run(args: RelayArgs) -> Result<()> {
         }
 
         // Backend first: guest output is never dropped in favour of input.
-        if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            match read_backend(&mut backend, &mut log, client.as_mut()) {
+        if pollfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0
+        {
+            match read_backend(
+                &mut backend,
+                &mut read_buf,
+                &mut log,
+                &mut log_len,
+                client.as_mut(),
+                &mut client_outbound,
+            ) {
                 BackendRead::Data | BackendRead::Empty => {}
                 BackendRead::Closed => return Ok(()),
-                BackendRead::ClientGone => client = None,
+                BackendRead::ClientGone => {
+                    client = None;
+                    client_outbound.clear();
+                }
             }
         }
 
         // Accept a new client; a newer attach replaces the previous one, which
         // mirrors Cloud Hypervisor's own single-client serial socket.
+        let mut accepted_new_client = false;
         if pollfds[1].revents & libc::POLLIN != 0 {
             match listener.accept() {
                 Ok((stream, _)) => {
                     if let Some(old) = client.take() {
                         let _ = old.shutdown(std::net::Shutdown::Both);
                     }
-                    match attach_client(stream, &mut log) {
-                        Ok(stream) => client = Some(stream),
+                    client_outbound.clear();
+                    match attach_client(stream, &mut log, &mut client_outbound) {
+                        Ok(stream) => {
+                            client = Some(stream);
+                            accepted_new_client = true;
+                        }
                         Err(err) => {
+                            client_outbound.clear();
                             let _ = write_log(
                                 &mut log,
+                                &mut log_len,
                                 format!("relay: attach failed: {err}\n").as_bytes(),
                             );
                         }
@@ -143,27 +183,49 @@ pub fn run(args: RelayArgs) -> Result<()> {
                 Err(err) => {
                     let _ = write_log(
                         &mut log,
+                        &mut log_len,
                         format!("relay: accept failed: {err}\n").as_bytes(),
                     );
                 }
             }
         }
 
-        // Terminal input.
-        if let Some(stream) = &client
-            && pollfds
-                .get(2)
-                .is_some_and(|fd| fd.revents & (libc::POLLIN | libc::POLLHUP) != 0)
+        // Flush queued non-blocking outbound bytes to the attached client.
+        if !client_outbound.is_empty()
+            && let Some(stream) = client.as_mut()
+            && flush_client_outbound(stream, &mut client_outbound).is_err()
         {
-            let mut buf = [0u8; 4096];
-            match stream_read(stream, &mut buf) {
-                Ok(0) => client = None,
-                Ok(n) => {
-                    let room = MAX_PENDING_INPUT.saturating_sub(pending_input.len());
-                    pending_input.extend_from_slice(&buf[..n.min(room)]);
+            client = None;
+            client_outbound.clear();
+        }
+
+        // Terminal input. Skip stale `pollfds[2]` if we replaced `client` above,
+        // and handle `POLLERR | POLLNVAL` so a broken socket never busy-loops.
+        if !accepted_new_client
+            && nfds == 3
+            && let Some(stream) = &client
+        {
+            let revents = pollfds[2].revents;
+            if revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
+                client = None;
+                client_outbound.clear();
+            } else if revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+                let mut buf = [0u8; 4096];
+                match stream_read(stream, &mut buf) {
+                    Ok(0) => {
+                        client = None;
+                        client_outbound.clear();
+                    }
+                    Ok(n) => {
+                        let room = MAX_PENDING_INPUT.saturating_sub(pending_input.len());
+                        pending_input.extend_from_slice(&buf[..n.min(room)]);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => {
+                        client = None;
+                        client_outbound.clear();
+                    }
                 }
-                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => client = None,
             }
         }
 
@@ -189,21 +251,23 @@ enum BackendRead {
 
 fn read_backend(
     backend: &mut UnixStream,
+    buf: &mut [u8],
     log: &mut File,
+    log_len: &mut u64,
     mut client: Option<&mut UnixStream>,
+    client_outbound: &mut Vec<u8>,
 ) -> BackendRead {
-    let mut buf = [0u8; READ_CHUNK];
-    match backend.read(&mut buf) {
+    match backend.read(buf) {
         Ok(0) => BackendRead::Closed,
         Ok(n) => {
             let data = &buf[..n];
-            if write_log(log, data).is_err() {
+            if write_log(log, log_len, data).is_err() {
                 // Logging is the reason the relay exists. A broken log is a
                 // hard error for the relay; the VM itself keeps running.
                 return BackendRead::Closed;
             }
             if let Some(stream) = client.as_mut()
-                && write_client(stream, data).is_err()
+                && queue_client_output(stream, client_outbound, data).is_err()
             {
                 return BackendRead::ClientGone;
             }
@@ -218,29 +282,103 @@ fn stream_read(stream: &UnixStream, buf: &mut [u8]) -> std::io::Result<usize> {
     (&*stream).read(buf)
 }
 
-fn write_client(stream: &mut UnixStream, data: &[u8]) -> std::io::Result<()> {
-    stream.set_nonblocking(false)?;
-    stream.set_write_timeout(Some(Duration::from_millis(500)))?;
-    stream.write_all(data)?;
-    stream.set_nonblocking(true)?;
+fn queue_client_output(
+    stream: &mut UnixStream,
+    outbound: &mut Vec<u8>,
+    data: &[u8],
+) -> std::io::Result<()> {
+    if outbound.is_empty() {
+        match stream.write(data) {
+            Ok(n) if n == data.len() => return Ok(()),
+            Ok(n) => {
+                outbound.extend_from_slice(&data[n..]);
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                outbound.extend_from_slice(data);
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    if outbound.len().saturating_add(data.len()) > MAX_CLIENT_OUTBOUND {
+        // Drop a stalled client instead of letting outbound memory grow without
+        // bound or stalling the serial backend.
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "client outbound buffer full",
+        ));
+    }
+    outbound.extend_from_slice(data);
+    flush_client_outbound(stream, outbound)
+}
+
+fn flush_client_outbound<W: Write>(stream: &mut W, outbound: &mut Vec<u8>) -> std::io::Result<()> {
+    let mut written = 0;
+    while written < outbound.len() {
+        match stream.write(&outbound[written..]) {
+            Ok(0) => {
+                outbound.drain(..written);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "client socket closed",
+                ));
+            }
+            Ok(n) => written += n,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(err) => {
+                outbound.drain(..written);
+                return Err(err);
+            }
+        }
+    }
+    outbound.drain(..written);
     Ok(())
 }
 
-fn write_log(log: &mut File, data: &[u8]) -> std::io::Result<()> {
+fn write_log(log: &mut File, log_len: &mut u64, data: &[u8]) -> std::io::Result<()> {
+    if log_len.saturating_add(data.len() as u64) > MAX_LOG_BYTES {
+        rotate_log_in_place(log, log_len)?;
+    }
+    log.seek(SeekFrom::End(0))?;
     log.write_all(data)?;
-    log.flush()
+    log.flush()?;
+    *log_len = log_len.saturating_add(data.len() as u64);
+    Ok(())
 }
 
-fn attach_client(mut stream: UnixStream, log: &mut File) -> Result<UnixStream> {
-    stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-    stream.set_nonblocking(false)?;
-    replay_log(log, &mut stream)?;
+/// Retain only the newest [`MAX_REPLAY_BYTES`] tail when the serial log hits
+/// [`MAX_LOG_BYTES`], preventing a flooding guest from filling the host disk.
+fn rotate_log_in_place(log: &mut File, log_len: &mut u64) -> std::io::Result<()> {
+    let len = log.metadata()?.len();
+    let keep = len.min(MAX_REPLAY_BYTES);
+    let mut tail = Vec::with_capacity(keep as usize);
+    if keep > 0 {
+        log.seek(SeekFrom::Start(len - keep))?;
+        log.take(keep).read_to_end(&mut tail)?;
+    }
+    log.set_len(0)?;
+    log.seek(SeekFrom::Start(0))?;
+    log.write_all(&tail)?;
+    log.flush()?;
+    *log_len = tail.len() as u64;
+    Ok(())
+}
+
+fn attach_client(
+    mut stream: UnixStream,
+    log: &mut File,
+    outbound: &mut Vec<u8>,
+) -> Result<UnixStream> {
     stream.set_nonblocking(true)?;
+    replay_log(log, &mut stream, outbound)?;
     Ok(stream)
 }
 
-/// Copy the tail of the session log to a fresh client.
-fn replay_log(log: &mut File, stream: &mut UnixStream) -> Result<()> {
+/// Queue the tail of the session log to a fresh client without blocking the
+/// relay event loop.
+fn replay_log(log: &mut File, stream: &mut UnixStream, outbound: &mut Vec<u8>) -> Result<()> {
     let len = log.metadata()?.len();
     if len == 0 {
         return Ok(());
@@ -255,7 +393,7 @@ fn replay_log(log: &mut File, stream: &mut UnixStream) -> Result<()> {
         if read == 0 {
             break;
         }
-        stream.write_all(&buf[..read])?;
+        queue_client_output(stream, outbound, &buf[..read])?;
         remaining -= read as u64;
     }
     Ok(())
@@ -314,7 +452,7 @@ fn bind_frontend(path: &Path) -> Result<UnixListener> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        fs::create_dir_all(parent)
+        crate::shared::fs::create_private_dir(parent)
             .with_context(|| format!("failed to create {}", parent.display()))?;
     }
     // Create the socket without group/other access from the very first instant.
@@ -329,10 +467,12 @@ fn bind_frontend(path: &Path) -> Result<UnixListener> {
 }
 
 fn open_log(path: &Path) -> Result<File> {
+    // Open with `read + write` (seeking to end on writes) instead of O_APPEND
+    // so `rotate_log_in_place` can truncate and rewrite the tail cleanly.
     OpenOptions::new()
         .create(true)
         .read(true)
-        .append(true)
+        .write(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)
@@ -415,7 +555,8 @@ mod tests {
 
         let path = dir.path().join("real.log");
         let mut log = open_log(&path).unwrap();
-        write_log(&mut log, b"boot\n").unwrap();
+        let mut log_len = 0;
+        write_log(&mut log, &mut log_len, b"boot\n").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"boot\n");
         let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
@@ -428,10 +569,111 @@ mod tests {
         fs::write(&log_path, b"boot complete\n").unwrap();
         let mut log = open_log(&log_path).unwrap();
         let (mut reader, mut writer) = UnixStream::pair().unwrap();
-        replay_log(&mut log, &mut writer).unwrap();
+        let mut outbound = Vec::new();
+        replay_log(&mut log, &mut writer, &mut outbound).unwrap();
+        if !outbound.is_empty() {
+            flush_client_outbound(&mut writer, &mut outbound).unwrap();
+        }
         drop(writer);
         let mut out = Vec::new();
         reader.read_to_end(&mut out).unwrap();
         assert_eq!(out, b"boot complete\n");
+    }
+
+    #[test]
+    fn flush_client_outbound_drains_partial_writes() {
+        struct Chunked {
+            written: Vec<u8>,
+            chunk: usize,
+        }
+
+        impl Write for Chunked {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.chunk);
+                self.written.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Chunked {
+            written: Vec::new(),
+            chunk: 3,
+        };
+        let mut outbound = b"abcdefghij".to_vec();
+        flush_client_outbound(&mut writer, &mut outbound).unwrap();
+        assert!(outbound.is_empty(), "a drained buffer keeps no bytes");
+        assert_eq!(writer.written, b"abcdefghij");
+    }
+
+    #[test]
+    fn flush_client_outbound_keeps_the_unwritten_tail() {
+        struct Blocked {
+            written: Vec<u8>,
+            limit: usize,
+        }
+
+        impl Write for Blocked {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written.len() == self.limit {
+                    return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+                }
+                let n = buf.len().min(self.limit - self.written.len());
+                self.written.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Blocked {
+            written: Vec::new(),
+            limit: 4,
+        };
+        let mut outbound = b"abcdefghij".to_vec();
+        flush_client_outbound(&mut writer, &mut outbound).unwrap();
+        assert_eq!(writer.written, b"abcd");
+        assert_eq!(
+            outbound, b"efghij",
+            "only the bytes written so far are drained"
+        );
+    }
+
+    #[test]
+    fn flush_client_outbound_keeps_the_tail_after_write_zero() {
+        struct Closed {
+            written: Vec<u8>,
+            limit: usize,
+        }
+
+        impl Write for Closed {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.written.len() == self.limit {
+                    return Ok(0);
+                }
+                let n = buf.len().min(self.limit - self.written.len());
+                self.written.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut writer = Closed {
+            written: Vec::new(),
+            limit: 4,
+        };
+        let mut outbound = b"abcdefghij".to_vec();
+        let err = flush_client_outbound(&mut writer, &mut outbound).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WriteZero);
+        assert_eq!(writer.written, b"abcd");
+        assert_eq!(outbound, b"efghij");
     }
 }

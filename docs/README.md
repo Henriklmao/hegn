@@ -1,80 +1,56 @@
 # hegn documentation
 
-This is the full documentation for hegn. The [project README](../README.md) has
-the short version.
+User and developer documentation for **hegn**. For a quick overview, see the
+[project README](../README.md).
 
-## User guides
+The **TUI (`hegn`)** is the primary way to use hegn. Every workflow also has a scriptable CLI
+counterpart documented in the [CLI reference](cli-reference.md).
 
-| Document | What's in it |
+## Start & daily use
+
+| Document | What you find there |
 | --- | --- |
-| [Installation](installation.md) | Requirements, install methods, upgrading |
-| [Getting started](getting-started.md) | First VM, first project, harness presets |
-| [Projects, VMs and workspaces](projects-and-vms.md) | Membership, imports, forks, deleting, read-only exports |
-| [Harnesses and profiles](harnesses.md) | Harness presets, profiles, skill sync, launch commands |
-| [Sessions, attach and logs](sessions-and-logs.md) | SSH sessions, the serial console, session logs |
-| [Configuration](configuration.md) | `config.toml`, `vm.toml`, project `hegn.toml`, environment variables |
-| [TUI guide](tui.md) | Screens and keyboard shortcuts |
-| [CLI reference](cli-reference.md) | All commands, flags and exit codes |
-| [Snapshots](snapshots.md) | Manual snapshots, boot fingerprints and automatic resume |
-| [Networking](networking.md) | Control TAP for SSH, guarded network, local LLM endpoints, host firewalls |
-| [VM images](vm-images.md) | Pinned images, verification, guest login |
-| [Security](security.md) | Isolation, guardrails, limits |
-| [Troubleshooting](troubleshooting.md) | Common problems and log locations |
-| [Resource usage](resources.md) | Memory, disk and CPU cost |
-| [Migrating to v2](migration-v2.md) | Hard cut from one-project-per-VM, legacy state |
-| [LLM setup guide](llm-setup.md) | Installation steps for coding agents |
+| [Installation](installation.md) | Host requirements, AUR, release binaries, source builds, upgrades |
+| [Getting started](getting-started.md) | Host setup, first VM, first project, first agent session |
+| [TUI guide](tui.md) | Every screen, keybinding, mouse gesture, and modal |
+| [Projects, VMs & workspaces](projects-and-vms.md) | Multi-project VMs, imports, clones vs worktrees, read-only exports |
+| [Sessions, attach & logs](sessions-and-logs.md) | herdr/tmux tabs, SSH sessions, serial recovery console, logs |
 
-## Developer documentation
+## Configuration & features
 
-| Document | What's in it |
+| Document | What you find there |
 | --- | --- |
-| [Architecture](architecture.md) | Design goals, modules, lifecycle flows, safety invariants, CI |
-| [Multi-project VMs](design/multi-project-vms.md) | Design record for many projects per VM, SSH sessions, clones/worktrees, snapshots and migration |
+| [Harnesses & profiles](harnesses.md) | Agent presets, toolchain profiles, API keys, skill sync, launch commands |
+| [Configuration](configuration.md) | TUI settings editor, `config.toml`, `vm.toml`, `hegn.toml`, env vars |
+| [Snapshots](snapshots.md) | Manual snapshots, automatic resume, boot fingerprints |
+| [Networking](networking.md) | Control TAP, guarded data TAP, host firewalls, local LLM endpoints |
+| [Security](security.md) | Isolation model, `tirith-core` guardrails, known limits |
+| [VM images](vm-images.md) | Pinned kernel/rootfs, SHA-256 checks, guest login |
 
-## Features in detail
+## Reference & troubleshooting
 
-- **Project, VM, workspace:** a project is a host directory. A VM is a named tool
-  profile and runtime that hosts zero or more projects. A workspace is the
-  concrete checkout exported for a project: the project itself, a clone, or a
-  worktree. See [Projects, VMs and workspaces](projects-and-vms.md).
-- **Isolation:** each VM runs in Cloud Hypervisor with its own kernel and root
-  filesystem. The hypervisor runs with seccomp and Landlock. See
-  [Security](security.md).
-- **One export per project:** a sandboxed `virtiofsd` shares each project
-  separately. Projects are mounted at `/projects/<slug>`; `/workspace` is a
-  guest-side symlink to the VM's primary project. Never export a parent
-  directory to get more projects.
-- **Membership is private:** assignments, read-only flags and fork lineage live
-  in `<state_dir>/projects.toml`, outside every exported directory. A repo-local
-  `hegn.toml` only carries launch and presentation preferences.
-- **Multiple VMs:** VMs are independent. Each has its own settings, sockets,
-  private rootfs and snapshots. Session logs are shared and can be filtered per
-  VM. A project belongs to at most one VM.
-- **Parallel workspaces:** independent git clones are the default fork. Nested
-  git worktrees are opt-in and share git state with their parent.
-- **Harness profiles and skills:** API keys, files and skills are copied into
-  each VM. See [Harnesses and profiles](harnesses.md#harness-profiles).
-- **Settings editor:** `F4` (global), `F5` (VM) and `F6` (project) open
-  interactive editors. See [Configuration](configuration.md#settings-editor).
-- **Snapshots:** save and restore the full VM state, plus automatic checkpoints.
-  A boot fingerprint invalidates membership or resource changes. See
-  [Snapshots](snapshots.md).
-- **SSH by default:** every VM has a control TAP for SSH, with one guest PTY per
-  session. The serial console remains the boot and recovery channel
-  (`--serial`). The control link has no egress. See
-  [Sessions, attach and logs](sessions-and-logs.md) and
-  [Networking](networking.md).
-- **Guarded network:** the data TAP reaches only the public web and DNS. See
-  [Networking](networking.md).
-- **Command guardrails:** checks for homoglyphs, secret exfiltration, encoded
-  payloads and destructive operations. Every `/projects/*` root and `/workspace`
-  is treated as workspace. See [Security](security.md#command-guardrails).
-- **Project picker:** fuzzy filter, git status and VM badges, session history,
-  and one-key launch into `$EDITOR` or `lazygit`. See [TUI guide](tui.md).
-- **Project import and scaffolding:** import existing repositories by symlink, or
-  create a project with `AGENTS.md`, `README.md`, git and a VM assignment. See
-  [Projects, VMs and workspaces](projects-and-vms.md#importing-a-project).
-- **Pinned VM images:** the official upstream kernel and cloud image, verified with
-  SHA-256. See [VM images](vm-images.md).
-- **Machine-readable output:** `--json` for most commands, plus meaningful exit
-  codes. See [CLI reference](cli-reference.md).
+| Document | What you find there |
+| --- | --- |
+| [CLI reference](cli-reference.md) | All commands, flags, `--json` output, exit codes |
+| [Troubleshooting](troubleshooting.md) | `hegn doctor`, permission repairs, network/SSH fixes, log paths |
+| [Resource usage](resources.md) | Memory, disk, CPU cost, and `hegn benchmark` |
+| [Migrating to v2](migration-v2.md) | Upgrading from v1 or pre-SSH v2 |
+| [LLM setup guide](llm-setup.md) | Non-interactive setup checklist for coding agents |
+
+## Contributors
+
+| Document | What you find there |
+| --- | --- |
+| [Architecture](architecture.md) | Codebase map, lifecycle flows, safety invariants, CI |
+| [Multi-project VMs](design/multi-project-vms.md) | Design record for multi-project VMs, SSH, clones/worktrees, snapshots |
+
+## Core model in four sentences
+
+- **VM is the boundary:** A VM hosts zero or more projects and shares one kernel, rootfs, toolchain,
+  and guest user (`ssh_user`). Separate VMs give hard isolation.
+- **One export per project:** Each project is exported separately via sandboxed `virtiofsd` to
+  `/projects/<slug>`. Membership lives privately in `~/.local/state/hegn/projects.toml`.
+- **SSH by default, serial for recovery:** Interactive attaches and herdr/tmux launches open
+  parallel SSH sessions over an isolated control TAP; `--serial` opens the boot/recovery console.
+- **No VM, no work:** A missing VM, hypervisor, or network guard is always a hard error — hegn
+  never falls back to running on the host.

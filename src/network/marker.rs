@@ -1,9 +1,14 @@
 //! Root-written readiness marker that vouches for the active network guard.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Upper bound for the readiness marker JSON payload.
+const MAX_MARKER_BYTES: u64 = 64 * 1024;
+static MARKER_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -53,8 +58,13 @@ pub fn ready_marker() -> Option<ReadyMarker> {
 /// Kept separate from [`marker_path`] so tests can exercise the file-level
 /// safety checks (symlinks, ownership) without touching `/run`.
 fn ready_marker_at(path: &Path) -> Option<ReadyMarker> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_MARKER_BYTES {
         return None;
     }
     #[cfg(unix)]
@@ -66,7 +76,13 @@ fn ready_marker_at(path: &Path) -> Option<ReadyMarker> {
             return None;
         }
     }
-    let raw = fs::read_to_string(path).ok()?;
+    let mut raw = String::new();
+    file.take(MAX_MARKER_BYTES + 1)
+        .read_to_string(&mut raw)
+        .ok()?;
+    if raw.len() as u64 > MAX_MARKER_BYTES {
+        return None;
+    }
     parse_marker(&raw)
 }
 
@@ -154,25 +170,48 @@ fn guard_ready_with(
 /// already visible with `nft list` to root), and the file must stay root-owned.
 pub(super) fn write_marker(path: &Path, marker: &ReadyMarker) -> Result<()> {
     let raw = serde_json::to_vec_pretty(marker)?;
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    file.write_all(&raw)?;
-    // The process umask may be 077; set the mode on the open descriptor so the
-    // unprivileged doctor can always read the marker.
-    #[cfg(unix)]
+    // Refuse a symlink at the destination path before writing a temp sibling.
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o644))
-            .with_context(|| format!("failed to set marker permissions on {}", path.display()))?;
+        anyhow::bail!("refusing symlinked marker path {}", path.display());
     }
-    file.sync_all()?;
-    Ok(())
+    let dir = path
+        .parent()
+        .with_context(|| format!("marker path {} has no parent", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("network.json");
+    let seq = MARKER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o644)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temp)
+            .with_context(|| format!("failed to write {}", temp.display()))?;
+        file.write_all(&raw)?;
+        // The process umask may be 077; set the mode on the open descriptor so
+        // the unprivileged doctor can always read the marker.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o644))
+                .with_context(|| {
+                    format!("failed to set marker permissions on {}", temp.display())
+                })?;
+        }
+        file.sync_all()?;
+        fs::rename(&temp, path).with_context(|| format!("failed to replace {}", path.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(test)]

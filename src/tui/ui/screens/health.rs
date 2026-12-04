@@ -26,16 +26,12 @@ pub(crate) fn render_health(frame: &mut Frame, app: &App, area: Rect, number: us
     lines.push(Line::from(vec![
         Span::styled(" images    ", Style::default().fg(MUTED)),
         Span::styled(
-            if app.config.vm_assets_ready() {
+            if app.assets_ready {
                 "pinned · ready"
             } else {
                 "missing · run doctor"
             },
-            Style::default().fg(if app.config.vm_assets_ready() {
-                GREEN
-            } else {
-                YELLOW
-            }),
+            Style::default().fg(if app.assets_ready { GREEN } else { YELLOW }),
         ),
     ]));
     let age = vm

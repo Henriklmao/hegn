@@ -4,14 +4,13 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 
 use crate::tui::app::{ActionId, App, FooterHit, ScrollHit};
 
-use super::super::screens::footer::{FooterDef, hint_buttons};
 use super::super::text::fit_line;
-use super::super::theme::{CYAN, MUTED, ON_ACCENT, RED, TEXT, YELLOW, centered};
-use super::super::widgets::{render_scrolled, scroll_pane};
+use super::super::theme::{CYAN, MUTED, ON_ACCENT, RED, TEXT, YELLOW};
+use super::super::widgets::{Chrome, Hint, chrome, hint_line, render_scrolled, scroll_pane};
 
 pub(crate) fn render_security(
     frame: &mut Frame,
@@ -19,28 +18,19 @@ pub(crate) fn render_security(
     prompt: &crate::tui::app::SecurityPrompt,
     area: Rect,
 ) -> (Vec<FooterHit>, Option<ScrollHit>) {
-    let rect = centered(area, 82, 80);
-    frame.render_widget(Clear, rect);
     let blocked = prompt.inspection.decision == crate::security::Decision::Block;
     let color = if blocked { RED } else { YELLOW };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(color))
-        .title(Span::styled(
-            " security alert · tirith-core ",
-            Style::default().fg(color).add_modifier(Modifier::BOLD),
-        ))
-        .style(Style::default());
-    let inner = block.inner(rect);
-    frame.render_widget(block, rect);
-
+    let inner = chrome(
+        frame,
+        area,
+        &Chrome::new("security alert · tirith-core", 82, 80),
+    );
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
-            Constraint::Length(3),
+            Constraint::Length(1),
         ])
         .spacing(1)
         .split(inner);
@@ -114,26 +104,19 @@ pub(crate) fn render_security(
     let pane = scroll_pane(chunks[1], lines.len(), prompt.scroll);
     render_scrolled(frame, app, &pane, lines);
 
-    let footer = hint_buttons(
+    let footer = hint_line(
         frame,
         app,
         chunks[2],
         &[
-            FooterDef {
-                key: "a",
-                label: "Allow once",
-                action: ActionId::Allow,
-            },
-            FooterDef {
-                key: "c",
-                label: "Checkpoint + allow",
-                action: ActionId::Checkpoint,
-            },
-            FooterDef {
-                key: "d",
-                label: "Deny",
-                action: ActionId::Deny,
-            },
+            Hint::new("a", "allow", ActionId::Allow, "—"),
+            Hint::new(
+                "c",
+                "Checkpoint + allow",
+                ActionId::Checkpoint,
+                "git branch hegn/checkpoint-*",
+            ),
+            Hint::new("d", "deny", ActionId::Deny, "—"),
         ],
     );
     (footer, pane.hit)
@@ -141,7 +124,7 @@ pub(crate) fn render_security(
 
 #[cfg(test)]
 mod tests {
-    use crate::security::{Decision, Finding, Inspection, SecurityEngine, Severity};
+    use crate::security::{Decision, Finding, Inspection, Severity};
     use crate::tui::app::{Modal, SecurityPrompt};
     use crate::tui::ui::test_support::*;
     use std::path::PathBuf;
@@ -149,18 +132,28 @@ mod tests {
     #[test]
     fn security_modal_renders_findings() {
         let (_dir, mut app) = app();
-        let engine = SecurityEngine::default();
         app.modal = Some(Modal::Security(SecurityPrompt {
-            command: "rm -rf /workspace".into(),
+            command: "rm -rf /projects/parser".into(),
             project: PathBuf::from("/projects/demo"),
-            inspection: engine.inspect("rm -rf /workspace", None),
+            inspection: Inspection {
+                decision: Decision::Block,
+                findings: vec![Finding {
+                    rule: "workspace_destructive".into(),
+                    severity: Severity::High,
+                    title: "recursive delete of the workspace".into(),
+                    description: "Deleting a workspace project destroys every uncommitted change."
+                        .into(),
+                }],
+                destructive: true,
+                suggest_checkpoint: true,
+            },
             error: None,
             scroll: 0,
         }));
         let (text, _) = render(&app);
         assert!(text.contains("security alert"));
         assert!(text.contains("BLOCKED"));
-        assert!(text.contains("rm -rf /workspace"));
+        assert!(text.contains("rm -rf /projects/parser"));
         assert!(text.contains("workspace"));
     }
 
@@ -206,9 +199,9 @@ mod tests {
             text.contains("Destructive operation: create a git checkpoint"),
             "{text}"
         );
-        assert!(text.contains("<a> Allow once"), "{text}");
+        assert!(text.contains("<a> allow"), "{text}");
         assert!(text.contains("<c> Checkpoint + allow"), "{text}");
-        assert!(text.contains("<d> Deny"), "{text}");
+        assert!(text.contains("<d> deny"), "{text}");
         assert!(
             hits.footer
                 .iter()

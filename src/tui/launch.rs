@@ -23,7 +23,7 @@ pub(super) fn launch_agent(
     project: std::path::PathBuf,
 ) -> Result<()> {
     let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
-    let action = match launch::action(&spec, &vm, &project, &hegn) {
+    let action = match launch::action(&spec, &vm, &project, &hegn, None, None) {
         Ok(action) => action,
         Err(err) => {
             app.toast(format!("launch failed: {err}"), ToastLevel::Error);
@@ -43,8 +43,15 @@ pub(super) fn launch_agent(
         LaunchAction::External { vm, command, bar } => {
             // `bar` belongs to the serial console and has no SSH equivalent.
             let _ = bar;
-            let result =
-                super::effects::attach_ssh_session(terminal, &app.config, &vm, command.as_deref());
+            let guest_path = app.project_guest_path(&project);
+            let result = super::effects::attach_ssh_session(
+                terminal,
+                &app.config,
+                &vm,
+                Some(&project),
+                guest_path.as_deref(),
+                command.as_deref(),
+            );
             // The SSH guard cleared the title; the event loop will not rewrite
             // it because its cached title is unchanged.
             let _ = super::terminal::set_title(terminal, &app.window_title());
@@ -53,10 +60,13 @@ pub(super) fn launch_agent(
                     format!("returned from SSH session to {vm}"),
                     ToastLevel::Info,
                 ),
-                Err(err) => app.toast(
-                    format!("SSH launch in {vm} failed: {err:#}"),
-                    ToastLevel::Error,
-                ),
+                Err(err) => {
+                    app.vm.note = None;
+                    app.toast(
+                        format!("SSH launch in {vm} failed: {err:#}"),
+                        ToastLevel::Error,
+                    );
+                }
             }
         }
         LaunchAction::Spawn { program, args } => {
@@ -78,15 +88,78 @@ pub(super) fn launch_agent(
                 Err(err) => app.toast(format!("{program} launch failed: {err}"), ToastLevel::Error),
             }
         }
-        LaunchAction::Herdr { pane_command, cwd } => {
-            app.detach_console();
-            match launch::spawn_herdr(&pane_command, &cwd) {
-                Ok(()) => app.toast(format!("launched {} in herdr", spec.name), ToastLevel::Info),
+        LaunchAction::HerdrTab {
+            command,
+            cwd,
+            label,
+        } => {
+            // The parent TUI keeps running: the new tab takes over.
+            match launch::spawn_herdr_tab(&command, &cwd, &label) {
+                Ok(()) => app.toast(format!("opened tab: {label}"), ToastLevel::Info),
                 Err(err) => app.toast(format!("herdr launch failed: {err:#}"), ToastLevel::Error),
             }
         }
     }
     Ok(())
+}
+
+/// Open a detached multiplexer tab/window that attaches to `vm`.
+///
+/// Used by the TUI's plain attach path when the configured integration is
+/// herdr or tmux. The TUI is not suspended.
+pub(super) fn attach_multiplexed(
+    app: &mut App,
+    vm: &str,
+    project: Option<&std::path::Path>,
+) -> Result<String> {
+    let registry = crate::vm::registry::VmRegistry::new(app.config.clone());
+    let target = registry.store().load(vm)?;
+    let summary = registry.summary(target);
+    let project = project.filter(|path| !path.as_os_str().is_empty());
+    if let Some(path) = project
+        && !path.exists()
+    {
+        anyhow::bail!("project {} no longer exists; reopen it", path.display());
+    }
+    // The tab/window is named after the project, not the VM: one VM can host
+    // several projects and several tabs can point at the same VM.
+    let label_project = project
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| (!summary.project.as_os_str().is_empty()).then(|| summary.project.clone()));
+    let cwd = label_project
+        .clone()
+        .unwrap_or_else(|| app.config.projects_root.clone());
+    let label = launch::tab_label(label_project.as_deref(), &cwd, vm);
+    let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let spec = LaunchSpec {
+        name: "attach".into(),
+        command: String::new(),
+        integration: app.config.launch.integration,
+        bar: true,
+    };
+    let action = launch::action(&spec, vm, &cwd, &hegn, project, Some(&label))?;
+    match action {
+        LaunchAction::Spawn { program, args } => {
+            let child = Command::new(&program)
+                .args(&args)
+                .spawn()
+                .with_context(|| format!("failed to run {program}"))?;
+            // Do not wait for the multiplexer client: the TUI keeps running
+            // while the new window owns the session. Dropping the handle leaves
+            // the detached process alive.
+            drop(child);
+            Ok(format!("opened tmux window: {label}"))
+        }
+        LaunchAction::HerdrTab {
+            command,
+            cwd,
+            label,
+        } => {
+            launch::spawn_herdr_tab(&command, &cwd, &label)?;
+            Ok(format!("opened tab: {label}"))
+        }
+        other => anyhow::bail!("integration resolved to an unsupported attach action: {other:?}"),
+    }
 }
 
 /// Type an embedded launch command into the serial console.
@@ -185,5 +258,25 @@ mod tests {
         let err = send_embedded_command(&mut app, "opencode").unwrap_err();
 
         assert!(err.to_string().contains("open the terminal"), "{err}");
+    }
+
+    #[test]
+    fn multiplexed_attach_refuses_a_vanished_project() {
+        let (_dir, mut app) = test_app();
+        crate::vm::config::VmStore::new(&app.config)
+            .save(&crate::vm::config::VmConfig::from_config(
+                &app.config,
+                "rust",
+                Some(crate::config::Harness::Shell),
+            ))
+            .unwrap();
+        let vanished = app.config.projects_root.join("gone");
+
+        let err = attach_multiplexed(&mut app, "rust", Some(&vanished))
+            .expect_err("a vanished project must not be substituted");
+
+        let err = err.to_string();
+        assert!(err.contains("no longer exists; reopen it"), "{err}");
+        assert!(err.contains("gone"), "{err}");
     }
 }
