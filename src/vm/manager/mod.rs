@@ -42,6 +42,7 @@ mod args;
 pub mod autosave;
 mod cleanup;
 mod core;
+pub mod idle;
 mod membership;
 mod paths;
 mod plan;
