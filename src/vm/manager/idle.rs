@@ -13,11 +13,32 @@
 //! The `run_worker` loop lives below the pure parsers so the sampling and
 //! state-machine decisions stay testable without sleeping or touching `/proc`.
 
+use std::fs::OpenOptions;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::Command;
 use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+
+use crate::config::Config;
+use crate::shared::fs::read_to_string_bounded;
+use crate::shared::process::executable_matches;
+use crate::vm::config::{VmConfig, VmStore};
+use crate::vm::hypervisor::VmState;
+use crate::vm::registry::VmRegistry;
+
+use super::paths::VmPaths;
+use super::process::read_pid;
+use super::suspended::SuspendReason;
+use super::util::{append_event_log, write_private};
 
 /// Hidden first argument used to start the worker from [`spawn`].
 pub const INTERNAL_ARG: &str = "__idlewatch";
+
+/// How often the worker probes SSH, guest CPU and the VMM state.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// TCP connection state `ESTABLISHED` in `/proc/net/tcp*`.
 const TCP_ESTABLISHED: &str = "01";
@@ -247,6 +268,275 @@ fn requested_in(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     args.into_iter()
         .nth(1)
         .is_some_and(|arg| arg == INTERNAL_ARG)
+}
+
+/// Entry point for the detached worker, called from `main`.
+pub fn run_from_current_args() -> Result<()> {
+    let vm = parse_args(std::env::args_os().skip(2)).context("invalid idle-suspend arguments")?;
+    let config = Config::load()?;
+    run_worker(&config, &vm)
+}
+
+fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<String> {
+    let mut vm = None;
+    let mut args = args.peekable();
+    while let Some(flag) = args.next() {
+        match flag.to_str() {
+            Some("--vm") => {
+                vm = Some(
+                    args.next()
+                        .context("missing value for --vm")?
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("VM name is not valid UTF-8"))?,
+                );
+            }
+            _ => bail!("unknown idle-suspend argument {flag:?}"),
+        }
+    }
+    let vm = vm.context("missing --vm")?;
+    if vm.is_empty() {
+        bail!("VM name must not be empty");
+    }
+    Ok(vm)
+}
+
+/// Does `pid` still run an idle-suspend worker?
+pub fn process_matches(pid: u32, binary: &Path) -> bool {
+    if !executable_matches(pid, binary) {
+        return false;
+    }
+    let Ok(cmdline) = std::fs::read(format!("/proc/{pid}/cmdline")) else {
+        return false;
+    };
+    cmdline
+        .split(|byte| *byte == 0)
+        .any(|arg| arg == INTERNAL_ARG.as_bytes())
+}
+
+/// Start the worker for a VM that is already running.
+///
+/// Returns the existing pid when a matching worker is still alive, `0` when
+/// idle suspension is disabled, and otherwise the new pid. A stale pid file is
+/// replaced. The child is left detached; a reaper thread avoids a zombie while
+/// the parent (usually the TUI) is alive.
+pub(crate) fn spawn(_config: &Config, vm: &VmConfig, paths: &VmPaths) -> Result<u32> {
+    if !vm.suspend_on_idle {
+        return Ok(0);
+    }
+    let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
+    spawn_with(&exe, vm, paths)
+}
+
+/// Spawn the worker executable. Split out so tests can inject a short-lived
+/// process instead of launching the real hegn binary.
+fn spawn_with(exe: &Path, vm: &VmConfig, paths: &VmPaths) -> Result<u32> {
+    if let Some(pid) = read_pid(&paths.idle_pid)
+        && process_matches(pid, exe)
+    {
+        return Ok(pid);
+    }
+    let stderr = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&paths.idle_log)
+        .with_context(|| format!("failed to open {}", paths.idle_log.display()))?;
+    let mut child = Command::new(exe)
+        .arg(INTERNAL_ARG)
+        .arg("--vm")
+        .arg(&vm.name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr))
+        .spawn()
+        .context("failed to spawn the idle-suspend worker")?;
+    let pid = child.id();
+    if let Err(err) = write_private(&paths.idle_pid, pid.to_string()) {
+        // Without the pid file the worker cannot be stopped or replaced by
+        // identity, so do not leak it.
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err).context("failed to record the idle-suspend pid");
+    }
+    reaper(child);
+    Ok(pid)
+}
+
+fn reaper(mut child: std::process::Child) {
+    let _ = std::thread::Builder::new()
+        .name("hegn-idle-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+/// Idle-suspend settings read from one VM's own `vm.toml`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct IdlePolicy {
+    enabled: bool,
+    timeout: Duration,
+    cpu_threshold: f64,
+}
+
+impl IdlePolicy {
+    fn for_vm(vm: &VmConfig) -> Self {
+        Self {
+            enabled: vm.suspend_on_idle,
+            timeout: Duration::from_secs(vm.idle_timeout_secs),
+            cpu_threshold: f64::from(vm.idle_cpu_percent),
+        }
+    }
+}
+
+/// Loop until the VM is deleted, disabled, stopped or suspended.
+///
+/// The policy is re-read from `vm.toml` on every iteration so a worker spawned
+/// by an older hegn, or one whose VM was reconfigured, obeys the current file.
+/// Paused or stopped VMs never accumulate idle time; a vanished VMM ends the
+/// worker instead of leaving it to probe a dead socket forever.
+fn run_worker(config: &Config, name: &str) -> Result<()> {
+    let store = VmStore::new(config);
+    let registry = VmRegistry::new(config.clone());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build the idle-suspend runtime")?;
+    let mut meter = CpuMeter::new();
+    let mut tracker = IdleTracker::new(SAMPLE_INTERVAL, 1.0);
+    let mut logged_missing_ip = false;
+    let mut logged_probe_error = false;
+
+    loop {
+        std::thread::sleep(SAMPLE_INTERVAL);
+
+        let vm = match store.load(name) {
+            Ok(vm) => vm,
+            // The VM was deleted while it was running.
+            Err(_) => return Ok(()),
+        };
+        let policy = IdlePolicy::for_vm(&vm);
+        if !policy.enabled {
+            return Ok(());
+        }
+        let manager = match registry.manager_by_name(name) {
+            Ok(manager) => manager,
+            Err(_) => return Ok(()),
+        };
+        if !manager.is_running() {
+            return Ok(());
+        }
+        match runtime.block_on(manager.vm_info()) {
+            Ok(info) if info.state == VmState::Running => {}
+            // Paused/stopped guests must not accumulate idle time.
+            Ok(_) => {
+                tracker.reset();
+                continue;
+            }
+            Err(_) => {
+                if !manager.is_running() {
+                    return Ok(());
+                }
+                tracker.reset();
+                continue;
+            }
+        }
+        tracker.set_policy(policy.timeout, policy.cpu_threshold);
+
+        let paths = manager.paths();
+        let Some(session) = manager.session() else {
+            tracker.reset();
+            continue;
+        };
+        let Some(guest_ip) = session.guest_ip else {
+            if !logged_missing_ip {
+                append_event_log(
+                    &paths.event_log,
+                    "idle: the session records no guest IP; automatic suspension stays disabled \
+                     for this boot",
+                );
+                logged_missing_ip = true;
+            }
+            tracker.reset();
+            continue;
+        };
+        let ssh_active = match ssh_activity(guest_ip) {
+            Ok(active) => active,
+            Err(err) => {
+                // A probe failure is uncertainty, and uncertainty is activity.
+                if !logged_probe_error {
+                    append_event_log(
+                        &paths.event_log,
+                        &format!(
+                            "idle: cannot inspect host TCP connections ({err:#}); treating the VM \
+                             as active"
+                        ),
+                    );
+                    logged_probe_error = true;
+                }
+                true
+            }
+        };
+        let now = Instant::now();
+        let cpu = sample_cpu(session.vm_pid, &mut meter, now);
+        let Some(idle) = tracker.observe(now, ssh_active, cpu) else {
+            continue;
+        };
+
+        let seconds = idle.as_secs();
+        append_event_log(
+            &paths.event_log,
+            &format!(
+                "idle: suspend triggered by {}s without an SSH session and host CPU at or below {}%",
+                seconds, policy.cpu_threshold
+            ),
+        );
+        match manager.suspend_blocking(SuspendReason::Idle) {
+            Ok(()) => {
+                remove_pid_file(&paths);
+                return Ok(());
+            }
+            Err(err) => {
+                append_event_log(
+                    &paths.event_log,
+                    &format!("idle: suspend failed, will retry later: {err:#}"),
+                );
+                tracker.reset();
+            }
+        }
+    }
+}
+
+/// Read the established SSH sessions to `guest_ip` from the host TCP tables.
+fn ssh_activity(guest_ip: Ipv4Addr) -> std::io::Result<bool> {
+    let tcp4 = read_to_string_bounded(Path::new("/proc/net/tcp"), 1024 * 1024)?;
+    // IPv6 is optional: an unreadable table cannot hide a control-TAP IPv4
+    // connection, so only the IPv4 failure is fatal.
+    let tcp6 = read_to_string_bounded(Path::new("/proc/net/tcp6"), 1024 * 1024).unwrap_or_default();
+    Ok(has_ssh_session(&tcp4, &tcp6, guest_ip))
+}
+
+fn sample_cpu(pid: u32, meter: &mut CpuMeter, now: Instant) -> Option<f64> {
+    if pid == 0 {
+        return None;
+    }
+    let path = format!("/proc/{pid}/stat");
+    let raw = read_to_string_bounded(Path::new(&path), 4096).ok()?;
+    let stat = parse_proc_stat(&raw)?;
+    meter.observe(now, stat)
+}
+
+/// Remove the pid file after a successful suspend.
+fn remove_pid_file(paths: &VmPaths) {
+    match std::fs::remove_file(&paths.idle_pid) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => append_event_log(
+            &paths.event_log,
+            &format!("idle: could not remove {}: {err}", paths.idle_pid.display()),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -539,5 +829,89 @@ mod tests {
         assert!(!requested_in(args(&["/usr/bin/hegn", "__autosnapshot"])));
         assert!(!requested_in(args(&["/usr/bin/hegn"])));
         assert!(!requested_in(args(&[INTERNAL_ARG])));
+    }
+
+    fn args_from(values: &[&str]) -> Result<String> {
+        parse_args(values.iter().map(std::ffi::OsString::from))
+    }
+
+    #[test]
+    fn parses_the_vm_argument_and_rejects_unknown_or_missing_values() {
+        assert_eq!(args_from(&["--vm", "demo"]).unwrap(), "demo");
+        assert!(args_from(&[]).is_err());
+        assert!(args_from(&["--vm"]).is_err());
+        assert!(args_from(&["--vm", ""]).is_err());
+        assert!(args_from(&["--unknown", "demo"]).is_err());
+    }
+
+    #[test]
+    fn process_match_requires_the_internal_argument() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(!process_matches(std::process::id(), &exe));
+        assert!(!process_matches(4_000_000_000, &exe));
+    }
+
+    #[test]
+    fn spawn_is_a_noop_when_idle_suspend_is_disabled() {
+        use crate::vm::manager::test_support::{config_with_assets, manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let mut vm = manager.vm().clone();
+        vm.suspend_on_idle = false;
+        let paths = manager.paths();
+        assert_eq!(spawn(manager.config(), &vm, &paths).unwrap(), 0);
+        assert!(!paths.idle_pid.exists());
+    }
+
+    #[test]
+    fn spawn_records_a_pid_when_idle_suspend_is_enabled() {
+        use crate::vm::manager::test_support::{config_with_assets, manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let mut vm = manager.vm().clone();
+        vm.suspend_on_idle = true;
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let pid = spawn_with(&exe, &vm, &paths).unwrap();
+        assert!(pid > 0);
+        assert_eq!(read_pid(&paths.idle_pid), Some(pid));
+    }
+
+    #[test]
+    fn the_policy_comes_from_the_vm() {
+        let vm = VmConfig {
+            suspend_on_idle: true,
+            idle_timeout_secs: 600,
+            idle_cpu_percent: 7,
+            ..VmConfig::default()
+        };
+        let policy = IdlePolicy::for_vm(&vm);
+        assert!(policy.enabled);
+        assert_eq!(policy.timeout, Duration::from_secs(600));
+        assert_eq!(policy.cpu_threshold, 7.0);
+
+        let disabled = VmConfig {
+            suspend_on_idle: false,
+            ..vm
+        };
+        assert!(!IdlePolicy::for_vm(&disabled).enabled);
+    }
+
+    #[test]
+    fn removing_a_missing_pid_file_is_not_an_error() {
+        use crate::vm::manager::test_support::{config_with_assets, manager};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+        remove_pid_file(&paths);
+        std::fs::write(&paths.idle_pid, b"123").unwrap();
+        remove_pid_file(&paths);
+        assert!(!paths.idle_pid.exists());
     }
 }
