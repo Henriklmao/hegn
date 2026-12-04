@@ -415,10 +415,9 @@ mod tests {
         assert_eq!(present.unit_path, path);
     }
 
-    fn recording_runner() -> (
-        std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>,
-        impl Fn(&[&str]) -> Result<()>,
-    ) {
+    type RecordedCalls = std::rc::Rc<std::cell::RefCell<Vec<Vec<String>>>>;
+
+    fn recording_runner() -> (RecordedCalls, impl Fn(&[&str]) -> Result<()>) {
         let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let recorded = std::rc::Rc::clone(&calls);
         let run = move |args: &[&str]| {
