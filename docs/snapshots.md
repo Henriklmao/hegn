@@ -50,6 +50,22 @@ fingerprint** matches. If none matches (or restore fails), hegn cold-boots and l
 
 ---
 
+## Idle suspend
+
+A VM can opt into automatic suspension with `suspend_on_idle = true` (defaults and ranges live in
+[Configuration](configuration.md)). A detached worker (`run/idle.pid`, stderr in `run/idle.log`)
+probes every 30 seconds and counts the VM idle only while **all** of these hold:
+
+- the VMM is alive and in the `running` state (paused and stopped guests never accumulate idle time),
+- the host has no established SSH connection to the guest's control IP on port 22,
+- the VMM's host CPU is at or below `idle_cpu_percent`.
+
+After `idle_timeout_secs` of continuous idle the worker checkpoints the guest, stops it, and writes
+`suspended.json` next to `vm.toml` with `reason = "idle"` and the checkpoint name. Any SSH
+connection, a CPU reading above the threshold, a paused/stopped VMM, an unreadable `/proc` probe or
+a missing guest IP resets the timer; uncertainty always counts as activity. The checkpoint and
+marker let a later start or attach resume the guest instead of cold-booting.
+
 ## Checkpoint on host shutdown
 
 `hegn doctor --fix` can install a **systemd user unit**

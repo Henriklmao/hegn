@@ -23,6 +23,7 @@ use crate::vm::cloud_init;
 use crate::vm::config::VmStore;
 use crate::vm::config::{SshUser, VmConfig};
 use crate::vm::manager::autosave;
+use crate::vm::manager::idle;
 use crate::vm::rootfs::prepare_rootfs;
 use crate::vm::virtiofs::VirtiofsProcess;
 
@@ -504,6 +505,12 @@ impl VmManager {
             append_event_log(
                 &paths.event_log,
                 &format!("autosnapshot: could not start worker: {err:#}"),
+            );
+        }
+        if let Err(err) = idle::spawn(&self.config, &self.vm, &paths) {
+            append_event_log(
+                &paths.event_log,
+                &format!("idle: could not start worker: {err:#}"),
             );
         }
         Ok(report)
