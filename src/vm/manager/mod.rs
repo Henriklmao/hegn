@@ -15,11 +15,13 @@
 //!   console-relay.pid
 //!   profile-virtiofs.pid
 //!   autosave.pid            detached periodic-snapshot worker
+//!   idle.pid                detached idle-suspend worker
 //!   session.json
 //!   membership.json         exported members of the running boot
 //!   cloud-hypervisor.log    VMM log
 //!   console-relay.log       relay stderr (diagnostics only)
 //!   autosave.log            autosnapshot worker stderr (diagnostics only)
+//!   idle.log                idle-suspend worker stderr (diagnostics only)
 //!   hegn.log                lifecycle/start diagnostics
 //!   hegn.lock               lifecycle flock
 //!   cloud-init.img          NoCloud seed for the official cloud images
