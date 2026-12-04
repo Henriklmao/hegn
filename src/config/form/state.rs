@@ -8,7 +8,9 @@ use std::path::PathBuf;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-use crate::config::{BackendKind, Config, Harness, NetworkMode, RootfsFormat, SecurityMode};
+use crate::config::{
+    BackendKind, Config, Harness, NetworkMode, QuitAction, RootfsFormat, SecurityMode,
+};
 use crate::shared::math::cycle_value;
 use crate::vm::config::{SshUser, VM_CONFIG_FILE, VmConfig};
 
@@ -207,6 +209,10 @@ impl ConfigForm {
                 ConfigField::SnapshotInterval => config.snapshot_interval_secs.to_string(),
                 ConfigField::SnapshotKeep => config.snapshot_keep.to_string(),
                 ConfigField::AutoResume => on_off(config.auto_resume),
+                ConfigField::SuspendOnIdle => on_off(config.suspend_on_idle),
+                ConfigField::IdleTimeout => config.idle_timeout_secs.to_string(),
+                ConfigField::IdleCpu => config.idle_cpu_percent.to_string(),
+                ConfigField::QuitAction => config.quit_action.label().to_string(),
                 ConfigField::RootfsFormat => config.rootfs_format.as_str().to_string(),
                 ConfigField::RootDevice => config.root_device.clone(),
                 ConfigField::CloudInit => on_off(config.cloud_init),
@@ -246,6 +252,10 @@ impl ConfigForm {
                 ConfigField::SharedTag => self.base.share_tag_prefix.clone(),
                 ConfigField::GuestProjectsBase => self.base.guest_projects_base.clone(),
                 ConfigField::ExtraPackages => list_value(&vm.extra_packages),
+                ConfigField::SuspendOnIdle => on_off(vm.suspend_on_idle),
+                ConfigField::IdleTimeout => vm.idle_timeout_secs.to_string(),
+                ConfigField::IdleCpu => vm.idle_cpu_percent.to_string(),
+                ConfigField::QuitAction => vm.quit_action.label().to_string(),
                 ConfigField::Project => vm.primary.clone().unwrap_or_else(|| "—".into()),
                 ConfigField::Workspace => "managed in projects.toml".into(),
                 ConfigField::RootfsPath => vm.rootfs_path(&self.base).display().to_string(),
@@ -536,6 +546,13 @@ impl ConfigForm {
                 ConfigField::Backend => {
                     config.backend = cycle_value(&BackendKind::ALL, &config.backend, dir.into())
                 }
+                ConfigField::QuitAction => {
+                    config.quit_action = if dir > 0 {
+                        config.quit_action.next()
+                    } else {
+                        cycle_value(&QuitAction::ALL, &config.quit_action, dir.into())
+                    };
+                }
                 _ => {}
             },
             Draft::Vm(vm) => match field {
@@ -550,6 +567,13 @@ impl ConfigForm {
                         SshUser::default_for(self.base.guest_credential_hardening)
                     });
                     vm.ssh_user = Some(cycle_value(&SshUser::ALL, &current, dir.into()));
+                }
+                ConfigField::QuitAction => {
+                    vm.quit_action = if dir > 0 {
+                        vm.quit_action.next()
+                    } else {
+                        cycle_value(&QuitAction::ALL, &vm.quit_action, dir.into())
+                    };
                 }
                 _ => {}
             },
@@ -572,8 +596,12 @@ impl ConfigForm {
                 config.snapshot_interval_secs as i64
             }
             (Draft::Global(config), ConfigField::SnapshotKeep) => i64::from(config.snapshot_keep),
+            (Draft::Global(config), ConfigField::IdleTimeout) => config.idle_timeout_secs as i64,
+            (Draft::Global(config), ConfigField::IdleCpu) => i64::from(config.idle_cpu_percent),
             (Draft::Vm(vm), ConfigField::Vcpus) => i64::from(vm.vcpus),
             (Draft::Vm(vm), ConfigField::Memory) => i64::from(vm.memory_mib),
+            (Draft::Vm(vm), ConfigField::IdleTimeout) => vm.idle_timeout_secs as i64,
+            (Draft::Vm(vm), ConfigField::IdleCpu) => i64::from(vm.idle_cpu_percent),
             _ => return Ok(()),
         };
         let next = (current + i64::from(dir.signum()) * step).clamp(min, max);
@@ -594,8 +622,14 @@ impl ConfigForm {
             (Draft::Global(config), ConfigField::SnapshotKeep) => {
                 config.snapshot_keep = value as u32
             }
+            (Draft::Global(config), ConfigField::IdleTimeout) => {
+                config.idle_timeout_secs = value as u64
+            }
+            (Draft::Global(config), ConfigField::IdleCpu) => config.idle_cpu_percent = value as u8,
             (Draft::Vm(vm), ConfigField::Vcpus) => vm.vcpus = value as u8,
             (Draft::Vm(vm), ConfigField::Memory) => vm.memory_mib = value as u32,
+            (Draft::Vm(vm), ConfigField::IdleTimeout) => vm.idle_timeout_secs = value as u64,
+            (Draft::Vm(vm), ConfigField::IdleCpu) => vm.idle_cpu_percent = value as u8,
             _ => anyhow::bail!("{} is not a number", field.label()),
         }
         Ok(())
@@ -610,6 +644,8 @@ impl ConfigForm {
             }
             (Draft::Global(config), ConfigField::PeriodicSnapshots) => config.periodic_snapshots,
             (Draft::Global(config), ConfigField::AutoResume) => config.auto_resume,
+            (Draft::Global(config), ConfigField::SuspendOnIdle) => config.suspend_on_idle,
+            (Draft::Vm(vm), ConfigField::SuspendOnIdle) => vm.suspend_on_idle,
             _ => false,
         }
     }
@@ -625,6 +661,8 @@ impl ConfigForm {
                 config.periodic_snapshots = value
             }
             (Draft::Global(config), ConfigField::AutoResume) => config.auto_resume = value,
+            (Draft::Global(config), ConfigField::SuspendOnIdle) => config.suspend_on_idle = value,
+            (Draft::Vm(vm), ConfigField::SuspendOnIdle) => vm.suspend_on_idle = value,
             _ => anyhow::bail!("{} is not a toggle", field.label()),
         }
         Ok(())
@@ -661,6 +699,67 @@ mod tests {
             "hegn",
             "the form shows the effective default under hardening"
         );
+    }
+
+    #[test]
+    fn idle_and_quit_settings_display_defaults_and_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut form =
+            ConfigForm::global(global_config(dir.path()), dir.path().join("config.toml"));
+        assert_eq!(form.value(ConfigField::SuspendOnIdle), "off");
+        assert_eq!(form.value(ConfigField::IdleTimeout), "900");
+        assert_eq!(form.value(ConfigField::IdleCpu), "5");
+        assert_eq!(form.value(ConfigField::QuitAction), "Ask");
+
+        select(&mut form, ConfigField::SuspendOnIdle);
+        form.activate();
+        assert_eq!(form.value(ConfigField::SuspendOnIdle), "on");
+
+        select(&mut form, ConfigField::IdleTimeout);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::IdleTimeout), "960");
+        select(&mut form, ConfigField::IdleCpu);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::IdleCpu), "6");
+
+        select(&mut form, ConfigField::QuitAction);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::QuitAction), "Leave running");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::QuitAction), "Stop with snapshot");
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::QuitAction), "Leave running");
+        form.adjust(1);
+        form.adjust(1);
+        assert_eq!(
+            form.value(ConfigField::QuitAction),
+            "Ask",
+            "the choice cycles back to Ask"
+        );
+    }
+
+    #[test]
+    fn vm_form_shows_and_edits_idle_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = global_config(dir.path());
+        config.suspend_on_idle = true;
+        config.idle_timeout_secs = 1800;
+        config.idle_cpu_percent = 20;
+        config.quit_action = QuitAction::Suspend;
+        let vm = VmConfig::from_config(&config, "demo", None);
+        let mut form = ConfigForm::vm(vm, config);
+
+        assert_eq!(form.value(ConfigField::SuspendOnIdle), "on");
+        assert_eq!(form.value(ConfigField::IdleTimeout), "1800");
+        assert_eq!(form.value(ConfigField::IdleCpu), "20");
+        assert_eq!(form.value(ConfigField::QuitAction), "Stop with snapshot");
+
+        select(&mut form, ConfigField::QuitAction);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::QuitAction), "Ask");
+        select(&mut form, ConfigField::SuspendOnIdle);
+        form.activate();
+        assert_eq!(form.value(ConfigField::SuspendOnIdle), "off");
     }
 
     #[test]
