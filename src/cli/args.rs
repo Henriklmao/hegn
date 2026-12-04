@@ -174,9 +174,9 @@ pub enum Commands {
     },
     /// Check host prerequisites (KVM, Cloud Hypervisor, virtiofsd, assets, tools).
     Doctor {
-        /// Perform hegn-owned setup: directories, default config, VM images and
-        /// the guarded network, including its boot service (prompts for sudo
-        /// when needed).
+        /// Perform hegn-owned setup: directories, default config, VM images,
+        /// the guarded network and its boot service, and install the shutdown
+        /// checkpoint unit (prompts for sudo when needed).
         #[arg(long)]
         fix: bool,
         /// Remove the user unit that checkpoints VMs on host shutdown.
