@@ -29,6 +29,63 @@ pub fn write_private(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> 
     Ok(())
 }
 
+/// Write `contents` to `path` atomically as a private (`0600`) regular file.
+///
+/// The contents go to a unique temporary file in the same directory, are
+/// synced, and only then renamed over `path`. A crash therefore leaves either
+/// the old file or the complete new one, never a torn marker. The parent
+/// directory is fsynced so the rename itself survives a power loss.
+///
+/// `rename` replaces a symlink at `path` instead of following it, so a planted
+/// link cannot redirect the write to its target. The temporary file is created
+/// with `O_NOFOLLOW|O_CLOEXEC` and `create_new(true)`.
+pub fn write_private_atomic(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
+    let contents = contents.as_ref();
+    let parent = path.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no parent directory", path.display()),
+        )
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} has no file name", path.display()),
+        )
+    })?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or_default();
+    let mut temporary_name = std::ffi::OsString::from(".");
+    temporary_name.push(file_name);
+    temporary_name.push(format!(".tmp-{}-{stamp}", std::process::id()));
+    let temporary = parent.join(temporary_name);
+
+    let result = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)?;
+        file.write_all(contents)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+
+    let directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(parent)?;
+    directory.sync_all()?;
+    Ok(())
+}
+
 /// Read up to `max_bytes` from a regular file at `path` without following
 /// symlinks or blocking on FIFOs/device nodes.
 pub fn read_regular_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
@@ -169,6 +226,76 @@ pub fn dir_size(dir: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_private_atomic_creates_a_0600_file_and_replaces_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker.json");
+
+        write_private_atomic(&path, b"old").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        write_private_atomic(&path, b"new").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(entries, vec![std::ffi::OsString::from("marker.json")]);
+    }
+
+    #[test]
+    fn write_private_atomic_replaces_a_symlink_without_writing_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, b"keep").unwrap();
+        let link = dir.path().join("marker.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        write_private_atomic(&link, b"replacement").unwrap();
+
+        assert_eq!(fs::read(&target).unwrap(), b"keep");
+        assert_eq!(fs::read(&link).unwrap(), b"replacement");
+        assert!(
+            !fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the rename must replace the symlink itself"
+        );
+    }
+
+    #[test]
+    fn write_private_atomic_removes_the_temp_file_when_rename_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Renaming a regular file over a directory fails after the temporary
+        // file exists, so this exercises the cleanup path.
+        let path = dir.path().join("marker.json");
+        fs::create_dir(&path).unwrap();
+
+        assert!(write_private_atomic(&path, b"value").is_err());
+
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| name.to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "temporary file left behind: {leftovers:?}"
+        );
+    }
 
     #[test]
     fn write_private_creates_a_0600_file_and_refuses_symlinks() {

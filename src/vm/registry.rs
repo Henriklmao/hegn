@@ -375,11 +375,8 @@ impl VmRegistry {
             })
             .unwrap_or(default_vm_bin);
         let alive = vm_pid.is_some_and(|pid| process_matches(pid, binary));
-        let suspended = !alive
-            && super::manager::suspended::read(&self.config, vm)
-                .ok()
-                .flatten()
-                .is_some();
+        let suspended =
+            !alive && super::manager::suspended::read_optional(&self.config, vm).is_some();
         let project = project.unwrap_or_default();
         VmSummary {
             name: vm.name.clone(),
