@@ -16,7 +16,7 @@ use crate::network;
 use crate::project::{ProjectEntry, ProjectKind, ProjectRegistry};
 use crate::session::ssh::SshIdentity;
 use crate::vm::config::{VmConfig, VmStore};
-use crate::vm::manager::VmManager;
+use crate::vm::manager::{StopOptions, VmManager};
 
 use super::manager::process_matches;
 
@@ -409,7 +409,7 @@ impl VmRegistry {
     pub fn delete(&self, name: &str, delete_files: bool) -> Result<DeleteOutcome> {
         let manager = self.manager_by_name(name)?;
         if manager.is_running() {
-            manager.stop()?;
+            manager.stop_with_options(StopOptions { snapshot: false })?;
         }
         let mut registry = ProjectRegistry::load(&self.config.state_dir)?;
         let members: Vec<String> = registry

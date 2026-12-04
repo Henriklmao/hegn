@@ -20,7 +20,7 @@ use crate::project::{ProjectEntry, ProjectKind, ProjectRegistry};
 use crate::session::ssh::{GuestEnv, SshError, SshIdentity, SshTarget};
 use crate::shared::text::shell_quote;
 use crate::vm::config::{SshUser, VmConfig, VmStore};
-use crate::vm::manager::{BootPlan, SessionRecord, VmManager, VmPaths};
+use crate::vm::manager::{BootPlan, SessionRecord, StopOptions, VmManager, VmPaths};
 use crate::vm::registry::{VmRegistry, remove_private_rootfs};
 
 use crate::cli::args::VmCommands;
@@ -242,9 +242,13 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             print_report(&report, json)?;
             Ok(0)
         }
-        VmCommands::Stop { name } => {
+        VmCommands::Stop { name, no_snapshot } => {
             let vm = registry.store().load(&name)?;
-            registry.manager(vm.clone())?.stop()?;
+            registry
+                .manager(vm.clone())?
+                .stop_with_options(StopOptions {
+                    snapshot: !no_snapshot,
+                })?;
             if json {
                 println!("{}", serde_json::json!({"stopped": vm.name}));
             } else {
@@ -256,7 +260,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let vm = registry.store().load(&name)?;
             let manager = registry.manager(vm)?;
             if manager.is_running() {
-                manager.stop()?;
+                manager.stop_with_options(StopOptions { snapshot: false })?;
             }
             let report = manager.start()?;
             print_report(&report, json)?;
@@ -292,7 +296,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             }
             let manager = registry.manager(vm.clone())?;
             if manager.is_running() {
-                manager.stop()?;
+                manager.stop_with_options(StopOptions { snapshot: false })?;
             }
             let removed = remove_private_rootfs(&config, &vm)?;
             if json {
