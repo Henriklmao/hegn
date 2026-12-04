@@ -34,6 +34,16 @@ pub enum SuspendReason {
     Quit,
 }
 
+impl SuspendReason {
+    /// Stable lowercase label, matching the serialized marker value.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Quit => "quit",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuspendedRecord {
     pub reason: SuspendReason,
@@ -179,6 +189,12 @@ mod tests {
         assert_eq!(loaded.reason, SuspendReason::Idle);
         assert_eq!(loaded.snapshot, record.snapshot);
         assert_eq!(loaded.suspended_at, record.suspended_at);
+    }
+
+    #[test]
+    fn reason_labels_match_the_serialized_names() {
+        assert_eq!(SuspendReason::Idle.label(), "idle");
+        assert_eq!(SuspendReason::Quit.label(), "quit");
     }
 
     #[test]
