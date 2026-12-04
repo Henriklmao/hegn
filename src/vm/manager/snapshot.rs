@@ -1071,6 +1071,12 @@ pub(super) async fn restore_snapshot_locked(
             &format!("autosnapshot: could not start worker: {err:#}"),
         );
     }
+    if let Err(err) = super::idle::spawn(config, vm, &paths) {
+        append_event_log(
+            &paths.event_log,
+            &format!("idle: could not start worker: {err:#}"),
+        );
+    }
     Ok(())
 }
 

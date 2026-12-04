@@ -1,6 +1,6 @@
 //! VM shutdown: terminate the VMM, relay, every member virtiofsd, the profile
-//! daemon and the autosave worker, release runtime state and the guarded
-//! network reservation.
+//! daemon, the autosave worker and the idle-suspend worker, release runtime
+//! state and the guarded network reservation.
 //!
 //! Termination only happens after `process_matches` confirms that the recorded
 //! PID still belongs to the expected executable. Workspaces are never removed.
@@ -16,7 +16,9 @@ use crate::vm::hypervisor::{CloudHypervisorClient, VmState};
 use super::VmManager;
 use super::cleanup::{cleanup_files, indexed_pids};
 use super::paths::VmPaths;
-use super::process::{hegn_binary, read_pid, terminate, terminate_autosave, terminate_relay};
+use super::process::{
+    hegn_binary, read_pid, terminate, terminate_autosave, terminate_idle, terminate_relay,
+};
 use super::util::append_event_log;
 
 /// How a stop treats the running guest state.
@@ -136,6 +138,7 @@ impl VmManager {
             .filter(|pid| *pid != 0)
             .or_else(|| read_pid(&paths.profile_virtiofs_pid));
         let autosave_pid = read_pid(&paths.autosave_pid);
+        let idle_pid = read_pid(&paths.idle_pid);
 
         // Members are recorded in both the session and the run directory. The
         // union covers a crash between spawning a daemon and writing the
@@ -157,6 +160,7 @@ impl VmManager {
             && member_pids.is_empty()
             && profile_virtiofs_pid.is_none()
             && autosave_pid.is_none()
+            && idle_pid.is_none()
         {
             bail!("no VM session found in {}", paths.run_dir.display());
         }
@@ -177,6 +181,11 @@ impl VmManager {
         }
         if let Some(pid) = autosave_pid {
             terminate_autosave(pid, &hegn);
+        }
+        if let Some(pid) = idle_pid {
+            // `terminate_idle` refuses our own pid: the worker itself reaches
+            // this path through `suspend`.
+            terminate_idle(pid, &hegn);
         }
         cleanup_files(paths);
         network::release(&self.config, &self.vm.name);
