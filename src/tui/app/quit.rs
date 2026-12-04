@@ -85,15 +85,15 @@ impl App {
         vec![Effect::Quit]
     }
 
-    /// Queue `Effect::StopVm` and remember that the TUI may only exit when the
-    /// matching `ScanMessage::VmStopped` arrives.
+    /// Queue `Effect::SuspendVm` and remember that the TUI may only exit when
+    /// the matching `ScanMessage::VmStopped` arrives.
     fn begin_snapshot_quit(&mut self, vm: String) -> Vec<Effect> {
         self.pending_quit = Some(vm.clone());
         self.toast(
-            format!("stopping VM {vm} with a snapshot before quitting…"),
+            format!("suspending VM {vm} with a snapshot before quitting…"),
             ToastLevel::Info,
         );
-        vec![Effect::StopVm { vm }]
+        vec![Effect::SuspendVm { vm }]
     }
 
     /// Clear the pending quit when a stop for `vm` completes or fails.
@@ -312,22 +312,44 @@ mod tests {
     }
 
     #[test]
-    fn suspend_action_stops_before_quitting() {
+    fn suspend_action_suspends_before_quitting() {
         let (_dir, mut app) = test_app();
         save_vm(&app, "rust", QuitAction::Suspend);
         install_running(&mut app, &["rust"]);
         app.attached_vm = Some("rust".into());
 
         let effects = app.request_quit();
-        assert!(matches!(effects.as_slice(), [Effect::StopVm { vm }] if vm == "rust"));
+        assert!(matches!(effects.as_slice(), [Effect::SuspendVm { vm }] if vm == "rust"));
         assert_eq!(app.pending_quit.as_deref(), Some("rust"));
         assert!(!app.should_quit, "the exit waits for VmStopped");
         assert!(
             app.request_quit().is_empty(),
-            "a second quit must not spawn another stop job"
+            "a second quit must not spawn another suspend job"
         );
         assert!(app.take_pending_quit("rust"));
         assert!(app.pending_quit.is_none());
+    }
+
+    #[test]
+    fn quit_with_snapshot_never_emits_a_plain_stop() {
+        // The configured `suspend` action.
+        let (_dir, mut app) = test_app();
+        save_vm(&app, "rust", QuitAction::Suspend);
+        install_running(&mut app, &["rust"]);
+        app.attached_vm = Some("rust".into());
+        let effects = app.request_quit();
+        assert!(matches!(effects.as_slice(), [Effect::SuspendVm { .. }]));
+        assert!(
+            !effects.iter().any(|e| matches!(e, Effect::StopVm { .. })),
+            "quit-with-snapshot must suspend so attach can restore the VM"
+        );
+
+        // The prompt's `s` shortcut.
+        let (_dir, mut app) = test_app();
+        open_prompt(&mut app, "rust");
+        let effects = app.handle_key(key(KeyCode::Char('s')));
+        assert!(matches!(effects.as_slice(), [Effect::SuspendVm { .. }]));
+        assert!(!app.should_quit, "the exit waits for VmStopped");
     }
 
     #[test]
@@ -398,7 +420,7 @@ mod tests {
         app.handle_key(key(KeyCode::Char('j')));
         let effects = app.handle_key(key(KeyCode::Enter));
 
-        assert!(matches!(effects.as_slice(), [Effect::StopVm { vm }] if vm == "rust"));
+        assert!(matches!(effects.as_slice(), [Effect::SuspendVm { vm }] if vm == "rust"));
         assert!(!app.should_quit);
         assert_eq!(app.pending_quit.as_deref(), Some("rust"));
         let saved = VmStore::new(&app.config).load("rust").unwrap();
