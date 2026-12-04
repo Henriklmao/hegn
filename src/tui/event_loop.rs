@@ -239,6 +239,18 @@ fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<S
                     app.should_quit = true;
                 }
             }
+            ScanMessage::VmStopFailed { vm, error } => {
+                app.refresh_vms();
+                app.refresh_guest_paths();
+                let message = format!("VM {vm} failed to stop: {error}");
+                if app.take_pending_quit(&vm) {
+                    app.show_error(
+                        "Quit cancelled",
+                        format!("{message}. The TUI stays open; retry or quit with 'leave'."),
+                    );
+                }
+                app.toast(message, ToastLevel::Error);
+            }
             ScanMessage::SnapshotRestored { console, snapshot } => {
                 app.attach_console(console);
                 app.refresh_snapshots();
@@ -597,6 +609,48 @@ mod tests {
 
         assert!(app.pending_quit.is_none());
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn a_stop_failure_cancels_the_pending_quit_and_shows_the_error() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.pending_quit = Some("rust".into());
+
+        tx.send(ScanMessage::VmStopFailed {
+            vm: "rust".into(),
+            error: "snapshot write failed".into(),
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+
+        assert!(app.pending_quit.is_none());
+        assert!(!app.should_quit, "the TUI stays open so the user can retry");
+        let Some(Modal::Error { title, message, .. }) = &app.modal else {
+            panic!(
+                "expected the failure to open the error modal: {:?}",
+                app.modal
+            );
+        };
+        assert_eq!(title, "Quit cancelled");
+        assert!(message.contains("snapshot write failed"), "{message}");
+    }
+
+    #[test]
+    fn a_stop_failure_for_another_vm_does_not_cancel_the_quit() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.pending_quit = Some("rust".into());
+
+        tx.send(ScanMessage::VmStopFailed {
+            vm: "other".into(),
+            error: "snapshot write failed".into(),
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+
+        assert_eq!(app.pending_quit.as_deref(), Some("rust"));
+        assert!(!app.should_quit);
     }
 
     #[test]
