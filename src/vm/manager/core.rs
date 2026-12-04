@@ -216,25 +216,66 @@ impl VmManager {
     /// A second `hegn open`/`hegn vm start` must not recreate the API or serial
     /// socket underneath a VM that is already booting.
     pub(super) fn lock(&self, paths: &VmPaths) -> Result<RunLock> {
+        let file = self.open_lock_file(paths)?;
+        if !Self::try_flock(&file, paths)? {
+            bail!("another hegn VM operation is in progress; retry when it finishes");
+        }
+        Ok(RunLock { _file: file })
+    }
+
+    /// Take the lifecycle lock, waiting up to `timeout` for a competing
+    /// operation to finish.
+    ///
+    /// Automatic checkpoints use this so a background worker can still suspend
+    /// a VM while a short-lived lifecycle command holds the lock, without
+    /// waiting forever for a wedged process.
+    pub(super) fn lock_wait(&self, paths: &VmPaths, timeout: Duration) -> Result<RunLock> {
+        let deadline = Instant::now() + timeout;
+        let file = self.open_lock_file(paths)?;
+        loop {
+            if Self::try_flock(&file, paths)? {
+                return Ok(RunLock { _file: file });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                bail!(
+                    "timed out after {timeout:?} waiting for the lifecycle lock of VM '{}'; \
+                     another hegn operation is in progress",
+                    self.vm.name
+                );
+            }
+            std::thread::sleep((deadline - now).min(Duration::from_millis(100)));
+        }
+    }
+
+    /// Open (or create) the private lifecycle lock file without locking it.
+    fn open_lock_file(&self, paths: &VmPaths) -> Result<File> {
         paths.ensure()?;
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&paths.lock)
-            .with_context(|| format!("failed to open {}", paths.lock.display()))?;
+            .with_context(|| format!("failed to open {}", paths.lock.display()))
+    }
+
+    /// Try to take an exclusive non-blocking `flock`.
+    ///
+    /// Returns `Ok(false)` when another open file description already holds
+    /// the lock.
+    fn try_flock(file: &File, paths: &VmPaths) -> Result<bool> {
         // Safety: `file` is a valid, open descriptor for the lock file.
         let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if locked != 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::WouldBlock {
-                bail!("another hegn VM operation is in progress; retry when it finishes");
-            }
-            return Err(err).with_context(|| format!("failed to lock {}", paths.lock.display()));
+        if locked == 0 {
+            return Ok(true);
         }
-        Ok(RunLock { _file: file })
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(false);
+        }
+        Err(err).with_context(|| format!("failed to lock {}", paths.lock.display()))
     }
 
     /// Restart the VM so a changed config or membership takes effect.
@@ -261,7 +302,7 @@ impl VmManager {
                 )
             })?;
         if self.is_running() {
-            self.stop()?;
+            self.stop_with_options(super::StopOptions { snapshot: false })?;
         }
         let report = self.start_cold()?;
         self.wait_for_guest_ssh(&report)?;
@@ -504,6 +545,35 @@ mod tests {
         assert!(
             manager.lock(&paths).is_ok(),
             "lock must be released on drop"
+        );
+    }
+
+    #[test]
+    fn lock_wait_times_out_while_the_lock_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let paths = manager.paths();
+        let held = manager.lock(&paths).unwrap();
+
+        let started = Instant::now();
+        let err = manager
+            .lock_wait(&paths, Duration::from_millis(100))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("timed out"), "{err}");
+        assert!(err.contains("demo"), "{err}");
+        assert!(err.contains("100ms"), "{err}");
+        assert!(
+            started.elapsed() >= Duration::from_millis(90),
+            "lock_wait returned before the deadline"
+        );
+
+        drop(held);
+        assert!(
+            manager
+                .lock_wait(&paths, Duration::from_millis(100))
+                .is_ok(),
+            "lock_wait must succeed once the competing lock is released"
         );
     }
 

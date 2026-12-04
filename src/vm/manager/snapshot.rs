@@ -568,6 +568,20 @@ impl VmManager {
         // Serialize with start/stop/restore so the VM cannot be torn down
         // between pause and resume.
         let _lock = self.lock(&paths)?;
+        self.create_snapshot_tagged_locked(name, note).await
+    }
+
+    /// Checkpoint a VM whose lifecycle lock the caller already holds.
+    ///
+    /// Taking the lock twice in one process would fail, so suspend and stop
+    /// call this after acquiring it themselves.
+    pub(super) async fn create_snapshot_tagged_locked(
+        &self,
+        name: &str,
+        note: Option<&str>,
+    ) -> Result<SnapshotMeta> {
+        let paths = self.paths();
+        ensure_socket(&paths.api_socket)?;
         let name = crate::session::snapshot::sanitize_name(name)?;
         let store = SnapshotStore::new(&self.config.snapshots_dir);
         let prepared = store.prepare_staged_for_vm(&self.vm.name, &name)?;

@@ -49,10 +49,12 @@ mod process;
 mod repair;
 mod seed_generation;
 mod session;
+pub mod shutdown;
 mod snapshot;
 mod start;
 mod status;
 mod stop;
+pub mod suspended;
 mod util;
 
 pub use core::VmManager;
@@ -61,6 +63,8 @@ pub use paths::VmPaths;
 pub use plan::{BootPlan, MAX_SLUG_BYTES, MAX_TAG_BYTES, SharedMember, slugify};
 pub use process::{process_alive, process_matches};
 pub use session::{SessionRecord, VmReport};
+pub use stop::StopOptions;
+pub use suspended::{SuspendReason, SuspendedRecord};
 
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]
