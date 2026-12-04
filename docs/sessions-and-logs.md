@@ -6,7 +6,7 @@ at once. The serial console is the boot, provisioning and recovery channel.
 
 ```bash
 hegn open my-app                          # boot if needed, SSH into the project
-hegn attach my-app                        # SSH into a running VM (never boots)
+hegn attach my-app                        # SSH into a running or suspended VM
 hegn attach --vm dev --command 'cargo test'
 hegn attach --vm dev --serial             # serial console (recovery)
 hegn launch my-app                        # start the configured agent (see below)
@@ -113,7 +113,8 @@ hegn attach --vm dev --command 'cargo test'
 | `--serial` | Use the serial console instead of SSH. |
 | `--no-bar` | Serial only: do not reserve the status line. |
 
-- `attach` never boots or restarts a VM. It fails if the VM is not running.
+- `attach` restores a VM suspended by idle-suspend or quit-with-snapshot. It
+  never boots an ordinary stopped VM and fails if no marker exists.
 - With no argument, `attach` connects only when exactly one VM is running.
 - A project argument also sets the guest working directory.
 - `exit` or `Ctrl-D` ends only that session. The VM keeps running.

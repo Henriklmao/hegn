@@ -100,6 +100,8 @@ Harness values for `--harness`: `shell` (default), `opencode`, `claude-code`,
 
 Notes:
 
+- `vm list` and `vm show` report `suspended` for a VM stopped by idle-suspend or
+  quit-with-snapshot; `vm show` also prints the reason and suspend time.
 - `vm rebuild` stops a running VM first and loses tools installed in the guest.
   It refuses VMs that use an explicit `rootfs_image`.
 - `vm delete` and `vm rebuild` ask for confirmation in a terminal. `--yes` skips
@@ -110,7 +112,7 @@ Notes:
 | Command | What it does |
 | --- | --- |
 | `hegn open PROJECT` | Boot the project's VM if needed, wait for SSH, and open a session in the project. |
-| `hegn attach [PROJECT]` | Open a session in a running VM. Never boots a VM. Alias: `a`. |
+| `hegn attach [PROJECT]` | Open a session in a running VM, restoring it first if it was suspended. Never boots an ordinary stopped VM. Alias: `a`. |
 | `hegn launch [SELECTOR]` | Start the configured agent or maintenance command in a VM. |
 | `hegn logs [list\|path\|show\|prune]` | Manage persistent serial logs. Alias: `log`. |
 
@@ -127,6 +129,9 @@ Common rules:
 - `SELECTOR` for `launch` is a VM name, project name or project path. Without
   one, hegn uses the only running VM and fails if there are none or several.
 - `attach` without a project uses the only running VM, or `--vm VM`.
+- `attach` restores a VM that was suspended by idle-suspend or quit-with-snapshot,
+  then connects. A VM stopped without a `suspended.json` marker stays a hard
+  error; attach never guesses or cold-boots one.
 - `--serial` uses the serial console instead of SSH. It is an explicit choice:
   hegn never falls back to serial when SSH fails. The serial console starts at
   `/`. Detach with `Ctrl-B` or `Ctrl-]`; the VM keeps running.
