@@ -14,8 +14,9 @@ pub use checks::Check;
 pub use permissions::{RepairReport, repair as repair_permissions};
 pub use setup::{SetupActions, setup_actions};
 pub use shutdown_hook::{
-    Status as ShutdownHookStatus, installed as shutdown_hook_installed,
-    status as shutdown_hook_status,
+    InstallReport as ShutdownHookReport, Status as ShutdownHookStatus,
+    install as install_shutdown_hook, installed as shutdown_hook_installed,
+    remove as remove_shutdown_hook, status as shutdown_hook_status,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
