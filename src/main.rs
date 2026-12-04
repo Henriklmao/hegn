@@ -26,6 +26,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    // The host-shutdown hook checkpoints running VMs without stopping them.
+    if hegn::vm::manager::shutdown::requested() {
+        return match hegn::vm::manager::shutdown::run_from_current_args() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hegn shutdown-checkpoint: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let cli = Cli::parse();
     match run(cli) {

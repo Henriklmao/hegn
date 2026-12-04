@@ -49,6 +49,7 @@ mod process;
 mod repair;
 mod seed_generation;
 mod session;
+pub mod shutdown;
 mod snapshot;
 mod start;
 mod status;
