@@ -302,7 +302,7 @@ impl VmManager {
                 )
             })?;
         if self.is_running() {
-            self.stop()?;
+            self.stop_with_options(super::StopOptions { snapshot: false })?;
         }
         let report = self.start_cold()?;
         self.wait_for_guest_ssh(&report)?;

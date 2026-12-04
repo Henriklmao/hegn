@@ -7,6 +7,11 @@ you left off. Snapshots belong to a **VM** and cover all its exported projects.
 - **Automatic checkpoints:** Created periodically in the background (`autosave`) for fast resume
   after a stop or crash.
 
+`hegn vm stop` checkpoints a running guest before terminating it, so the next start can resume
+instead of cold-booting. Pass `--no-snapshot` for a plain stop (for example before deleting or
+restarting the VM). A checkpoint that cannot be taken, such as when the VMM API is already gone,
+is logged in `run/hegn.log` and never blocks the stop.
+
 > [!IMPORTANT]
 > Snapshots save **RAM and CPU state**, not the writable disk (`rootfs`). They speed up resuming
 > an active session, but are **not** crash-consistent disk backups.

@@ -355,7 +355,14 @@ pub enum VmCommands {
     /// Boot a VM and every project it exports.
     Start { name: String },
     /// Stop a VM, its relay and every member virtiofsd.
-    Stop { name: String },
+    ///
+    /// The running guest is checkpointed first unless `--no-snapshot` is given.
+    Stop {
+        name: String,
+        /// Do not checkpoint the running guest before stopping.
+        #[arg(long)]
+        no_snapshot: bool,
+    },
     /// Stop a running VM and start it again.
     Restart { name: String },
     /// Restart a VM so a changed config or membership takes effect.
@@ -1279,6 +1286,17 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(arguments).is_ok(), "{expected}");
         }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "stop", "rust", "--no-snapshot"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vm {
+                command: VmCommands::Stop {
+                    name,
+                    no_snapshot: true
+                }
+            }) if name == "rust"
+        ));
 
         let cli = Cli::try_parse_from(["hegn", "vm", "rebuild", "rust", "--yes"]).unwrap();
         assert!(matches!(
