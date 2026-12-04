@@ -20,9 +20,9 @@ use crate::vm::registry::VmRegistry;
 use super::config::run_editor;
 use super::vm::{
     SERIAL_CONSOLE_CWD, SSH_READY_TIMEOUT, TransportChoice, guest_cwd_command, guest_path_for,
-    no_primary_member_warning, only_running_vm, primary_guest_path, resolve_project_entry,
-    run_ssh_session, running_session, ssh_ready_context, ssh_session_command, ssh_target,
-    vm_for_entry, wait_for_provision,
+    no_primary_member_warning, only_attachable_vm, only_running_vm, primary_guest_path,
+    resolve_project_entry, run_ssh_session, running_session, ssh_ready_context,
+    ssh_session_command, ssh_target, vm_for_entry, wait_for_provision,
 };
 use crate::cli::args::LegacyMappingCommands;
 
@@ -209,7 +209,7 @@ pub(crate) fn attach(
             (vm, guest)
         }
         (None, None) => {
-            let vm = only_running_vm(&registry)?;
+            let vm = only_attachable_vm(&registry)?;
             let guest = attach_guest_path(&registry, &vm)?;
             (vm, guest)
         }
@@ -286,7 +286,7 @@ pub(crate) fn launch_command(
                 (vm, Some(entry))
             }
         },
-        None => (only_running_vm(&registry)?, None),
+        None => (only_attachable_vm(&registry)?, None),
     };
 
     let manager = registry.manager(vm.clone())?;
@@ -495,7 +495,89 @@ mod tests {
         let err = attach(None, None, false, false, None, config)
             .unwrap_err()
             .to_string();
-        assert!(err.contains("no running VM"), "{err}");
+        assert!(err.contains("no running or suspended VM"), "{err}");
+    }
+
+    #[test]
+    fn bare_attach_selects_the_only_suspended_vm() {
+        use crate::vm::manager::suspended;
+        use crate::vm::manager::test_support::{config_with_assets, manager_for};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let manager = manager_for(config.clone(), &dir.path().join("project"));
+        suspended::write(
+            &config,
+            manager.vm(),
+            &SuspendedRecord {
+                reason: crate::vm::manager::SuspendReason::Idle,
+                suspended_at: chrono::Utc::now(),
+                snapshot: "suspended-20261204-120000".into(),
+            },
+        )
+        .unwrap();
+
+        let err = attach(None, None, false, false, None, config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("failed to restore suspended VM 'demo'"),
+            "{err}"
+        );
+        assert!(err.contains("suspended-20261204-120000"), "{err}");
+    }
+
+    #[test]
+    fn bare_attach_rejects_multiple_candidates() {
+        use crate::vm::config::{VmConfig, VmStore};
+        use crate::vm::manager::suspended;
+        use crate::vm::manager::test_support::{config_with_assets, manager_for};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let demo = manager_for(config.clone(), &dir.path().join("project"));
+        let other = VmConfig {
+            name: "other".into(),
+            ..VmConfig::default()
+        };
+        VmStore::new(&config).save(&other).unwrap();
+        for vm in [demo.vm(), &other] {
+            suspended::write(
+                &config,
+                vm,
+                &SuspendedRecord {
+                    reason: crate::vm::manager::SuspendReason::Shutdown,
+                    suspended_at: chrono::Utc::now(),
+                    snapshot: "shutdown-20261204-120000".into(),
+                },
+            )
+            .unwrap();
+        }
+
+        let err = attach(None, None, false, false, None, config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("multiple VMs are running or suspended"),
+            "{err}"
+        );
+        assert!(err.contains("demo"), "{err}");
+        assert!(err.contains("other"), "{err}");
+    }
+
+    #[test]
+    fn bare_attach_does_not_boot_an_ordinary_stopped_vm() {
+        use crate::vm::manager::test_support::{config_with_assets, manager_for};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let _manager = manager_for(config.clone(), &dir.path().join("project"));
+
+        let err = attach(None, None, false, false, None, config)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no running or suspended VM"), "{err}");
+        assert!(!err.contains("failed to restore"), "{err}");
     }
 
     #[test]

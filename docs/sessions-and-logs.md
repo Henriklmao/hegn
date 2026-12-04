@@ -100,7 +100,7 @@ stays open. Only the serial console (`--serial`) is single-client.
 ## Attaching over SSH
 
 ```bash
-hegn attach                       # the only running VM
+hegn attach                       # the only running or suspended VM
 hegn a --vm dev                   # VM dev (alias: a)
 hegn attach parser                # the VM that hosts project parser
 hegn attach --vm dev --command 'cargo test'
@@ -115,7 +115,8 @@ hegn attach --vm dev --command 'cargo test'
 
 - `attach` restores a VM suspended by idle-suspend or quit-with-snapshot. It
   never boots an ordinary stopped VM and fails if no marker exists.
-- With no argument, `attach` connects only when exactly one VM is running.
+- With no argument, `attach` connects only when exactly one VM is running or
+  suspended.
 - A project argument also sets the guest working directory.
 - `exit` or `Ctrl-D` ends only that session. The VM keeps running.
 - Connection or authentication failures are reported as errors. hegn never falls

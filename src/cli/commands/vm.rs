@@ -707,18 +707,36 @@ pub(crate) fn vm_for_entry(config: &Config, entry: &ProjectEntry) -> Result<VmCo
 
 /// Pick the only running VM, or fail with the list of candidates.
 pub(crate) fn only_running_vm(registry: &VmRegistry) -> Result<VmConfig> {
-    let mut running: Vec<_> = registry
+    only_vm_in_states(registry, &["running"], "running")
+}
+
+/// Pick the only running or suspended VM.
+///
+/// A suspended VM is a running VM that was checkpointed and stopped, so
+/// selectorless `attach` and launch commands may start it again. Snapshot
+/// commands keep using [`only_running_vm`] because a stopped guest cannot be
+/// checkpointed.
+pub(crate) fn only_attachable_vm(registry: &VmRegistry) -> Result<VmConfig> {
+    only_vm_in_states(registry, &["running", "suspended"], "running or suspended")
+}
+
+fn only_vm_in_states(
+    registry: &VmRegistry,
+    states: &[&str],
+    description: &str,
+) -> Result<VmConfig> {
+    let mut candidates: Vec<_> = registry
         .summaries()?
         .into_iter()
-        .filter(|vm| vm.state == "running")
+        .filter(|vm| states.contains(&vm.state.as_str()))
         .collect();
-    match running.len() {
-        0 => bail!("no running VM; start one with `hegn vm start <name>`"),
-        1 => registry.store().load(&running.remove(0).name),
+    match candidates.len() {
+        0 => bail!("no {description} VM; start one with `hegn vm start <name>`"),
+        1 => registry.store().load(&candidates.remove(0).name),
         _ => {
-            let names: Vec<String> = running.into_iter().map(|vm| vm.name).collect();
+            let names: Vec<String> = candidates.into_iter().map(|vm| vm.name).collect();
             bail!(
-                "multiple VMs are running ({}); pass a VM name",
+                "multiple VMs are {description} ({}); pass a VM name",
                 names.join(", ")
             )
         }
