@@ -629,8 +629,12 @@ qcow2 image uses `/dev/vda1`).
   are returned to the loop.
 - **Background work.** Project scans, image downloads, VM start (`hegn-start-vm`),
   snapshot restore (`hegn-restore-snapshot`), clone and fork run on named threads
-  and report through an `mpsc` channel. The UI keeps drawing a `STARTING` spinner
-  meanwhile.
+  and report through an `mpsc` channel. Mutating jobs are tracked as busy entries
+  and drawn as bottom-right wait boxes with a spinner and elapsed time until
+  their `JobFinished` message arrives. `JobGuard` and `CompletionGuard` emit the
+  terminal message when a worker panics, and `JobGuard` also covers spawn
+  failures for tracked jobs, so no indicator or half-started state is left
+  behind.
 - **Cached paths.** Guest mount paths come from the VM config and membership
   manifest and are cached when the VM or assignment changes. The renderer never
   builds a boot plan or reads the disk while drawing.
