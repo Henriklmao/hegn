@@ -50,6 +50,12 @@ struct VmDetail {
     /// Project membership list. Named `projects` because `VmSummary` already
     /// has a numeric `members` count.
     projects: Vec<MemberView>,
+    /// Why the VM was suspended, when the marker exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspended_reason: Option<String>,
+    /// When the VM was suspended, when the marker exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Result<i32> {
@@ -189,16 +195,28 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let vm = registry.store().load(&name)?;
             let summary = registry.summary(vm.clone());
             let members = member_views(&config, &vm)?;
+            let suspended = if summary.state == "suspended" {
+                crate::vm::manager::suspended::read(&config, &vm)?
+            } else {
+                None
+            };
             let detail = VmDetail {
                 profiles: vm.profiles.clone(),
                 summary,
                 projects: members,
+                suspended_reason: suspended
+                    .as_ref()
+                    .map(|record| record.reason.label().to_string()),
+                suspended_at: suspended.as_ref().map(|record| record.suspended_at),
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             } else {
                 println!("vm           {}", detail.summary.name);
                 println!("state        {}", detail.summary.state);
+                if let (Some(reason), Some(at)) = (&detail.suspended_reason, detail.suspended_at) {
+                    println!("suspended    {reason} at {}", at.to_rfc3339());
+                }
                 println!("harness      {}", detail.summary.harness.label());
                 if !detail.profiles.is_empty() {
                     println!("configs      {}", detail.profiles.join(", "));
