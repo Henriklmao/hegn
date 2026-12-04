@@ -112,9 +112,10 @@ auto_start  = true
 ```
 
 - `vms_dir` must be an absolute path without commas.
-- `suspend_on_idle` is opt-in (`false` by default). When enabled, a VM with no guest activity for
-  `idle_timeout_secs` (default `900`, minimum `300`) and host CPU at or below `idle_cpu_percent`
-  (default `5`, range `1..=99`) is suspended with a restore checkpoint instead of being left running.
+- `suspend_on_idle` is opt-in (`false` by default). When enabled, a detached worker (`run/idle.pid`)
+  suspends the VM with a restore checkpoint after `idle_timeout_secs` (default `900`, minimum `300`)
+  with no established SSH connection to the guest and VMM host CPU at or below `idle_cpu_percent`
+  (default `5`, range `1..=99`). Unknown probe readings always count as activity.
 - `quit_action` sets the TUI's default when you quit: `"ask"` (prompt), `"leave"` (keep the VM
   running), or `"suspend"` (stop with a snapshot).
 - `network = "off"` still attaches the SSH control TAP (`hegnc<i>`); only the data NIC, default

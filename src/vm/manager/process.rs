@@ -46,6 +46,23 @@ pub(super) fn terminate_autosave(pid: u32, binary: &Path) {
     signal_and_wait(pid, || super::autosave::process_matches(pid, binary));
 }
 
+/// Terminate the idle-suspend worker, unless this *is* that worker.
+///
+/// The worker suspends the VM by calling into `stop_locked`, which reaches this
+/// function with the worker's own pid. Signaling it would kill the process that
+/// is halfway through writing the suspend marker.
+pub(super) fn terminate_idle(pid: u32, binary: &Path) {
+    if is_self(pid) || !super::idle::process_matches(pid, binary) {
+        return;
+    }
+    signal_and_wait(pid, || super::idle::process_matches(pid, binary));
+}
+
+/// True when `pid` is the calling process.
+pub(super) fn is_self(pid: u32) -> bool {
+    pid == std::process::id()
+}
+
 fn signal_and_wait(pid: u32, still_running: impl Fn() -> bool) {
     // Safety: the pid was verified to belong to the expected executable.
     unsafe {
@@ -144,6 +161,13 @@ mod tests {
     fn process_alive_detects_self() {
         assert!(process_alive(std::process::id()));
         assert!(!process_alive(4_000_000_000));
+    }
+
+    #[test]
+    fn is_self_matches_only_the_current_process() {
+        assert!(is_self(std::process::id()));
+        assert!(!is_self(std::process::id().saturating_add(1)));
+        assert!(!is_self(0));
     }
 
     #[test]
