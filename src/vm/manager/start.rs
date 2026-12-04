@@ -232,6 +232,7 @@ impl VmManager {
                                         &paths.event_log,
                                         &format!("auto-resume from {} succeeded", snapshot.name),
                                     );
+                                    self.clear_suspended_marker(&paths);
                                     return self.status();
                                 }
                                 Err(err) => append_event_log(
@@ -494,6 +495,9 @@ impl VmManager {
 
         // Do not kill the children when the rollback guard drops.
         rollback.commit();
+        // The guest is running now, so a marker from an earlier suspend no
+        // longer describes this VM.
+        self.clear_suspended_marker(&paths);
         // Keep rolling checkpoints so the next start is a resume. This is a
         // helper for recovery, never a reason to fail a successful boot.
         if let Err(err) = autosave::spawn(&self.config, &self.vm, &paths) {
@@ -503,6 +507,19 @@ impl VmManager {
             );
         }
         Ok(report)
+    }
+
+    /// Drop the idle-suspend marker once the VM is actually running.
+    ///
+    /// A failure is logged instead of failing the boot: the VM is running and a
+    /// stale marker is harmless once the next suspend overwrites it.
+    fn clear_suspended_marker(&self, paths: &VmPaths) {
+        if let Err(err) = super::suspended::clear(&self.config, &self.vm) {
+            append_event_log(
+                &paths.event_log,
+                &format!("warning: could not clear the suspended marker: {err:#}"),
+            );
+        }
     }
 
     async fn restore_snapshot_locked(

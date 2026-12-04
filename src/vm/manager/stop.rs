@@ -13,6 +13,7 @@ use crate::network;
 
 use super::VmManager;
 use super::cleanup::{cleanup_files, indexed_pids};
+use super::paths::VmPaths;
 use super::process::{hegn_binary, read_pid, terminate, terminate_autosave, terminate_relay};
 
 impl VmManager {
@@ -28,11 +29,19 @@ impl VmManager {
             bail!("no VM session found in {}", paths.run_dir.display());
         }
         let _lock = self.lock(&paths)?;
-        let hegn = hegn_binary()?;
         if self.unreadable_session() {
             super::repair::repair_unreadable_session_locked(&self.config, &self.vm, &paths)?;
             return Ok(());
         }
+        self.stop_locked(&paths)
+    }
+
+    /// Terminate a VM whose lifecycle lock the caller already holds.
+    ///
+    /// [`Self::stop`] and [`Self::suspend`] share this body so a checkpoint can
+    /// be taken under the same lock without re-acquiring it.
+    pub(super) fn stop_locked(&self, paths: &VmPaths) -> Result<()> {
+        let hegn = hegn_binary()?;
         let session = self.session();
         let vm_pid = session
             .as_ref()
