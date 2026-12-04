@@ -235,6 +235,9 @@ fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<S
                 app.refresh_vms();
                 app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
+                if app.take_pending_quit(&vm) {
+                    app.should_quit = true;
+                }
             }
             ScanMessage::SnapshotRestored { console, snapshot } => {
                 app.attach_console(console);
@@ -577,6 +580,23 @@ mod tests {
         drain_scan(&mut app, &rx);
 
         assert!(app.provision.is_none());
+    }
+
+    #[test]
+    fn drain_scan_quits_only_after_the_pending_vm_stops() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.pending_quit = Some("rust".into());
+
+        tx.send(ScanMessage::VmStopped {
+            vm: "rust".into(),
+            note: "VM rust stopped".into(),
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+
+        assert!(app.pending_quit.is_none());
+        assert!(app.should_quit);
     }
 
     #[test]
