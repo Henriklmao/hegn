@@ -385,6 +385,21 @@ pub(super) fn handle_effects(
                         }
                     }
                 }
+                if actions.install_shutdown_hook {
+                    match crate::diagnostics::doctor::install_shutdown_hook() {
+                        Ok(report) => {
+                            notes.push(format!(
+                                "shutdown checkpoint installed at {}",
+                                report.unit_path.display()
+                            ));
+                            notes.extend(report.warnings);
+                        }
+                        Err(err) => {
+                            failed = true;
+                            notes.push(format!("shutdown checkpoint setup failed: {err:#}"));
+                        }
+                    }
+                }
                 if actions.download_images {
                     let job = app.start_busy_download("downloading VM images");
                     spawn_image_download(app.config.clone(), scan_tx.clone(), notes, Some(job));
