@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use crate::agent::launch::LaunchConfig;
 
 use super::Config;
-use super::types::{BackendKind, Harness, NetworkMode, SecurityMode, VirtiofsSandbox};
+use super::types::{BackendKind, Harness, NetworkMode, QuitAction, SecurityMode, VirtiofsSandbox};
 
 impl Default for Config {
     fn default() -> Self {
@@ -57,6 +57,10 @@ impl Default for Config {
             snapshot_interval_secs: 300,
             snapshot_keep: 2,
             auto_resume: true,
+            suspend_on_idle: false,
+            idle_timeout_secs: 900,
+            idle_cpu_percent: 5,
+            quit_action: QuitAction::Ask,
             security: SecurityMode::Enforce,
         }
     }
@@ -111,5 +115,12 @@ mod tests {
         assert!(config.rootfs_url.starts_with("https://"));
         assert_eq!(config.root_device, "/dev/vda1");
         assert_eq!(config.rootfs_format, RootfsFormat::Qcow2);
+        assert!(
+            !config.suspend_on_idle,
+            "idle suspension is opt-in so existing VMs keep running"
+        );
+        assert_eq!(config.idle_timeout_secs, 900);
+        assert_eq!(config.idle_cpu_percent, 5);
+        assert_eq!(config.quit_action, QuitAction::Ask);
     }
 }

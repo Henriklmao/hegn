@@ -40,6 +40,20 @@ impl Config {
                 self.snapshot_keep
             );
         }
+        // Suspending writes guest memory to a checkpoint, so a very short
+        // timeout would thrash the VM; five minutes is the floor.
+        if !(300..=86_400).contains(&self.idle_timeout_secs) {
+            bail!(
+                "idle_timeout_secs must be between 300 and 86400 (got {})",
+                self.idle_timeout_secs
+            );
+        }
+        if !(1..=99).contains(&self.idle_cpu_percent) {
+            bail!(
+                "idle_cpu_percent must be between 1 and 99 (got {})",
+                self.idle_cpu_percent
+            );
+        }
         if !(1..=32).contains(&self.max_projects_per_vm) {
             bail!(
                 "max_projects_per_vm must be between 1 and 32 (got {})",
@@ -268,6 +282,34 @@ mod tests {
         config.snapshot_keep = 0;
         assert!(config.validate().is_err());
         config.snapshot_keep = 2;
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn idle_suspension_limits_are_enforced() {
+        let mut config = Config::default();
+        config.idle_timeout_secs = 299;
+        let err = config.validate().unwrap_err().to_string();
+        assert_eq!(
+            err,
+            "idle_timeout_secs must be between 300 and 86400 (got 299)"
+        );
+        config.idle_timeout_secs = 86_401;
+        assert!(config.validate().is_err());
+        config.idle_timeout_secs = 300;
+        assert!(config.validate().is_ok());
+        config.idle_timeout_secs = 86_400;
+        assert!(config.validate().is_ok());
+
+        config.idle_timeout_secs = 900;
+        config.idle_cpu_percent = 0;
+        let err = config.validate().unwrap_err().to_string();
+        assert_eq!(err, "idle_cpu_percent must be between 1 and 99 (got 0)");
+        config.idle_cpu_percent = 100;
+        assert!(config.validate().is_err());
+        config.idle_cpu_percent = 1;
+        assert!(config.validate().is_ok());
+        config.idle_cpu_percent = 99;
         assert!(config.validate().is_ok());
     }
 
