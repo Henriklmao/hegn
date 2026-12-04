@@ -72,11 +72,12 @@ pub enum Commands {
         #[arg(long, value_name = "COMMAND")]
         command: Option<String>,
     },
-    /// Attach to the already running VM over SSH (tmux-style).
+    /// Attach to a running VM over SSH (tmux-style).
     ///
-    /// Never boots or restarts a VM. With `--serial` hegn attaches the serial
-    /// console instead; the bottom line then shows the project name, harness,
-    /// VM pid and persistent serial log, and Ctrl-B detaches.
+    /// A VM suspended by idle-suspend or quit-with-snapshot is restored first.
+    /// An ordinary stopped VM is never booted. With `--serial` hegn attaches
+    /// the serial console instead; the bottom line then shows the project name,
+    /// harness, VM pid and persistent serial log, and Ctrl-B detaches.
     #[command(visible_alias = "a")]
     Attach {
         /// Project to attach to (guest working directory); names its VM.

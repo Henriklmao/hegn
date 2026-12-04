@@ -50,6 +50,27 @@ fingerprint** matches. If none matches (or restore fails), hegn cold-boots and l
 
 ---
 
+## Suspend and resume on demand
+
+`vm stop` is not the only way to free a VM's RAM. Two opt-in paths suspend a guest
+and leave a `suspended.json` marker next to its `vm.toml`:
+
+- **Idle suspend:** with `suspend_on_idle = true`, a VM that stays idle for
+  `idle_timeout_secs` (and below `idle_cpu_percent` host CPU) is checkpointed and
+  stopped. The marker records reason `idle`.
+- **Quit with snapshot:** `quit_action = "suspend"` does the same when you quit
+  the TUI. The marker records reason `quit`.
+
+The marker names the checkpoint and the suspend time. `hegn attach` (SSH or
+`--serial`) reads it, prints one status line, and starts the VM through the
+automatic-resume path; `hegn open` and `hegn vm start` resume it the same way.
+`hegn vm list` and `hegn vm show` report the state as `suspended`.
+
+An ordinary stopped VM has no marker and `attach` still fails instead of booting
+it. If the checkpoint no longer matches the current config or membership, the
+restore is skipped and the VM cold-boots; `hegn vm apply <vm>` is the explicit
+way to restart with new settings.
+
 ## Boot fingerprints & invalidation
 
 Each snapshot hashes the exact VMM device tree under fingerprint domain `hegn-snapshot-boot-v3`:
