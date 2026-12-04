@@ -161,6 +161,15 @@ fn install_at(
             hegn.display()
         );
     }
+    // A newline or NUL would split the ExecStop= line or truncate the argument
+    // in the unit file, so refuse to render it at all.
+    let raw = hegn.to_string_lossy();
+    if raw.contains(['\n', '\r', '\0']) {
+        bail!(
+            "the hegn executable path contains a control character: {:?}",
+            raw
+        );
+    }
 
     let previously_installed = unit_path.is_file();
     write_unit(unit_path, &render_unit(hegn))?;
@@ -476,6 +485,24 @@ mod tests {
         assert_eq!(report.warnings.len(), 1, "{report:?}");
         assert!(report.warnings[0].contains("loginctl enable-linger"));
         assert!(report.warnings[0].contains("only runs while a user session exists"));
+    }
+
+    #[test]
+    fn install_rejects_a_control_character_in_the_binary_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(UNIT_NAME);
+        let (_calls, run) = recording_runner();
+
+        let err = install_at(
+            &path,
+            Path::new("/opt/hegn\nExecStart=/bin/false"),
+            true,
+            run,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("control character"), "{err}");
+        assert!(!path.exists(), "a rejected path must not leave a unit");
     }
 
     #[test]

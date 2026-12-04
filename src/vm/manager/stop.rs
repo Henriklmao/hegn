@@ -59,6 +59,16 @@ impl VmManager {
             bail!("no VM session found in {}", paths.run_dir.display());
         }
         let _lock = self.lock(&paths)?;
+        // An explicit stop is not a suspend: a marker left by an earlier idle or
+        // quit suspend must not make `hegn attach` auto-start an ordinary
+        // stopped VM. `suspend()` calls `stop_locked` directly, so its own
+        // marker survives the stop it performs.
+        if let Err(err) = super::suspended::clear(&self.config, &self.vm) {
+            append_event_log(
+                &paths.event_log,
+                &format!("warning: could not clear the suspended marker: {err:#}"),
+            );
+        }
         if self.unreadable_session() {
             super::repair::repair_unreadable_session_locked(&self.config, &self.vm, &paths)?;
             return Ok(());
@@ -230,6 +240,34 @@ mod tests {
         let manager = manager(config_with_assets(dir.path()), dir.path());
         assert!(manager.stop().is_err());
         assert!(!manager.is_running());
+    }
+
+    #[test]
+    fn explicit_stop_clears_a_stale_suspended_marker() {
+        use crate::vm::manager::{SuspendedRecord, suspended};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+        suspended::write(
+            manager.config(),
+            manager.vm(),
+            &SuspendedRecord::shutdown("shutdown-20261204-120000"),
+        )
+        .unwrap();
+        assert!(
+            suspended::marker_path(manager.config(), manager.vm()).is_file(),
+            "test setup must create the marker"
+        );
+
+        // No session and no pid files: the stop fails, but clearing the marker
+        // happens first so `attach` can never auto-start this VM.
+        assert!(manager.stop().is_err());
+        assert!(
+            !suspended::marker_path(manager.config(), manager.vm()).exists(),
+            "an explicit stop must clear a stale suspend marker"
+        );
     }
 
     #[test]

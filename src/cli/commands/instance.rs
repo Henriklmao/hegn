@@ -223,7 +223,16 @@ pub(crate) fn attach(
     let marker = if running {
         None
     } else {
-        suspended::read(&config, &vm)?
+        let record = suspended::read_optional(&config, &vm);
+        if record.is_none()
+            && let Err(err) = suspended::read(&config, &vm)
+        {
+            eprintln!(
+                "warning: ignoring unreadable suspended marker for VM '{}': {err:#}",
+                vm.name
+            );
+        }
+        record
     };
     if should_restore_suspended(running, marker.as_ref())
         && let Some(record) = marker.as_ref()
@@ -532,6 +541,28 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("suspended-20261204-120000"), "{err}");
+    }
+
+    #[test]
+    fn a_corrupt_marker_is_ignored_and_does_not_trigger_a_restore() {
+        use crate::vm::manager::suspended;
+        use crate::vm::manager::test_support::{config_with_assets, manager_for};
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let manager = manager_for(config.clone(), &dir.path().join("project"));
+        let path = suspended::marker_path(&config, manager.vm());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{not json").unwrap();
+
+        let err = attach(None, Some("demo".into()), false, false, None, config)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !err.contains("failed to restore suspended VM"),
+            "a corrupt marker must not start a restore: {err}"
+        );
+        assert!(err.contains("is not running"), "{err}");
     }
 
     #[test]
