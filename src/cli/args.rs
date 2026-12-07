@@ -72,11 +72,12 @@ pub enum Commands {
         #[arg(long, value_name = "COMMAND")]
         command: Option<String>,
     },
-    /// Attach to the already running VM over SSH (tmux-style).
+    /// Attach to a running VM over SSH (tmux-style).
     ///
-    /// Never boots or restarts a VM. With `--serial` hegn attaches the serial
-    /// console instead; the bottom line then shows the project name, harness,
-    /// VM pid and persistent serial log, and Ctrl-B detaches.
+    /// A VM suspended by idle-suspend or quit-with-snapshot is restored first.
+    /// An ordinary stopped VM is never booted. With `--serial` hegn attaches
+    /// the serial console instead; the bottom line then shows the project name,
+    /// harness, VM pid and persistent serial log, and Ctrl-B detaches.
     #[command(visible_alias = "a")]
     Attach {
         /// Project to attach to (guest working directory); names its VM.
@@ -173,11 +174,14 @@ pub enum Commands {
     },
     /// Check host prerequisites (KVM, Cloud Hypervisor, virtiofsd, assets, tools).
     Doctor {
-        /// Perform hegn-owned setup: directories, default config, VM images and
-        /// the guarded network, including its boot service (prompts for sudo
-        /// when needed).
+        /// Perform hegn-owned setup: directories, default config, VM images,
+        /// the guarded network and its boot service, and install the shutdown
+        /// checkpoint unit (prompts for sudo when needed).
         #[arg(long)]
         fix: bool,
+        /// Remove the user unit that checkpoints VMs on host shutdown.
+        #[arg(long, conflicts_with = "fix")]
+        remove_shutdown_hook: bool,
     },
     /// Measure the host cost of a VM; boots one on demand.
     Benchmark {
@@ -355,7 +359,14 @@ pub enum VmCommands {
     /// Boot a VM and every project it exports.
     Start { name: String },
     /// Stop a VM, its relay and every member virtiofsd.
-    Stop { name: String },
+    ///
+    /// The running guest is checkpointed first unless `--no-snapshot` is given.
+    Stop {
+        name: String,
+        /// Do not checkpoint the running guest before stopping.
+        #[arg(long)]
+        no_snapshot: bool,
+    },
     /// Stop a running VM and start it again.
     Restart { name: String },
     /// Restart a VM so a changed config or membership takes effect.
@@ -1279,6 +1290,17 @@ mod tests {
         ] {
             assert!(Cli::try_parse_from(arguments).is_ok(), "{expected}");
         }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "stop", "rust", "--no-snapshot"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vm {
+                command: VmCommands::Stop {
+                    name,
+                    no_snapshot: true
+                }
+            }) if name == "rust"
+        ));
 
         let cli = Cli::try_parse_from(["hegn", "vm", "rebuild", "rust", "--yes"]).unwrap();
         assert!(matches!(

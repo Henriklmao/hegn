@@ -305,6 +305,51 @@ impl SecurityMode {
     }
 }
 
+/// What the TUI does when the user asks to quit.
+///
+/// `Ask` prompts with a modal, `Leave` exits and keeps the VM running, and
+/// `Suspend` exits after taking a restore checkpoint.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QuitAction {
+    /// Prompt on every quit.
+    #[default]
+    Ask,
+    /// Quit and leave the VM running.
+    Leave,
+    /// Quit and suspend the VM with a snapshot.
+    Suspend,
+}
+
+impl QuitAction {
+    pub const ALL: [Self; 3] = [Self::Ask, Self::Leave, Self::Suspend];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ask => "ask",
+            Self::Leave => "leave",
+            Self::Suspend => "suspend",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ask => "Ask",
+            Self::Leave => "Leave running",
+            Self::Suspend => "Stop with snapshot",
+        }
+    }
+
+    /// Cycle `Ask -> Leave -> Suspend -> Ask`.
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ask => Self::Leave,
+            Self::Leave => Self::Suspend,
+            Self::Suspend => Self::Ask,
+        }
+    }
+}
+
 /// Sandbox mode passed to virtiofsd.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -336,5 +381,46 @@ mod tests {
             assert!(!harness.label().is_empty());
             assert!(!harness.packages().is_empty());
         }
+    }
+
+    /// TOML documents are tables, so a bare enum value needs a wrapper key.
+    #[derive(Debug, Deserialize, Serialize)]
+    struct QuitWrapper {
+        quit_action: QuitAction,
+    }
+
+    #[test]
+    fn quit_action_cycles_labels_and_serializes_lowercase() {
+        assert_eq!(QuitAction::default(), QuitAction::Ask);
+        let mut action = QuitAction::default();
+        for expected in [QuitAction::Leave, QuitAction::Suspend, QuitAction::Ask] {
+            action = action.next();
+            assert_eq!(action, expected);
+        }
+        for action in QuitAction::ALL {
+            let raw = format!("quit_action = \"{}\"", action.as_str());
+            let parsed: QuitWrapper = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.quit_action, action);
+            assert_eq!(
+                toml::to_string(&QuitWrapper {
+                    quit_action: action
+                })
+                .unwrap()
+                .trim(),
+                format!("quit_action = \"{}\"", action.as_str())
+            );
+            assert!(!action.label().is_empty());
+        }
+        assert_eq!(QuitAction::Ask.label(), "Ask");
+        assert_eq!(QuitAction::Leave.label(), "Leave running");
+        assert_eq!(QuitAction::Suspend.label(), "Stop with snapshot");
+    }
+
+    #[test]
+    fn quit_action_rejects_unknown_values() {
+        let err = toml::from_str::<QuitWrapper>("quit_action = \"reboot\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant"), "{err}");
     }
 }

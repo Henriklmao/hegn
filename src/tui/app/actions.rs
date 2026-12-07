@@ -43,6 +43,9 @@ impl App {
             }
             ActionId::Confirm => match &self.modal {
                 Some(Modal::Palette(_)) => self.run_palette_entry(),
+                Some(Modal::Quit(_)) => {
+                    self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+                }
                 Some(Modal::ForkWorkspace(_) | Modal::AssignProject(_)) => {
                     self.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
                 }
@@ -66,6 +69,7 @@ impl App {
                             | Modal::AssignProject(_)
                             | Modal::ProjectConfig(_)
                             | Modal::AddProject(_)
+                            | Modal::Quit(_)
                     )
                 ) {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -205,9 +209,20 @@ impl App {
                 }
                 Vec::new()
             }
-            ActionId::Quit => {
-                self.should_quit = true;
-                vec![Effect::Quit]
+            ActionId::Quit => self.request_quit(),
+            ActionId::QuitLeave => {
+                if matches!(self.modal, Some(Modal::Quit(_))) {
+                    self.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE))
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::ToggleRemember => {
+                if matches!(self.modal, Some(Modal::Quit(_))) {
+                    self.handle_key(KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE))
+                } else {
+                    Vec::new()
+                }
             }
             ActionId::Back => {
                 if self.screen == Screen::Vm {

@@ -20,7 +20,7 @@ use crate::project::{ProjectEntry, ProjectKind, ProjectRegistry};
 use crate::session::ssh::{GuestEnv, SshError, SshIdentity, SshTarget};
 use crate::shared::text::shell_quote;
 use crate::vm::config::{SshUser, VmConfig, VmStore};
-use crate::vm::manager::{BootPlan, SessionRecord, VmManager, VmPaths};
+use crate::vm::manager::{BootPlan, SessionRecord, StopOptions, VmManager, VmPaths};
 use crate::vm::registry::{VmRegistry, remove_private_rootfs};
 
 use crate::cli::args::VmCommands;
@@ -50,6 +50,12 @@ struct VmDetail {
     /// Project membership list. Named `projects` because `VmSummary` already
     /// has a numeric `members` count.
     projects: Vec<MemberView>,
+    /// Why the VM was suspended, when the marker exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspended_reason: Option<String>,
+    /// When the VM was suspended, when the marker exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    suspended_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Result<i32> {
@@ -189,16 +195,28 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let vm = registry.store().load(&name)?;
             let summary = registry.summary(vm.clone());
             let members = member_views(&config, &vm)?;
+            let suspended = if summary.state == "suspended" {
+                crate::vm::manager::suspended::read(&config, &vm)?
+            } else {
+                None
+            };
             let detail = VmDetail {
                 profiles: vm.profiles.clone(),
                 summary,
                 projects: members,
+                suspended_reason: suspended
+                    .as_ref()
+                    .map(|record| record.reason.label().to_string()),
+                suspended_at: suspended.as_ref().map(|record| record.suspended_at),
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&detail)?);
             } else {
                 println!("vm           {}", detail.summary.name);
                 println!("state        {}", detail.summary.state);
+                if let (Some(reason), Some(at)) = (&detail.suspended_reason, detail.suspended_at) {
+                    println!("suspended    {reason} at {}", at.to_rfc3339());
+                }
                 println!("harness      {}", detail.summary.harness.label());
                 if !detail.profiles.is_empty() {
                     println!("configs      {}", detail.profiles.join(", "));
@@ -242,9 +260,13 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             print_report(&report, json)?;
             Ok(0)
         }
-        VmCommands::Stop { name } => {
+        VmCommands::Stop { name, no_snapshot } => {
             let vm = registry.store().load(&name)?;
-            registry.manager(vm.clone())?.stop()?;
+            registry
+                .manager(vm.clone())?
+                .stop_with_options(StopOptions {
+                    snapshot: !no_snapshot,
+                })?;
             if json {
                 println!("{}", serde_json::json!({"stopped": vm.name}));
             } else {
@@ -256,7 +278,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             let vm = registry.store().load(&name)?;
             let manager = registry.manager(vm)?;
             if manager.is_running() {
-                manager.stop()?;
+                manager.stop_with_options(StopOptions { snapshot: false })?;
             }
             let report = manager.start()?;
             print_report(&report, json)?;
@@ -292,7 +314,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             }
             let manager = registry.manager(vm.clone())?;
             if manager.is_running() {
-                manager.stop()?;
+                manager.stop_with_options(StopOptions { snapshot: false })?;
             }
             let removed = remove_private_rootfs(&config, &vm)?;
             if json {
@@ -685,18 +707,36 @@ pub(crate) fn vm_for_entry(config: &Config, entry: &ProjectEntry) -> Result<VmCo
 
 /// Pick the only running VM, or fail with the list of candidates.
 pub(crate) fn only_running_vm(registry: &VmRegistry) -> Result<VmConfig> {
-    let mut running: Vec<_> = registry
+    only_vm_in_states(registry, &["running"], "running")
+}
+
+/// Pick the only running or suspended VM.
+///
+/// A suspended VM is a running VM that was checkpointed and stopped, so
+/// selectorless `attach` and launch commands may start it again. Snapshot
+/// commands keep using [`only_running_vm`] because a stopped guest cannot be
+/// checkpointed.
+pub(crate) fn only_attachable_vm(registry: &VmRegistry) -> Result<VmConfig> {
+    only_vm_in_states(registry, &["running", "suspended"], "running or suspended")
+}
+
+fn only_vm_in_states(
+    registry: &VmRegistry,
+    states: &[&str],
+    description: &str,
+) -> Result<VmConfig> {
+    let mut candidates: Vec<_> = registry
         .summaries()?
         .into_iter()
-        .filter(|vm| vm.state == "running")
+        .filter(|vm| states.contains(&vm.state.as_str()))
         .collect();
-    match running.len() {
-        0 => bail!("no running VM; start one with `hegn vm start <name>`"),
-        1 => registry.store().load(&running.remove(0).name),
+    match candidates.len() {
+        0 => bail!("no {description} VM; start one with `hegn vm start <name>`"),
+        1 => registry.store().load(&candidates.remove(0).name),
         _ => {
-            let names: Vec<String> = running.into_iter().map(|vm| vm.name).collect();
+            let names: Vec<String> = candidates.into_iter().map(|vm| vm.name).collect();
             bail!(
-                "multiple VMs are running ({}); pass a VM name",
+                "multiple VMs are {description} ({}); pass a VM name",
                 names.join(", ")
             )
         }

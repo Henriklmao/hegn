@@ -89,6 +89,10 @@ periodic_snapshots        = true
 snapshot_interval_secs    = 300             # 30–86400
 snapshot_keep             = 2               # 1–32 autosaves per VM
 auto_resume               = true
+suspend_on_idle           = false           # true: suspend idle VMs with a checkpoint
+idle_timeout_secs         = 900             # 300–86400 idle seconds before suspending
+idle_cpu_percent          = 5               # 1–99 CPU% at or below which a VM is idle
+quit_action               = "ask"           # "ask" | "leave" | "suspend"
 security                  = "enforce"       # "off" | "warn" | "enforce"
 
 [launch]
@@ -108,6 +112,14 @@ auto_start  = true
 ```
 
 - `vms_dir` must be an absolute path without commas.
+- `suspend_on_idle` is opt-in (`false` by default). When enabled, a detached worker (`run/idle.pid`)
+  suspends the VM with a restore checkpoint after `idle_timeout_secs` (default `900`, minimum `300`)
+  with no established SSH connection to the guest and VMM host CPU at or below `idle_cpu_percent`
+  (default `5`, range `1..=99`). Unknown probe readings always count as activity.
+- `quit_action` sets the TUI's default when you quit: `"ask"` (prompt), `"leave"` (keep the VM
+  running), or `"suspend"` (stop with a snapshot). The prompt targets the attached console, the
+  open VM screen, or the dashboard VM selection, in that order; the *Remember for this VM*
+  checkbox writes the chosen action to that VM's `vm.toml` and never to `config.toml`.
 - `network = "off"` still attaches the SSH control TAP (`hegnc<i>`); only the data NIC, default
   route, and DNS are omitted.
 - **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →
@@ -136,6 +148,10 @@ periodic_snapshots     = true
 snapshot_interval_secs = 300
 snapshot_keep          = 2
 auto_resume            = true
+suspend_on_idle        = false                   # true: suspend this VM when idle
+idle_timeout_secs      = 900                     # 300–86400 idle seconds
+idle_cpu_percent       = 5                       # 1–99 CPU% counts as idle
+quit_action            = "ask"                   # "ask" | "leave" | "suspend"
 network_index          = 3                       # persistent TAP slot (all network modes)
 ssh_user               = "root"                  # "root" | "hegn" | "ubuntu"
 created_at             = "2026-11-24T10:00:00Z"
@@ -147,6 +163,10 @@ created_at             = "2026-11-24T10:00:00Z"
   `projects.toml`.
 - **`ssh_user`:** Defaults to `root`, or `hegn` when `guest_credential_hardening = true`.
   Combining `ssh_user = "root"` with `guest_credential_hardening = true` is rejected.
+- **Idle suspension:** `suspend_on_idle`, `idle_timeout_secs` (`300..=86400`),
+  `idle_cpu_percent` (`1..=99`), and `quit_action` are copied from `config.toml` at creation and
+  can be overridden per VM. Older `vm.toml` files without these keys keep loading with the defaults
+  (`false`, `900`, `5`, `"ask"`).
 
 ### Toolchain configs (`profiles`)
 

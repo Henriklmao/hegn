@@ -29,8 +29,7 @@ impl App {
 
     pub(super) fn handle_dashboard_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            self.should_quit = true;
-            return vec![Effect::Quit];
+            return self.request_quit();
         }
 
         if self.searching {
@@ -63,10 +62,7 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') => {
-                self.should_quit = true;
-                vec![Effect::Quit]
-            }
+            KeyCode::Char('q') => self.request_quit(),
             KeyCode::Esc => {
                 if !self.query.is_empty() {
                     self.query.clear();
@@ -795,6 +791,7 @@ impl App {
                 Vec::new()
             }
             Modal::Confirm(prompt) => self.handle_confirm_key(key, prompt),
+            Modal::Quit(prompt) => self.handle_quit_prompt_key(key, prompt),
             Modal::Config(mut form) => match form.handle_key(key) {
                 FormOutcome::Stay => {
                     self.modal = Some(Modal::Config(form));

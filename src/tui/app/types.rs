@@ -218,6 +218,11 @@ pub enum Effect {
     StopVm {
         vm: String,
     },
+    /// Checkpoint the VM, stop it and record `suspended.json` so attach can
+    /// restore it. Used by the quit-with-snapshot path.
+    SuspendVm {
+        vm: String,
+    },
     DeleteVm {
         vm: String,
         delete_files: bool,
@@ -536,6 +541,10 @@ pub enum ActionId {
     GitCheckpoint,
     /// Open the add-project modal on its clone tab.
     OpenCloneProject,
+    /// Quit prompt: choose Leave running and quit.
+    QuitLeave,
+    /// Quit prompt: toggle "Remember for this VM".
+    ToggleRemember,
 }
 
 /// One entry in the action palette. `shortcut` is documentation only; the
@@ -993,6 +1002,40 @@ pub struct ConfirmPrompt {
     pub scroll: usize,
 }
 
+/// Action chosen in the quit prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitChoice {
+    /// Quit and leave the target VM running.
+    LeaveRunning,
+    /// Stop the target VM with a snapshot, then quit.
+    StopWithSnapshot,
+}
+
+/// Prompt shown when the selected running VM's `quit_action` is `ask`.
+///
+/// Every field is owned by the prompt so the modal keeps naming the same VM
+/// even if the dashboard selection moves behind it.
+#[derive(Debug, Clone)]
+pub struct QuitPrompt {
+    pub vm: String,
+    pub choice: QuitChoice,
+    pub remember: bool,
+}
+
+impl QuitPrompt {
+    pub fn new(vm: impl Into<String>) -> Self {
+        Self {
+            vm: vm.into(),
+            choice: QuitChoice::LeaveRunning,
+            remember: false,
+        }
+    }
+
+    pub fn toggle_remember(&mut self) {
+        self.remember = !self.remember;
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DoctorModal {
     pub report: DoctorReport,
@@ -1360,6 +1403,7 @@ pub enum Modal {
     Doctor(DoctorModal),
     Security(SecurityPrompt),
     Confirm(ConfirmPrompt),
+    Quit(QuitPrompt),
     Config(ConfigForm),
     CreateVm(CreateVmForm),
     AssignProject(AssignProjectForm),
@@ -1477,6 +1521,8 @@ pub struct App {
     pub config_hover: Option<usize>,
     /// Footer button under the mouse pointer, for the inverted hover style.
     pub hovered: Option<ActionId>,
+    /// VM whose snapshot stop must finish before the TUI exits.
+    pub pending_quit: Option<String>,
     /// Scrollbar geometry of the open modal, recorded by the renderer.
     pub modal_scroll: Option<ScrollHit>,
     /// Pointer is over the modal scrollbar track.

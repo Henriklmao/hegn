@@ -444,6 +444,17 @@ pub(super) fn spawn_stop_vm(
     spawn_lifecycle(config, vm, Lifecycle::Stop, tx, job);
 }
 
+/// Checkpoint, stop and record `suspended.json` so `hegn attach` can restore
+/// the VM. Used when the user quits the TUI with a snapshot.
+pub(super) fn spawn_suspend_vm(
+    config: Config,
+    vm: String,
+    tx: mpsc::Sender<ScanMessage>,
+    job: Option<u64>,
+) {
+    spawn_lifecycle(config, vm, Lifecycle::Suspend, tx, job);
+}
+
 pub(super) fn spawn_apply_vm(
     config: Config,
     vm: String,
@@ -455,6 +466,7 @@ pub(super) fn spawn_apply_vm(
 
 enum Lifecycle {
     Stop,
+    Suspend,
     Apply,
 }
 
@@ -467,6 +479,8 @@ fn spawn_lifecycle(
 ) {
     let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
+    let pending_stop_vm =
+        matches!(operation, Lifecycle::Stop | Lifecycle::Suspend).then(|| vm.clone());
     let spawned = std::thread::Builder::new()
         .name("hegn-vm-lifecycle".into())
         .spawn(move || {
@@ -474,6 +488,9 @@ fn spawn_lifecycle(
             let registry = VmRegistry::new(config);
             let result = match operation {
                 Lifecycle::Stop => registry.stop(&vm),
+                Lifecycle::Suspend => registry.manager_by_name(&vm).and_then(|manager| {
+                    manager.suspend_blocking(crate::vm::manager::suspended::SuspendReason::Quit)
+                }),
                 Lifecycle::Apply => registry.manager_by_name(&vm).and_then(|manager| {
                     let plan = ProvisionPlan::for_vm(registry.config(), manager.vm()).ok();
                     let report = manager.apply()?;
@@ -487,27 +504,42 @@ fn spawn_lifecycle(
                 Ok(()) => {
                     let note = match operation {
                         Lifecycle::Stop => format!("VM {vm} stopped"),
+                        Lifecycle::Suspend => format!("VM {vm} suspended"),
                         Lifecycle::Apply => format!("VM {vm} restarted with the current config"),
                     };
                     let message = match operation {
-                        Lifecycle::Stop => ScanMessage::VmStopped { vm, note },
+                        Lifecycle::Stop | Lifecycle::Suspend => ScanMessage::VmStopped { vm, note },
                         Lifecycle::Apply => ScanMessage::VmApplied { vm, note },
                     };
                     let _ = thread_tx.send(message);
                 }
                 Err(err) => {
-                    let _ = thread_tx.send(ScanMessage::VmsChanged {
-                        note: format!("VM operation failed: {err:#}"),
-                        level: ToastLevel::Error,
-                    });
+                    let message = match operation {
+                        Lifecycle::Stop | Lifecycle::Suspend => ScanMessage::VmStopFailed {
+                            vm,
+                            error: format!("{err:#}"),
+                        },
+                        Lifecycle::Apply => ScanMessage::VmsChanged {
+                            note: format!("VM operation failed: {err:#}"),
+                            level: ToastLevel::Error,
+                        },
+                    };
+                    let _ = thread_tx.send(message);
                 }
             }
         });
     if let Err(err) = spawned {
-        let _ = tx.send(ScanMessage::VmsChanged {
-            note: format!("could not start the VM thread: {err}"),
-            level: ToastLevel::Error,
-        });
+        let message = match pending_stop_vm {
+            Some(vm) => ScanMessage::VmStopFailed {
+                vm,
+                error: format!("could not start the VM thread: {err}"),
+            },
+            None => ScanMessage::VmsChanged {
+                note: format!("could not start the VM thread: {err}"),
+                level: ToastLevel::Error,
+            },
+        };
+        let _ = tx.send(message);
     }
 }
 
@@ -918,6 +950,21 @@ mod tests {
         config.rootfs_image = dir.join("missing-rootfs");
         std::fs::create_dir_all(&config.projects_root).unwrap();
         config
+    }
+
+    #[test]
+    fn suspend_reports_a_stop_failure_for_a_missing_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (tx, rx) = mpsc::channel();
+        spawn_suspend_vm(config, "missing".into(), tx, None);
+        let message = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not report a result");
+        assert!(
+            matches!(message, ScanMessage::VmStopFailed { ref vm, .. } if vm == "missing"),
+            "a failed suspend must clear the pending quit like a failed stop"
+        );
     }
 
     #[test]

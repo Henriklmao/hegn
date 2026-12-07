@@ -130,6 +130,12 @@ impl ConfigForm {
             (Draft::Global(config), ConfigField::DiskWarn) => {
                 config.disk_usage_warn_percent = parse_number(text, 1, 99)? as u8;
             }
+            (Draft::Global(config), ConfigField::IdleTimeout) => {
+                config.idle_timeout_secs = parse_number(text, 300, 86_400)? as u64;
+            }
+            (Draft::Global(config), ConfigField::IdleCpu) => {
+                config.idle_cpu_percent = parse_number(text, 1, 99)? as u8;
+            }
             (Draft::Global(config), ConfigField::RootDevice) => {
                 if !text.starts_with("/dev/") || text.contains(',') {
                     bail!("root device must look like /dev/vda1 and must not contain a comma");
@@ -158,6 +164,12 @@ impl ConfigForm {
             }
             (Draft::Vm(vm), ConfigField::Memory) => {
                 vm.memory_mib = parse_number(text, 128, 262_144)? as u32;
+            }
+            (Draft::Vm(vm), ConfigField::IdleTimeout) => {
+                vm.idle_timeout_secs = parse_number(text, 300, 86_400)? as u64;
+            }
+            (Draft::Vm(vm), ConfigField::IdleCpu) => {
+                vm.idle_cpu_percent = parse_number(text, 1, 99)? as u8;
             }
             (Draft::Vm(vm), ConfigField::ExtraPackages) => {
                 vm.extra_packages = parse_packages(text)?;
