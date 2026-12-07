@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{Config, Harness, SecurityMode};
+use crate::config::{Config, Harness, QuitAction, SecurityMode};
 
 pub const VM_CONFIG_FILE: &str = "vm.toml";
 pub const CONFIG_VERSION: u32 = 2;
@@ -75,6 +75,14 @@ pub struct VmConfig {
     pub snapshot_interval_secs: u64,
     pub snapshot_keep: u32,
     pub auto_resume: bool,
+    /// Suspend this VM after it has been idle for `idle_timeout_secs`.
+    pub suspend_on_idle: bool,
+    /// Seconds without guest activity before an idle VM is suspended.
+    pub idle_timeout_secs: u64,
+    /// Guest CPU percentage at or below which this VM counts as idle.
+    pub idle_cpu_percent: u8,
+    /// What the TUI does when the user quits while this VM is selected.
+    pub quit_action: QuitAction,
     /// Stable slice of the guarded-network TAP pool, kept across restores.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub network_index: Option<u8>,
@@ -102,6 +110,10 @@ impl Default for VmConfig {
             snapshot_interval_secs: 300,
             snapshot_keep: 2,
             auto_resume: true,
+            suspend_on_idle: false,
+            idle_timeout_secs: 900,
+            idle_cpu_percent: 5,
+            quit_action: QuitAction::Ask,
             network_index: None,
             ssh_user: None,
             created_at: Utc::now(),
@@ -139,6 +151,10 @@ impl VmConfig {
             snapshot_interval_secs: config.snapshot_interval_secs,
             snapshot_keep: config.snapshot_keep,
             auto_resume: config.auto_resume,
+            suspend_on_idle: config.suspend_on_idle,
+            idle_timeout_secs: config.idle_timeout_secs,
+            idle_cpu_percent: config.idle_cpu_percent,
+            quit_action: config.quit_action,
             ..Self::default()
         }
     }
@@ -219,6 +235,18 @@ impl VmConfig {
                 self.snapshot_keep
             );
         }
+        if !(300..=86_400).contains(&self.idle_timeout_secs) {
+            bail!(
+                "VM idle_timeout_secs must be between 300 and 86400 (got {})",
+                self.idle_timeout_secs
+            );
+        }
+        if !(1..=99).contains(&self.idle_cpu_percent) {
+            bail!(
+                "VM idle_cpu_percent must be between 1 and 99 (got {})",
+                self.idle_cpu_percent
+            );
+        }
         if let Some(rootfs) = &self.rootfs_image {
             if rootfs.as_os_str().is_empty() || !rootfs.is_absolute() {
                 bail!("VM rootfs_image must be an absolute path");
@@ -285,6 +313,10 @@ mod tests {
         config.security = SecurityMode::Warn;
         config.snapshot_keep = 5;
         config.auto_resume = false;
+        config.suspend_on_idle = true;
+        config.idle_timeout_secs = 1200;
+        config.idle_cpu_percent = 12;
+        config.quit_action = QuitAction::Suspend;
 
         let vm = VmConfig::from_config(&config, "rust", Some(Harness::Opencode));
         assert_eq!(vm.version, CONFIG_VERSION);
@@ -296,6 +328,10 @@ mod tests {
         assert_eq!(vm.security, SecurityMode::Warn);
         assert_eq!(vm.snapshot_keep, 5);
         assert!(!vm.auto_resume);
+        assert!(vm.suspend_on_idle);
+        assert_eq!(vm.idle_timeout_secs, 1200);
+        assert_eq!(vm.idle_cpu_percent, 12);
+        assert_eq!(vm.quit_action, QuitAction::Suspend);
         assert!(vm.primary.is_none());
         assert!(vm.rootfs_image.is_none());
         assert!(vm.validate().is_ok());
@@ -347,6 +383,46 @@ mod tests {
             let mut vm = valid();
             vm.snapshot_keep = keep;
             assert!(vm.validate().is_ok(), "keep={keep}");
+        }
+    }
+
+    #[test]
+    fn old_vm_configs_without_idle_keys_use_the_defaults() {
+        // A v2 file written before idle suspension existed has none of the
+        // new keys; it must keep loading and stay valid.
+        let old: VmConfig = toml::from_str(
+            "version = 2\nname = \"rust\"\nvcpus = 4\nmemory_mib = 4096\nauto_resume = false\n",
+        )
+        .unwrap();
+        assert!(!old.suspend_on_idle);
+        assert_eq!(old.idle_timeout_secs, 900);
+        assert_eq!(old.idle_cpu_percent, 5);
+        assert_eq!(old.quit_action, QuitAction::Ask);
+        assert!(!old.auto_resume, "existing keys keep their values");
+        assert!(old.validate().is_ok());
+    }
+
+    #[test]
+    fn validation_bounds_idle_settings() {
+        for timeout in [0, 299, 86_401] {
+            let mut vm = valid();
+            vm.idle_timeout_secs = timeout;
+            assert!(vm.validate().is_err(), "timeout={timeout}");
+        }
+        for timeout in [300, 86_400] {
+            let mut vm = valid();
+            vm.idle_timeout_secs = timeout;
+            assert!(vm.validate().is_ok(), "timeout={timeout}");
+        }
+        for cpu in [0, 100] {
+            let mut vm = valid();
+            vm.idle_cpu_percent = cpu;
+            assert!(vm.validate().is_err(), "cpu={cpu}");
+        }
+        for cpu in [1, 99] {
+            let mut vm = valid();
+            vm.idle_cpu_percent = cpu;
+            assert!(vm.validate().is_ok(), "cpu={cpu}");
         }
     }
 

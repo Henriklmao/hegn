@@ -15,11 +15,13 @@
 //!   console-relay.pid
 //!   profile-virtiofs.pid
 //!   autosave.pid            detached periodic-snapshot worker
+//!   idle.pid                detached idle-suspend worker
 //!   session.json
 //!   membership.json         exported members of the running boot
 //!   cloud-hypervisor.log    VMM log
 //!   console-relay.log       relay stderr (diagnostics only)
 //!   autosave.log            autosnapshot worker stderr (diagnostics only)
+//!   idle.log                idle-suspend worker stderr (diagnostics only)
 //!   hegn.log                lifecycle/start diagnostics
 //!   hegn.lock               lifecycle flock
 //!   cloud-init.img          NoCloud seed for the official cloud images
@@ -42,6 +44,7 @@ mod args;
 pub mod autosave;
 mod cleanup;
 mod core;
+pub mod idle;
 mod membership;
 mod paths;
 mod plan;
@@ -49,10 +52,12 @@ mod process;
 mod repair;
 mod seed_generation;
 mod session;
+pub mod shutdown;
 mod snapshot;
 mod start;
 mod status;
 mod stop;
+pub mod suspended;
 mod util;
 
 pub use core::VmManager;
@@ -61,6 +66,8 @@ pub use paths::VmPaths;
 pub use plan::{BootPlan, MAX_SLUG_BYTES, MAX_TAG_BYTES, SharedMember, slugify};
 pub use process::{process_alive, process_matches};
 pub use session::{SessionRecord, VmReport};
+pub use stop::StopOptions;
+pub use suspended::{SuspendReason, SuspendedRecord};
 
 #[cfg(test)]
 #[allow(clippy::field_reassign_with_default)]

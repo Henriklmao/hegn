@@ -123,7 +123,7 @@ pub(crate) fn pane_tabs(app: &App) -> Vec<PaneTab> {
 
 fn global_actions(app: &App) -> Vec<(&'static str, &'static str, ActionId)> {
     let back: (&'static str, &'static str, ActionId) = match app.screen {
-        Screen::Dashboard => ("q", "Quit", ActionId::Quit),
+        Screen::Dashboard => ("q", "Quit…", ActionId::Quit),
         Screen::Project | Screen::Vm => ("q", "Back", ActionId::Back),
     };
     vec![
@@ -411,7 +411,7 @@ mod tests {
         for (key, label, action) in [
             ("Space", "Actions", ActionId::Palette),
             ("?", "Keys", ActionId::Help),
-            ("q", "Quit", ActionId::Quit),
+            ("q", "Quit…", ActionId::Quit),
         ] {
             let hit = hits
                 .footer
@@ -447,7 +447,7 @@ mod tests {
                 ("", "Preview", ActionId::Pane4),
                 ("Space", "Actions", ActionId::Palette),
                 ("?", "Keys", ActionId::Help),
-                ("q", "Quit", ActionId::Quit),
+                ("q", "Quit…", ActionId::Quit),
             ] {
                 let hit = hits
                     .footer

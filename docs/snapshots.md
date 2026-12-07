@@ -7,6 +7,11 @@ you left off. Snapshots belong to a **VM** and cover all its exported projects.
 - **Automatic checkpoints:** Created periodically in the background (`autosave`) for fast resume
   after a stop or crash.
 
+`hegn vm stop` checkpoints a running guest before terminating it, so the next start can resume
+instead of cold-booting. Pass `--no-snapshot` for a plain stop (for example before deleting or
+restarting the VM). A checkpoint that cannot be taken, such as when the VMM API is already gone,
+is logged in `run/hegn.log` and never blocks the stop.
+
 > [!IMPORTANT]
 > Snapshots save **RAM and CPU state**, not the writable disk (`rootfs`). They speed up resuming
 > an active session, but are **not** crash-consistent disk backups.
@@ -42,6 +47,77 @@ every `snapshot_interval_secs` and keeps the newest `snapshot_keep` `autosave` s
 On VM start with `auto_resume = true`, hegn restores the newest `autosave` checkpoint whose **boot
 fingerprint** matches. If none matches (or restore fails), hegn cold-boots and logs the reason in
 `run/hegn.log`. Paused VMs are skipped by the autosave loop.
+
+---
+
+## Idle suspend
+
+A VM can opt into automatic suspension with `suspend_on_idle = true` (defaults and ranges live in
+[Configuration](configuration.md)). A detached worker (`run/idle.pid`, stderr in `run/idle.log`)
+probes every 30 seconds and counts the VM idle only while **all** of these hold:
+
+- the VMM is alive and in the `running` state (paused and stopped guests never accumulate idle time),
+- the host has no established SSH connection to the guest's control IP on port 22,
+- the VMM's host CPU is at or below `idle_cpu_percent`.
+
+After `idle_timeout_secs` of continuous idle the worker checkpoints the guest, stops it, and writes
+`suspended.json` next to `vm.toml` with `reason = "idle"` and the checkpoint name. Any SSH
+connection, a CPU reading above the threshold, a paused/stopped VMM, an unreadable `/proc` probe or
+a missing guest IP resets the timer; uncertainty always counts as activity. The checkpoint and
+marker let a later start or attach resume the guest instead of cold-booting.
+
+## Checkpoint on host shutdown
+
+`hegn doctor --fix` can install a **systemd user unit**
+(`~/.config/systemd/user/hegn-checkpoint.service`) that checkpoints every running VM when the host
+shuts down or reboots. systemd runs `hegn __shutdown-checkpoint` from the unit's `ExecStop`; the VM
+itself still dies with the host.
+
+- The hook is optional. `hegn doctor` reports it as `shutdown hook` and never fails the report when
+  it is missing.
+- systemd stops user units when the last user session ends. To keep the unit reachable while logged
+  out, enable lingering once: `loginctl enable-linger "$USER"` (may require admin). Without linger,
+  doctor still installs the unit and prints a warning; shutdowns during an active session are
+  covered.
+- `TimeoutStopSec=180` gives the checkpoint time to finish.
+- A successful checkpoint also writes a `suspended.json` marker with reason `shutdown`, so
+  `hegn attach` after the reboot restores the guest instead of failing with "no running VM". If the
+  checkpoint no longer matches the current fingerprint, the guest cold-boots as usual.
+- The checkpoint follows the normal [automatic resume](#automatic-resume) rules: only the newest
+  checkpoint whose **boot fingerprint** matches is restored, and `snapshot_keep` may prune it. A
+  reboot can therefore still cold-boot a VM after seed invalidation.
+- Remove the hook with `hegn doctor --remove-shutdown-hook`, or manually with
+  `systemctl --user disable --now hegn-checkpoint.service` and delete the unit file. Removing an
+  active hook runs one checkpoint for every running VM, because `disable --now` stops the unit and
+  its `ExecStop` fires.
+
+---
+
+## Suspend and resume on demand
+
+`vm stop` is not the only way to free a VM's RAM. Two opt-in paths suspend a guest
+and leave a `suspended.json` marker next to its `vm.toml`:
+
+- **Idle suspend:** with `suspend_on_idle = true`, a VM that stays idle for
+  `idle_timeout_secs` (and below `idle_cpu_percent` host CPU) is checkpointed and
+  stopped. The marker records reason `idle`.
+- **Quit with snapshot:** `quit_action = "suspend"` does the same when you quit
+  the TUI. The marker records reason `quit`.
+- **Host shutdown:** the optional systemd hook checkpoints running VMs and
+  records reason `shutdown`.
+
+The marker names the checkpoint and the suspend time. `hegn attach` (SSH or
+`--serial`) reads it, prints one status line, and starts the VM through the
+automatic-resume path; `hegn open` and `hegn vm start` resume it the same way.
+With no selector, `attach` accepts the suspended VM when it is the only running
+or suspended VM. `hegn vm list` and `hegn vm show` report the state as
+`suspended`.
+
+An ordinary stopped VM has no marker and `attach` still fails instead of booting
+it. An explicit `hegn vm stop` also clears any stale marker, so a VM you stop
+yourself is never restarted by `attach`. If the checkpoint no longer matches the
+current config or membership, the restore is skipped and the VM cold-boots;
+`hegn vm apply <vm>` is the explicit way to restart with new settings.
 
 ---
 

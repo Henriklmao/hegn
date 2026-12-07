@@ -1,6 +1,6 @@
 //! VM shutdown: terminate the VMM, relay, every member virtiofsd, the profile
-//! daemon and the autosave worker, release runtime state and the guarded
-//! network reservation.
+//! daemon, the autosave worker and the idle-suspend worker, release runtime
+//! state and the guarded network reservation.
 //!
 //! Termination only happens after `process_matches` confirms that the recorded
 //! PID still belongs to the expected executable. Workspaces are never removed.
@@ -10,10 +10,30 @@ use std::collections::BTreeSet;
 use anyhow::{Result, bail};
 
 use crate::network;
+use crate::session::snapshot::{AUTOSAVE_NOTE, SnapshotStore};
+use crate::vm::hypervisor::{CloudHypervisorClient, VmState};
 
 use super::VmManager;
 use super::cleanup::{cleanup_files, indexed_pids};
-use super::process::{hegn_binary, read_pid, terminate, terminate_autosave, terminate_relay};
+use super::paths::VmPaths;
+use super::process::{
+    hegn_binary, read_pid, terminate, terminate_autosave, terminate_idle, terminate_relay,
+};
+use super::util::append_event_log;
+
+/// How a stop treats the running guest state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StopOptions {
+    /// Checkpoint a running VM before terminating it. The checkpoint is tagged
+    /// [`AUTOSAVE_NOTE`] so the next start can auto-resume from it.
+    pub snapshot: bool,
+}
+
+impl Default for StopOptions {
+    fn default() -> Self {
+        Self { snapshot: true }
+    }
+}
 
 impl VmManager {
     /// Stop Cloud Hypervisor, the console relay, every member virtiofsd, the
@@ -22,17 +42,96 @@ impl VmManager {
     /// Running SSH sessions end with the guest: the control TAP and its guest
     /// sshd disappear when the VMM exits. The per-VM keypair and `known_hosts`
     /// are intentionally kept so a later start can reuse the identity.
+    ///
+    /// By default a running guest is checkpointed first; [`Self::stop_with_options`]
+    /// lets callers that immediately start or delete the VM skip that work.
     pub fn stop(&self) -> Result<()> {
+        self.stop_with_options(StopOptions::default())
+    }
+
+    /// Stop the VM with explicit checkpoint behaviour.
+    ///
+    /// A failed checkpoint never aborts the stop: a dead VMM or a missing API
+    /// socket must not leave hegn unable to terminate a VM.
+    pub fn stop_with_options(&self, options: StopOptions) -> Result<()> {
         let paths = self.paths();
         if !paths.run_dir.is_dir() {
             bail!("no VM session found in {}", paths.run_dir.display());
         }
         let _lock = self.lock(&paths)?;
-        let hegn = hegn_binary()?;
+        // An explicit stop is not a suspend: a marker left by an earlier idle or
+        // quit suspend must not make `hegn attach` auto-start an ordinary
+        // stopped VM. `suspend()` calls `stop_locked` directly, so its own
+        // marker survives the stop it performs.
+        if let Err(err) = super::suspended::clear(&self.config, &self.vm) {
+            append_event_log(
+                &paths.event_log,
+                &format!("warning: could not clear the suspended marker: {err:#}"),
+            );
+        }
         if self.unreadable_session() {
             super::repair::repair_unreadable_session_locked(&self.config, &self.vm, &paths)?;
             return Ok(());
         }
+        if options.snapshot {
+            self.checkpoint_before_stop(&paths);
+        }
+        self.stop_locked(&paths)
+    }
+
+    /// Checkpoint a running guest while the lifecycle lock is held.
+    ///
+    /// Best effort: every failure is logged and the stop continues, so a VMM
+    /// that cannot answer the API can still be terminated.
+    fn checkpoint_before_stop(&self, paths: &VmPaths) {
+        let Some(session) = self.session() else {
+            return;
+        };
+        // A zero pid means the session never recorded a live VMM (or a test
+        // fixture); there is nothing to checkpoint.
+        if session.vm_pid == 0 {
+            return;
+        }
+        // A deliberate pause must never be turned into a resume by stopping.
+        // A missing or dead API socket is different: attempt the checkpoint so
+        // the failure is visible in the log.
+        if let Ok(info) = CloudHypervisorClient::new(&paths.api_socket).info_blocking()
+            && info.state != VmState::Running
+        {
+            return;
+        }
+        let name = SnapshotStore::suggested_name("stop");
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(err) => {
+                append_event_log(
+                    &paths.event_log,
+                    &format!("checkpoint before stop failed (continuing): {err:#}"),
+                );
+                return;
+            }
+        };
+        match runtime.block_on(self.create_snapshot_tagged_locked(&name, Some(AUTOSAVE_NOTE))) {
+            Ok(meta) => append_event_log(
+                &paths.event_log,
+                &format!("checkpoint before stop saved as {}", meta.name),
+            ),
+            Err(err) => append_event_log(
+                &paths.event_log,
+                &format!("checkpoint before stop failed (continuing): {err:#}"),
+            ),
+        }
+    }
+
+    /// Terminate a VM whose lifecycle lock the caller already holds.
+    ///
+    /// [`Self::stop_with_options`] and [`Self::suspend`] share this body so a
+    /// checkpoint can be taken under the same lock without re-acquiring it.
+    pub(super) fn stop_locked(&self, paths: &VmPaths) -> Result<()> {
+        let hegn = hegn_binary()?;
         let session = self.session();
         let vm_pid = session
             .as_ref()
@@ -49,6 +148,7 @@ impl VmManager {
             .filter(|pid| *pid != 0)
             .or_else(|| read_pid(&paths.profile_virtiofs_pid));
         let autosave_pid = read_pid(&paths.autosave_pid);
+        let idle_pid = read_pid(&paths.idle_pid);
 
         // Members are recorded in both the session and the run directory. The
         // union covers a crash between spawning a daemon and writing the
@@ -63,13 +163,14 @@ impl VmManager {
                     .filter(|pid| *pid != 0),
             );
         }
-        member_pids.extend(indexed_pids(&paths).into_iter().map(|(_, pid)| pid));
+        member_pids.extend(indexed_pids(paths).into_iter().map(|(_, pid)| pid));
 
         if vm_pid.is_none()
             && relay_pid.is_none()
             && member_pids.is_empty()
             && profile_virtiofs_pid.is_none()
             && autosave_pid.is_none()
+            && idle_pid.is_none()
         {
             bail!("no VM session found in {}", paths.run_dir.display());
         }
@@ -91,7 +192,12 @@ impl VmManager {
         if let Some(pid) = autosave_pid {
             terminate_autosave(pid, &hegn);
         }
-        cleanup_files(&paths);
+        if let Some(pid) = idle_pid {
+            // `terminate_idle` refuses our own pid: the worker itself reaches
+            // this path through `suspend`.
+            terminate_idle(pid, &hegn);
+        }
+        cleanup_files(paths);
         network::release(&self.config, &self.vm.name);
         Ok(())
     }
@@ -99,7 +205,13 @@ impl VmManager {
 
 #[cfg(test)]
 mod tests {
+    use super::StopOptions;
     use crate::vm::manager::test_support::{config_with_assets, manager};
+
+    #[test]
+    fn stop_options_snapshot_by_default() {
+        assert!(StopOptions::default().snapshot);
+    }
 
     #[test]
     fn stop_archives_an_unreadable_session() {
@@ -128,6 +240,34 @@ mod tests {
         let manager = manager(config_with_assets(dir.path()), dir.path());
         assert!(manager.stop().is_err());
         assert!(!manager.is_running());
+    }
+
+    #[test]
+    fn explicit_stop_clears_a_stale_suspended_marker() {
+        use crate::vm::manager::{SuspendedRecord, suspended};
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+        suspended::write(
+            manager.config(),
+            manager.vm(),
+            &SuspendedRecord::shutdown("shutdown-20261204-120000"),
+        )
+        .unwrap();
+        assert!(
+            suspended::marker_path(manager.config(), manager.vm()).is_file(),
+            "test setup must create the marker"
+        );
+
+        // No session and no pid files: the stop fails, but clearing the marker
+        // happens first so `attach` can never auto-start this VM.
+        assert!(manager.stop().is_err());
+        assert!(
+            !suspended::marker_path(manager.config(), manager.vm()).exists(),
+            "an explicit stop must clear a stale suspend marker"
+        );
     }
 
     #[test]
@@ -180,7 +320,9 @@ mod tests {
         std::fs::write(&paths.membership, b"{}").unwrap();
         std::fs::write(paths.virtiofs_pid(0), b"0").unwrap();
 
-        manager.stop().unwrap();
+        manager
+            .stop_with_options(StopOptions { snapshot: false })
+            .unwrap();
 
         assert!(!paths.session.exists());
         assert!(!paths.vm_pid.exists());
@@ -188,6 +330,50 @@ mod tests {
         assert!(!paths.membership.exists());
         assert!(!paths.virtiofs_pid(0).exists());
         assert!(project.join("README.md").is_file());
+    }
+
+    #[test]
+    fn a_failed_checkpoint_does_not_block_stop() {
+        use chrono::Utc;
+
+        use crate::config::Harness;
+        use crate::vm::manager::SessionRecord;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+        let pid = std::process::id();
+        let record = SessionRecord {
+            project: dir.path().join("project"),
+            workspace: dir.path().join("project"),
+            vm: "demo".into(),
+            harness: Harness::Shell,
+            started_at: Utc::now(),
+            // A recorded pid without an API socket: the checkpoint cannot
+            // succeed, but the stop must still remove the runtime state.
+            vm_pid: pid,
+            vm_binary: None,
+            relay_pid: 0,
+            virtiofs_pids: Vec::new(),
+            profile_virtiofs_pid: 0,
+            boot_args: String::new(),
+            serial_log: None,
+            membership: Vec::new(),
+            guest_ip: None,
+            ssh_user: None,
+        };
+        std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
+        std::fs::write(&paths.vm_pid, pid.to_string()).unwrap();
+
+        manager
+            .stop_with_options(StopOptions { snapshot: true })
+            .unwrap();
+
+        assert!(!paths.session.exists());
+        assert!(!paths.vm_pid.exists());
+        let log = std::fs::read_to_string(&paths.event_log).unwrap();
+        assert!(log.contains("checkpoint before stop failed"), "{log}");
     }
 
     #[test]

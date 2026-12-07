@@ -302,7 +302,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             HelpRow {
                 keys: "q",
                 mouse: "click “Quit” / “Back”",
-                action: "Quit on the dashboard, otherwise back",
+                action: "Quit on the dashboard (prompts when a running VM is selected), otherwise back",
                 cli: "—",
             },
             HelpRow {

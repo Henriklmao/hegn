@@ -21,6 +21,8 @@ pub struct SetupActions {
     pub configure_network: bool,
     /// Hand root-owned or unreadable entries back to the invoking user.
     pub repair_permissions: bool,
+    /// Install the systemd user unit that checkpoints VMs on host shutdown.
+    pub install_shutdown_hook: bool,
 }
 
 impl SetupActions {
@@ -31,6 +33,7 @@ impl SetupActions {
             || self.download_images
             || self.configure_network
             || self.repair_permissions
+            || self.install_shutdown_hook
     }
 }
 
@@ -43,6 +46,7 @@ pub fn setup_actions(config: &Config) -> SetupActions {
         &assets,
         crate::network::guard_ready(config),
         permissions.ok(),
+        super::shutdown_hook::installed(),
     )
 }
 
@@ -51,6 +55,7 @@ pub(super) fn setup_actions_with(
     assets: &[AssetStatus],
     network_ready: bool,
     permissions_ok: bool,
+    shutdown_hook_installed: bool,
 ) -> SetupActions {
     SetupActions {
         create_dirs: !config.projects_root.is_dir()
@@ -67,6 +72,7 @@ pub(super) fn setup_actions_with(
         // for SSH, guarded additionally needs the data TAPs and egress rules.
         configure_network: !network_ready,
         repair_permissions: !permissions_ok,
+        install_shutdown_hook: !shutdown_hook_installed,
     }
 }
 
@@ -142,13 +148,34 @@ mod tests {
         ] {
             config.network = mode;
             assert!(
-                setup_actions_with(&config, &[], false, true).configure_network,
+                setup_actions_with(&config, &[], false, true, true).configure_network,
                 "{mode:?} needs network setup"
             );
             assert!(
-                !setup_actions_with(&config, &[], true, true).configure_network,
+                !setup_actions_with(&config, &[], true, true, true).configure_network,
                 "{mode:?} is ready"
             );
         }
+    }
+
+    #[test]
+    fn the_shutdown_hook_is_offered_until_its_unit_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            state_dir: dir.path().join("state"),
+            projects_root: dir.path().join("projects"),
+            snapshots_dir: dir.path().join("snapshots"),
+            vms_dir: dir.path().join("vms"),
+            templates_dir: dir.path().join("templates"),
+            profiles_dir: dir.path().join("config/hegn/profiles"),
+            ..Config::default()
+        };
+
+        let missing = setup_actions_with(&config, &[], true, true, false);
+        assert!(missing.install_shutdown_hook);
+        assert!(missing.any());
+
+        let installed = setup_actions_with(&config, &[], true, true, true);
+        assert!(!installed.install_shutdown_hook);
     }
 }

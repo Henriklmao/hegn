@@ -25,6 +25,7 @@ mod modals;
 mod mouse;
 mod project;
 mod provision;
+mod quit;
 mod security;
 mod snapshots;
 mod state;

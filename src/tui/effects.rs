@@ -27,7 +27,7 @@ use crate::tui::jobs::{
     CreateVmRequest, spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm,
     spawn_clone, spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
     spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm, spawn_stop_vm,
-    spawn_unassign_project,
+    spawn_suspend_vm, spawn_unassign_project,
 };
 use crate::tui::launch::launch_agent;
 use crate::tui::messages::ScanMessage;
@@ -385,6 +385,21 @@ pub(super) fn handle_effects(
                         }
                     }
                 }
+                if actions.install_shutdown_hook {
+                    match crate::diagnostics::doctor::install_shutdown_hook() {
+                        Ok(report) => {
+                            notes.push(format!(
+                                "shutdown checkpoint installed at {}",
+                                report.unit_path.display()
+                            ));
+                            notes.extend(report.warnings);
+                        }
+                        Err(err) => {
+                            failed = true;
+                            notes.push(format!("shutdown checkpoint setup failed: {err:#}"));
+                        }
+                    }
+                }
                 if actions.download_images {
                     let job = app.start_busy_download("downloading VM images");
                     spawn_image_download(app.config.clone(), scan_tx.clone(), notes, Some(job));
@@ -458,6 +473,10 @@ pub(super) fn handle_effects(
             Effect::StopVm { vm } => {
                 let job = app.start_busy(format!("stopping VM {vm}"));
                 spawn_stop_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
+            }
+            Effect::SuspendVm { vm } => {
+                let job = app.start_busy(format!("suspending VM {vm}"));
+                spawn_suspend_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             }
             Effect::DeleteVm { vm, delete_files } => {
                 let job = app.start_busy(format!("deleting VM {vm}"));

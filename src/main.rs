@@ -26,6 +26,26 @@ fn main() -> ExitCode {
             }
         };
     }
+    // The detached idle-suspend worker checkpoints and stops an idle VM.
+    if hegn::vm::manager::idle::requested() {
+        return match hegn::vm::manager::idle::run_from_current_args() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hegn idle: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    // The host-shutdown hook checkpoints running VMs without stopping them.
+    if hegn::vm::manager::shutdown::requested() {
+        return match hegn::vm::manager::shutdown::run_from_current_args() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hegn shutdown-checkpoint: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
 
     let cli = Cli::parse();
     match run(cli) {

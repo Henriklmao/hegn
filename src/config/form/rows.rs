@@ -45,6 +45,12 @@ pub enum ConfigField {
     SnapshotInterval,
     SnapshotKeep,
     AutoResume,
+    /// Opt-in idle suspension.
+    SuspendOnIdle,
+    IdleTimeout,
+    IdleCpu,
+    /// TUI quit behaviour.
+    QuitAction,
     RootfsFormat,
     RootDevice,
     CloudInit,
@@ -109,6 +115,10 @@ impl ConfigField {
             Self::SnapshotInterval => "Snapshot interval (s)",
             Self::SnapshotKeep => "Snapshots kept",
             Self::AutoResume => "Auto-resume",
+            Self::SuspendOnIdle => "Suspend when idle",
+            Self::IdleTimeout => "Idle timeout (s)",
+            Self::IdleCpu => "Idle CPU (%)",
+            Self::QuitAction => "On quit",
             Self::RootfsFormat => "Rootfs format",
             Self::RootDevice => "Root device",
             Self::CloudInit => "Cloud-init seed",
@@ -147,7 +157,8 @@ impl ConfigField {
             | Self::Network
             | Self::Security
             | Self::SshUser
-            | Self::Backend => FieldKind::Choice,
+            | Self::Backend
+            | Self::QuitAction => FieldKind::Choice,
             Self::Vcpus => FieldKind::Integer {
                 min: 1,
                 max: 32,
@@ -168,6 +179,16 @@ impl ConfigField {
                 max: 32,
                 step: 1,
             },
+            Self::IdleTimeout => FieldKind::Integer {
+                min: 300,
+                max: 86_400,
+                step: 60,
+            },
+            Self::IdleCpu => FieldKind::Integer {
+                min: 1,
+                max: 99,
+                step: 1,
+            },
             Self::MaxRootfs => FieldKind::Integer {
                 min: 16,
                 max: 1024,
@@ -183,6 +204,7 @@ impl ConfigField {
             | Self::GuestHardening
             | Self::ReadOnlyWorkspace
             | Self::PeriodicSnapshots
+            | Self::SuspendOnIdle
             | Self::AutoResume => FieldKind::Bool,
             Self::Profile(_) => FieldKind::Action,
             Self::Project | Self::Workspace | Self::RootfsPath | Self::NetworkIndex => {
@@ -234,6 +256,11 @@ const GENERAL_ROWS: &[ConfigRow] = &[
     ConfigRow::Field(ConfigField::SnapshotInterval),
     ConfigRow::Field(ConfigField::SnapshotKeep),
     ConfigRow::Field(ConfigField::AutoResume),
+    ConfigRow::Group("Idle & quit"),
+    ConfigRow::Field(ConfigField::SuspendOnIdle),
+    ConfigRow::Field(ConfigField::IdleTimeout),
+    ConfigRow::Field(ConfigField::IdleCpu),
+    ConfigRow::Field(ConfigField::QuitAction),
     ConfigRow::Group("Images & guest"),
     ConfigRow::Field(ConfigField::CloudInit),
     ConfigRow::Field(ConfigField::KernelImage),
@@ -296,6 +323,11 @@ const VM_ROWS: &[ConfigRow] = &[
     ConfigRow::Note("membership is managed by `hegn project assign`"),
     ConfigRow::Group("Packages"),
     ConfigRow::Field(ConfigField::ExtraPackages),
+    ConfigRow::Group("Idle & quit"),
+    ConfigRow::Field(ConfigField::SuspendOnIdle),
+    ConfigRow::Field(ConfigField::IdleTimeout),
+    ConfigRow::Field(ConfigField::IdleCpu),
+    ConfigRow::Field(ConfigField::QuitAction),
     ConfigRow::Group("VM (read-only)"),
     ConfigRow::Field(ConfigField::Project),
     ConfigRow::Field(ConfigField::Workspace),

@@ -72,6 +72,31 @@ mod tests {
     }
 
     #[test]
+    fn saving_persists_idle_and_quit_settings() {
+        use crate::config::QuitAction;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut form = ConfigForm::global(global_config(dir.path()), path.clone());
+        select(&mut form, ConfigField::SuspendOnIdle);
+        form.activate();
+        select(&mut form, ConfigField::IdleTimeout);
+        form.adjust(1);
+        select(&mut form, ConfigField::QuitAction);
+        form.adjust(1);
+        assert!(form.save().is_some());
+
+        let saved = Config::load_from(&path).unwrap();
+        assert!(saved.suspend_on_idle);
+        assert_eq!(saved.idle_timeout_secs, 960);
+        assert_eq!(saved.quit_action, QuitAction::Leave);
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("suspend_on_idle = true"), "{raw}");
+        assert!(raw.contains("idle_timeout_secs = 960"), "{raw}");
+        assert!(raw.contains("quit_action = \"leave\""), "{raw}");
+    }
+
+    #[test]
     fn vm_form_saves_into_the_vm_store() {
         let dir = tempfile::tempdir().unwrap();
         let config = global_config(dir.path());
