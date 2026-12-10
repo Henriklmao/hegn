@@ -40,12 +40,22 @@ impl App {
         let confirmed = matches!(key.code, KeyCode::Char('y'));
         let cancelled = matches!(key.code, KeyCode::Char('n') | KeyCode::Esc);
         if cancelled {
-            if let ConfirmAction::ApplyVm(vm) = prompt.action {
-                self.pending_apply.insert(vm.clone());
-                self.toast(
-                    format!("VM {vm} needs apply; run hegn vm apply {vm}"),
-                    ToastLevel::Warn,
-                );
+            match prompt.action {
+                ConfirmAction::ApplyVm(vm) => {
+                    self.pending_apply.insert(vm.clone());
+                    self.toast(
+                        format!("VM {vm} needs apply; run hegn vm apply {vm}"),
+                        ToastLevel::Warn,
+                    );
+                }
+                ConfirmAction::InstallCompletions(_) => {
+                    self.mark_completions_prompted();
+                    self.toast(
+                        "skipped shell completions — run 'hegn completions' anytime",
+                        ToastLevel::Info,
+                    );
+                }
+                _ => {}
             }
             return Vec::new();
         }
@@ -70,6 +80,19 @@ impl App {
                 self.pending_apply.insert(vm.clone());
                 vec![Effect::ApplyVm { vm }]
             }
+            ConfirmAction::InstallCompletions(shell) => {
+                self.mark_completions_prompted();
+                vec![Effect::InstallCompletions(shell)]
+            }
+        }
+    }
+
+    fn mark_completions_prompted(&mut self) {
+        if let Err(err) = self.store.set_completions_prompted(true) {
+            self.toast(
+                format!("could not save completion prompt state: {err}"),
+                ToastLevel::Warn,
+            );
         }
     }
 
@@ -195,6 +218,19 @@ mod tests {
         app.handle_key(key(KeyCode::Esc));
         assert!(app.apply_pending("rust"));
         assert!(app.toast.is_some(), "Esc cancels like n");
+    }
+
+    #[test]
+    fn cancelling_completions_prompt_marks_prompted_and_skips_install() {
+        let (_dir, mut app) = test_app();
+        app.open_completions_prompt(crate::cli::CompletionShell::Bash);
+
+        let effects = app.handle_key(key(KeyCode::Char('n')));
+        assert!(effects.is_empty());
+        assert!(app.modal.is_none());
+        assert!(app.store.state().completions_prompted);
+        let toast = app.toast.as_ref().expect("expected skip toast");
+        assert!(toast.text.contains("hegn completions"), "{}", toast.text);
     }
 
     #[test]

@@ -31,6 +31,12 @@ fn field_step(rect: Rect, x: u16) -> i8 {
 impl App {
     /// Mouse handling for footer clicks, row selection and scrolling.
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> Vec<Effect> {
+        let effects = self.handle_mouse_inner(mouse);
+        self.flush_pending_completions_prompt(&effects);
+        effects
+    }
+
+    fn handle_mouse_inner(&mut self, mouse: MouseEvent) -> Vec<Effect> {
         match mouse.kind {
             MouseEventKind::Moved => {
                 let pos = (mouse.column, mouse.row);

@@ -26,6 +26,12 @@ impl App {
 
     /// Dispatch a footer click or a direct action (mouse support).
     pub fn handle_action(&mut self, action: ActionId) -> Vec<Effect> {
+        let effects = self.handle_action_inner(action);
+        self.flush_pending_completions_prompt(&effects);
+        effects
+    }
+
+    fn handle_action_inner(&mut self, action: ActionId) -> Vec<Effect> {
         match action {
             ActionId::Open => {
                 if self.screen == Screen::Dashboard {
