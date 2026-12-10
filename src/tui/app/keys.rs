@@ -16,7 +16,9 @@ impl App {
         self.hovered = None;
         self.config_hover = None;
         if self.modal.is_some() {
-            return self.handle_modal_key(key);
+            let effects = self.handle_modal_key(key);
+            self.flush_pending_completions_prompt(&effects);
+            return effects;
         }
         self.scroll_hover = false;
         self.scroll_dragging = false;

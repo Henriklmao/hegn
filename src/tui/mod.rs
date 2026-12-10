@@ -34,6 +34,7 @@ pub fn run(config: Config) -> Result<()> {
     if event_loop::should_show_doctor(&report) {
         app.show_doctor(report, None);
     }
+    app.prepare_completions_prompt();
     let (scan_tx, scan_rx) = mpsc::channel();
     jobs::spawn_scan(app.config.clone(), scan_tx.clone());
 

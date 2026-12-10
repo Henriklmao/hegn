@@ -642,6 +642,22 @@ pub(super) fn handle_effects(
                 let job = app.start_busy(format!("restoring {}", snapshot.name));
                 spawn_restore_snapshot(app.config.clone(), snapshot, scan_tx.clone(), Some(job));
             }
+            Effect::InstallCompletions(shell) => match crate::cli::completions::install(shell) {
+                Ok(report) => {
+                    let target = crate::shared::paths::contract_home(&report.path);
+                    let message = match report.note {
+                        Some(note) if report.shell == "zsh" => {
+                            format!("installed zsh completions to {target} — {note}")
+                        }
+                        _ => format!("installed {} completions to {target}", report.shell),
+                    };
+                    app.toast(message, ToastLevel::Info);
+                }
+                Err(err) => app.show_error(
+                    "Completion install failed",
+                    format!("Could not install {} completions: {err:#}", shell.as_str()),
+                ),
+            },
         }
     }
     Ok(())
