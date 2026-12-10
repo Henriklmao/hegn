@@ -57,6 +57,11 @@ impl StateStore {
         self.state.is_hidden(path)
     }
 
+    pub fn set_completions_prompted(&mut self, prompted: bool) -> Result<()> {
+        self.state.completions_prompted = prompted;
+        self.save()
+    }
+
     pub fn save(&self) -> Result<()> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -248,5 +253,18 @@ mod tests {
         assert_eq!(store.state().last_project, None);
         assert!(!store.is_hidden(Path::new("/projects/b")));
         assert_eq!(StateStore::load(&path).state().recent.len(), 1);
+    }
+
+    #[test]
+    fn completions_prompted_defaults_to_false_and_persists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        fs::write(&path, br#"{"last_project":"/projects/a"}"#).unwrap();
+
+        let mut store = StateStore::load(&path);
+        assert!(!store.state().completions_prompted);
+
+        store.set_completions_prompted(true).unwrap();
+        assert!(StateStore::load(&path).state().completions_prompted);
     }
 }
