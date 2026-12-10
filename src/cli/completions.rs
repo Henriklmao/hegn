@@ -2,8 +2,11 @@
 //! installation for `bash`, `zsh`, and `fish`.
 //!
 //! Completion scripts are generated directly from [`Cli::command`] so every
-//! subcommand, visible alias, flag, option, and `ValueEnum` stays in sync with
-//! the clap AST while hidden legacy commands and flags stay excluded.
+//! subcommand, flag, option, and `ValueEnum` stays in sync with the clap AST
+//! while hidden legacy commands, hidden flags, the auto-generated `help`
+//! subcommand tree and duplicate command aliases stay out of the suggestions.
+//! Project, VM, snapshot, harness and toolchain-profile values are resolved at
+//! completion time through the hidden `hegn __complete <kind>` command.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -16,7 +19,8 @@ use anyhow::{Context, Result};
 use clap::{Arg, Command, CommandFactory, ValueHint};
 use serde::Serialize;
 
-use super::args::{Cli, CompletionShell};
+use super::args::{Cli, CompletionShell, CompletionValueKind};
+use crate::config::Harness;
 
 /// Result of installing a completion script for a shell.
 #[derive(Debug, Clone, Serialize)]
@@ -33,6 +37,9 @@ pub struct ShellStatus {
     pub detected: bool,
     pub installed: bool,
     pub existing_path: Option<PathBuf>,
+    /// The existing candidate is a symlink (for example a dotfiles-managed
+    /// file). It counts as installed, but [`install_to`] refuses to replace it.
+    pub existing_symlink: bool,
     pub install_path: Option<PathBuf>,
 }
 
@@ -67,7 +74,12 @@ pub fn generate(shell: CompletionShell) -> String {
 }
 
 /// Generate the completion script for an arbitrary clap [`Command`].
+///
+/// The command is modified in place: the auto-generated `help` subcommand tree
+/// is disabled recursively before `build()` so completion scripts never
+/// enumerate `hegn help ...` (the real CLI keeps its `help` subcommand).
 pub fn generate_for_command(cmd: &mut Command, shell: CompletionShell) -> String {
+    prepare_command(cmd);
     cmd.build();
     match shell {
         CompletionShell::Bash => generate_bash(cmd),
@@ -76,190 +88,42 @@ pub fn generate_for_command(cmd: &mut Command, shell: CompletionShell) -> String
     }
 }
 
-/// User-writable installation path for `shell`.
-pub fn user_install_path(shell: CompletionShell) -> Result<PathBuf> {
-    let home = dirs::home_dir().context("could not determine home directory")?;
-    let data_dir = dirs::data_dir().unwrap_or_else(|| home.join(".local/share"));
-    let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
-    Ok(user_install_path_with(
-        shell,
-        std::env::var_os("BASH_COMPLETION_USER_DIR").as_deref(),
-        &data_dir,
-        &config_dir,
-    ))
-}
-
-fn user_install_path_with(
-    shell: CompletionShell,
-    bash_user_dir: Option<&std::ffi::OsStr>,
-    data_dir: &Path,
-    config_dir: &Path,
-) -> PathBuf {
-    match shell {
-        CompletionShell::Bash => {
-            if let Some(dir) = bash_user_dir.filter(|dir| !dir.is_empty()) {
-                PathBuf::from(dir).join("completions/hegn")
-            } else {
-                data_dir.join("bash-completion/completions/hegn")
-            }
-        }
-        CompletionShell::Zsh => data_dir.join("zsh/site-functions/_hegn"),
-        CompletionShell::Fish => config_dir.join("fish/completions/hegn.fish"),
+fn prepare_command(cmd: &mut Command) {
+    let owned = std::mem::take(cmd);
+    *cmd = owned.disable_help_subcommand(true);
+    for sub in cmd.get_subcommands_mut() {
+        prepare_command(sub);
     }
-}
-
-/// Candidate locations checked when detecting whether completions already exist.
-fn candidate_install_paths(shell: CompletionShell) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    if let Ok(path) = user_install_path(shell) {
-        paths.push(path);
-    }
-    match shell {
-        CompletionShell::Bash => {
-            paths.push(PathBuf::from("/usr/share/bash-completion/completions/hegn"));
-            paths.push(PathBuf::from(
-                "/usr/local/share/bash-completion/completions/hegn",
-            ));
-        }
-        CompletionShell::Zsh => {
-            if let Some(zdotdir) = std::env::var_os("ZDOTDIR").filter(|dir| !dir.is_empty()) {
-                let zdotdir = PathBuf::from(zdotdir);
-                paths.push(zdotdir.join(".zsh/completions/_hegn"));
-                paths.push(zdotdir.join(".zfunc/_hegn"));
-            }
-            if let Some(home) = dirs::home_dir() {
-                paths.push(home.join(".zsh/completions/_hegn"));
-                paths.push(home.join(".zfunc/_hegn"));
-            }
-            paths.push(PathBuf::from("/usr/share/zsh/site-functions/_hegn"));
-            paths.push(PathBuf::from("/usr/local/share/zsh/site-functions/_hegn"));
-            paths.push(PathBuf::from("/usr/share/zsh/vendor-completions/_hegn"));
-        }
-        CompletionShell::Fish => {
-            paths.push(PathBuf::from(
-                "/usr/share/fish/vendor_completions.d/hegn.fish",
-            ));
-            paths.push(PathBuf::from(
-                "/usr/local/share/fish/vendor_completions.d/hegn.fish",
-            ));
-        }
-    }
-    paths
-}
-
-/// Return the first existing completion file path for `shell`, if any.
-pub fn existing_install_path(shell: CompletionShell) -> Option<PathBuf> {
-    candidate_install_paths(shell)
-        .into_iter()
-        .find(|path| path.is_file())
-}
-
-/// Whether completions for `shell` are already installed on the host.
-pub fn is_installed(shell: CompletionShell) -> bool {
-    existing_install_path(shell).is_some()
-}
-
-/// Collect installation status for all supported shells.
-pub fn status_all() -> Vec<ShellStatus> {
-    let detected = detect_shell();
-    CompletionShell::ALL
-        .into_iter()
-        .map(|shell| {
-            let existing = existing_install_path(shell);
-            ShellStatus {
-                shell: shell.as_str(),
-                detected: detected == Some(shell),
-                installed: existing.is_some(),
-                existing_path: existing,
-                install_path: user_install_path(shell).ok(),
-            }
-        })
-        .collect()
-}
-
-/// Install the completion script for `shell` into the user completion path.
-pub fn install(shell: CompletionShell) -> Result<InstallReport> {
-    let path = user_install_path(shell)?;
-    install_to(shell, &path)?;
-    let note = match shell {
-        CompletionShell::Bash => None,
-        CompletionShell::Zsh => zsh_fpath_hint(&path),
-        CompletionShell::Fish => Some("Fish loads completions automatically in new shells.".into()),
-    };
-    Ok(InstallReport {
-        shell: shell.as_str(),
-        path,
-        note,
-    })
-}
-
-/// Write the generated completion script for `shell` to `path` without
-/// following a planted symlink at `path`.
-pub fn install_to(shell: CompletionShell, path: &Path) -> Result<()> {
-    let script = generate(shell);
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if let Ok(meta) = fs::symlink_metadata(parent)
-            && meta.file_type().is_symlink()
-        {
-            anyhow::bail!(
-                "refusing symlinked completion directory {}",
-                parent.display()
-            );
-        }
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create {}", parent.display()))?;
-    }
-    let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
-        .write(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)
-        .with_context(|| format!("failed to open {} for writing", path.display()))?;
-    file.write_all(script.as_bytes())
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("failed to sync {}", path.display()))?;
-    Ok(())
-}
-
-fn zsh_fpath_hint(install_path: &Path) -> Option<String> {
-    let dir = install_path.parent()?;
-    let zshrc = std::env::var_os("ZDOTDIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(dirs::home_dir)
-        .map(|base| base.join(".zshrc"));
-    if let Some(zshrc) = zshrc
-        && let Ok(raw) = fs::read_to_string(&zshrc)
-    {
-        let dir_str = dir.to_string_lossy();
-        if raw.contains(dir_str.as_ref()) || raw.contains("zsh/site-functions") {
-            return None;
-        }
-    }
-    Some(format!(
-        "If zsh does not pick it up automatically, add `fpath=({} $fpath)` before `compinit` in ~/.zshrc.",
-        crate::shared::paths::contract_home(dir)
-    ))
 }
 
 // ---------------------------------------------------------------------------
-// Shared clap introspection helpers
+// Clap introspection helpers
 // ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum PathKind {
+    #[default]
+    None,
+    File,
+    Dir,
+    Any,
+}
 
 fn visible_subcommands(cmd: &Command) -> Vec<&Command> {
     cmd.get_subcommands()
-        .filter(|sub| !sub.is_hide_set())
+        .filter(|sub| !sub.is_hide_set() && sub.get_name() != "help")
         .collect()
+}
+
+fn is_help_arg(arg: &Arg) -> bool {
+    arg.get_id().as_str() == "help" || arg.get_long() == Some("help")
 }
 
 fn visible_options(cmd: &Command) -> Vec<&Arg> {
     cmd.get_arguments()
-        .filter(|arg| !arg.is_positional() && !arg.is_hide_set())
+        .filter(|arg| {
+            !arg.is_positional() && !arg.is_hide_set() && !arg.is_global_set() && !is_help_arg(arg)
+        })
         .collect()
 }
 
@@ -277,18 +141,52 @@ fn arg_is_repeatable(arg: &Arg) -> bool {
     matches!(arg.get_action(), clap::ArgAction::Append)
 }
 
-fn arg_is_path(arg: &Arg) -> bool {
-    if matches!(
-        arg.get_value_hint(),
-        ValueHint::AnyPath | ValueHint::FilePath | ValueHint::DirPath | ValueHint::ExecutablePath
-    ) {
-        return true;
+fn arg_path_kind(arg: &Arg) -> PathKind {
+    match arg.get_value_hint() {
+        ValueHint::DirPath => PathKind::Dir,
+        ValueHint::FilePath | ValueHint::ExecutablePath => PathKind::File,
+        ValueHint::AnyPath => PathKind::Any,
+        _ => {
+            if arg.get_value_parser().type_id() == clap::value_parser!(PathBuf).type_id() {
+                let name = value_name(arg);
+                if name == "DIR" {
+                    PathKind::Dir
+                } else {
+                    PathKind::Any
+                }
+            } else {
+                PathKind::None
+            }
+        }
     }
-    if arg.get_value_parser().type_id() == clap::value_parser!(PathBuf).type_id() {
-        return true;
+}
+
+/// Dynamic values for a command path and argument.
+fn dynamic_kind(path: &[String], arg: &Arg) -> Option<CompletionValueKind> {
+    if arg.get_value_parser().type_id() == std::any::TypeId::of::<Harness>() {
+        return Some(CompletionValueKind::Harnesses);
     }
-    arg.get_value_names()
-        .is_some_and(|names| names.iter().any(|name| name == "PATH"))
+
+    let id = arg.get_id().as_str();
+    match id {
+        "profiles" => return Some(CompletionValueKind::Profiles),
+        "vm" => return Some(CompletionValueKind::Vms),
+        "project" | "parent" => return Some(CompletionValueKind::Projects),
+        "selector" => return Some(CompletionValueKind::Selectors),
+        "name" => {
+            let first = path.first().map(String::as_str)?;
+            let second = path.get(1).map(String::as_str);
+            match (first, second) {
+                ("vm", Some(sub)) if sub != "create" => return Some(CompletionValueKind::Vms),
+                ("snapshot", Some("restore" | "delete" | "show")) => {
+                    return Some(CompletionValueKind::Snapshots);
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    None
 }
 
 fn arg_possible_values(arg: &Arg) -> Vec<(String, String)> {
@@ -360,73 +258,374 @@ fn sanitize_ident(parts: &[String]) -> String {
         .join("__")
 }
 
+/// Bash and zsh keep the binary name as the first id component; the command
+/// path used for dynamic-value decisions starts at the first real subcommand.
+fn command_path(path: &[String]) -> &[String] {
+    path.get(1..).unwrap_or(&[])
+}
+
+fn escape_bash_dq(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('$', "\\$")
+        .replace('`', "\\`")
+}
+
+fn escape_zsh_sq(value: &str) -> String {
+    value.replace('\'', "'\\''")
+}
+
+fn escape_zsh_arg_desc(value: &str) -> String {
+    let escaped = value
+        .replace('\\', "\\\\")
+        .replace('[', "\\[")
+        .replace(']', "\\]")
+        .replace(':', "\\:");
+    escape_zsh_sq(&escaped)
+}
+
+fn escape_fish_sq(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
+fn zsh_dynamic_helper(kind: CompletionValueKind) -> &'static str {
+    match kind {
+        CompletionValueKind::Projects => "_hegn_complete_projects",
+        CompletionValueKind::Vms => "_hegn_complete_vms",
+        CompletionValueKind::Snapshots => "_hegn_complete_snapshots",
+        CompletionValueKind::Harnesses => "_hegn_complete_harnesses",
+        CompletionValueKind::Profiles => "_hegn_complete_profiles",
+        CompletionValueKind::Selectors => "_hegn_complete_selectors",
+    }
+}
+
+fn fish_dynamic_command(kind: CompletionValueKind) -> &'static str {
+    match kind {
+        CompletionValueKind::Projects => "projects",
+        CompletionValueKind::Vms => "vms",
+        CompletionValueKind::Snapshots => "snapshots",
+        CompletionValueKind::Harnesses => "harnesses",
+        CompletionValueKind::Profiles => "profiles",
+        CompletionValueKind::Selectors => "selectors",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Installation paths and status
+// ---------------------------------------------------------------------------
+
+/// User-writable installation path for `shell`.
+pub fn user_install_path(shell: CompletionShell) -> Result<PathBuf> {
+    let home = dirs::home_dir().context("could not determine home directory")?;
+    let data_dir = dirs::data_dir().unwrap_or_else(|| home.join(".local/share"));
+    let config_dir = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
+    Ok(user_install_path_with(
+        shell,
+        std::env::var_os("BASH_COMPLETION_USER_DIR").as_deref(),
+        &data_dir,
+        &config_dir,
+    ))
+}
+
+fn user_install_path_with(
+    shell: CompletionShell,
+    bash_user_dir: Option<&std::ffi::OsStr>,
+    data_dir: &Path,
+    config_dir: &Path,
+) -> PathBuf {
+    match shell {
+        CompletionShell::Bash => {
+            if let Some(dir) = bash_user_dir.filter(|dir| !dir.is_empty()) {
+                PathBuf::from(dir).join("completions/hegn")
+            } else {
+                data_dir.join("bash-completion/completions/hegn")
+            }
+        }
+        CompletionShell::Zsh => data_dir.join("zsh/site-functions/_hegn"),
+        CompletionShell::Fish => config_dir.join("fish/completions/hegn.fish"),
+    }
+}
+
+fn data_search_dirs_from(raw: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(raw) = raw {
+        for dir in std::env::split_paths(raw) {
+            if !dir.as_os_str().is_empty() {
+                dirs.push(dir);
+            }
+        }
+    }
+    if dirs.is_empty() {
+        dirs.push(PathBuf::from("/usr/local/share"));
+        dirs.push(PathBuf::from("/usr/share"));
+    }
+    dirs
+}
+
+fn data_search_dirs() -> Vec<PathBuf> {
+    data_search_dirs_from(std::env::var_os("XDG_DATA_DIRS").as_deref())
+}
+
+/// Candidate locations checked when detecting whether completions already exist.
+fn candidate_install_paths(shell: CompletionShell) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut push = |path: PathBuf| {
+        if seen.insert(path.clone()) {
+            paths.push(path);
+        }
+    };
+
+    if let Ok(path) = user_install_path(shell) {
+        push(path);
+    }
+    match shell {
+        CompletionShell::Bash => {
+            for dir in data_search_dirs() {
+                push(dir.join("bash-completion/completions/hegn"));
+            }
+        }
+        CompletionShell::Zsh => {
+            if let Some(zdotdir) = std::env::var_os("ZDOTDIR").filter(|dir| !dir.is_empty()) {
+                let zdotdir = PathBuf::from(zdotdir);
+                push(zdotdir.join(".zsh/completions/_hegn"));
+                push(zdotdir.join(".zfunc/_hegn"));
+            }
+            if let Some(home) = dirs::home_dir() {
+                push(home.join(".zsh/completions/_hegn"));
+                push(home.join(".zfunc/_hegn"));
+            }
+            for dir in data_search_dirs() {
+                push(dir.join("zsh/site-functions/_hegn"));
+                push(dir.join("zsh/vendor-completions/_hegn"));
+            }
+        }
+        CompletionShell::Fish => {
+            for dir in data_search_dirs() {
+                push(dir.join("fish/vendor_completions.d/hegn.fish"));
+            }
+        }
+    }
+    paths
+}
+
+/// First existing candidate as `(path, is_symlink)`.
+pub fn existing_install(shell: CompletionShell) -> Option<(PathBuf, bool)> {
+    existing_install_at(candidate_install_paths(shell))
+}
+
+fn existing_install_at(paths: impl IntoIterator<Item = PathBuf>) -> Option<(PathBuf, bool)> {
+    paths
+        .into_iter()
+        .find_map(|path| match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => Some((path, true)),
+            Ok(meta) if meta.is_file() => Some((path, false)),
+            _ => None,
+        })
+}
+
+/// Return the first existing completion file path for `shell`, if any.
+pub fn existing_install_path(shell: CompletionShell) -> Option<PathBuf> {
+    existing_install(shell).map(|(path, _)| path)
+}
+
+/// Whether completions for `shell` are already installed on the host.
+pub fn is_installed(shell: CompletionShell) -> bool {
+    existing_install(shell).is_some()
+}
+
+/// Collect installation status for all supported shells.
+pub fn status_all() -> Vec<ShellStatus> {
+    let detected = detect_shell();
+    CompletionShell::ALL
+        .into_iter()
+        .map(|shell| {
+            let existing = existing_install(shell);
+            let (existing_path, existing_symlink) = match existing {
+                Some((path, symlink)) => (Some(path), symlink),
+                None => (None, false),
+            };
+            ShellStatus {
+                shell: shell.as_str(),
+                detected: detected == Some(shell),
+                installed: existing_path.is_some(),
+                existing_path,
+                existing_symlink,
+                install_path: user_install_path(shell).ok(),
+            }
+        })
+        .collect()
+}
+
+/// Install the completion script for `shell` into the user completion path.
+pub fn install(shell: CompletionShell) -> Result<InstallReport> {
+    let path = user_install_path(shell)?;
+    install_to(shell, &path)?;
+    let note = match shell {
+        CompletionShell::Bash => None,
+        CompletionShell::Zsh => zsh_fpath_hint(&path),
+        CompletionShell::Fish => Some("Fish loads completions automatically in new shells.".into()),
+    };
+    Ok(InstallReport {
+        shell: shell.as_str(),
+        path,
+        note,
+    })
+}
+
+/// Write the generated completion script for `shell` to `path` without
+/// following a planted symlink at `path`.
+pub fn install_to(shell: CompletionShell, path: &Path) -> Result<()> {
+    let script = generate(shell);
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && meta.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "refusing symlinked completion directory {}",
+                parent.display()
+            );
+        }
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+        .with_context(|| {
+            format!(
+                "failed to open {} for writing (a symlinked completion target must be replaced manually)",
+                path.display()
+            )
+        })?;
+    file.write_all(script.as_bytes())
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    file.sync_all()
+        .with_context(|| format!("failed to sync {}", path.display()))?;
+    Ok(())
+}
+
+fn zsh_fpath_hint(install_path: &Path) -> Option<String> {
+    let dir = install_path.parent()?;
+    let zshrc = std::env::var_os("ZDOTDIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+        .map(|base| base.join(".zshrc"));
+    if let Some(zshrc) = zshrc
+        && let Ok(raw) = fs::read_to_string(&zshrc)
+    {
+        let dir_str = dir.to_string_lossy();
+        if raw.contains(dir_str.as_ref()) || raw.contains("zsh/site-functions") {
+            return None;
+        }
+    }
+    Some(format!(
+        "If zsh does not pick it up automatically, add `fpath=({} $fpath)` before `compinit` in ~/.zshrc.",
+        crate::shared::paths::contract_home(dir)
+    ))
+}
+
 // ---------------------------------------------------------------------------
 // Bash generator
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+struct BashValueOpt {
+    flag: String,
+    values: Vec<String>,
+    path: PathKind,
+    dynamic: Option<CompletionValueKind>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct BashPositional {
+    values: Vec<String>,
+    path: PathKind,
+    dynamic: Option<CompletionValueKind>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct BashCmdInfo {
     id: String,
     flags: Vec<String>,
-    subcommands: Vec<(String, String)>, // (token_name_or_alias, target_id)
-    value_opts: Vec<(String, Vec<String>, bool)>, // (flag, possible_values, is_path)
-    positional_values: Vec<String>,
-    positional_is_path: bool,
+    transitions: Vec<(String, String)>,
+    suggestions: Vec<String>,
+    value_opts: Vec<BashValueOpt>,
+    positionals: Vec<BashPositional>,
 }
 
 fn collect_bash_cmds(cmd: &Command, path: &[String], out: &mut Vec<BashCmdInfo>) {
     let id = sanitize_ident(path);
-    let mut flags = Vec::new();
-    let mut value_opts = Vec::new();
+    let cmd_path = command_path(path);
+    let mut info = BashCmdInfo {
+        id: id.clone(),
+        ..BashCmdInfo::default()
+    };
 
     for arg in visible_options(cmd) {
-        let arg_flags = opt_flags(arg);
-        flags.extend(arg_flags.iter().cloned());
+        let flags = opt_flags(arg);
+        info.flags.extend(flags.iter().cloned());
         if arg_takes_value(arg) {
-            let pvs: Vec<String> = arg_possible_values(arg)
+            let values = arg_possible_values(arg)
                 .into_iter()
                 .map(|(name, _)| name)
-                .collect();
-            let is_path = arg_is_path(arg);
-            for flag in arg_flags {
-                value_opts.push((flag, pvs.clone(), is_path));
+                .collect::<Vec<_>>();
+            let path_kind = arg_path_kind(arg);
+            let dynamic = dynamic_kind(cmd_path, arg);
+            for flag in flags {
+                info.value_opts.push(BashValueOpt {
+                    flag,
+                    values: values.clone(),
+                    path: path_kind,
+                    dynamic,
+                });
             }
         }
     }
 
-    let mut subcommands = Vec::new();
     for sub in visible_subcommands(cmd) {
         let mut child_path = path.to_vec();
         child_path.push(sub.get_name().to_string());
         let child_id = sanitize_ident(&child_path);
-        subcommands.push((sub.get_name().to_string(), child_id.clone()));
+        info.suggestions.push(sub.get_name().to_string());
+        info.transitions
+            .push((sub.get_name().to_string(), child_id.clone()));
         for alias in sub.get_visible_aliases() {
-            subcommands.push((alias.to_string(), child_id.clone()));
+            info.transitions.push((alias.to_string(), child_id.clone()));
         }
         collect_bash_cmds(sub, &child_path, out);
     }
 
-    let mut positional_values = Vec::new();
-    let mut positional_is_path = false;
-    for pos in visible_positionals(cmd) {
-        if positional_values.is_empty() {
-            positional_values = arg_possible_values(pos)
+    info.positionals = visible_positionals(cmd)
+        .into_iter()
+        .map(|pos| BashPositional {
+            values: arg_possible_values(pos)
                 .into_iter()
                 .map(|(name, _)| name)
-                .collect();
-        }
-        if arg_is_path(pos) {
-            positional_is_path = true;
-        }
-    }
+                .collect(),
+            path: arg_path_kind(pos),
+            dynamic: dynamic_kind(cmd_path, pos),
+        })
+        .collect();
 
-    out.push(BashCmdInfo {
-        id,
-        flags,
-        subcommands,
-        value_opts,
-        positional_values,
-        positional_is_path,
-    });
+    out.push(info);
+}
+
+fn bash_push(out: &mut String, line: &str) {
+    out.push_str(line);
+    out.push('\n');
+}
+
+fn bash_common_flags() -> &'static str {
+    " -h --help --config --json"
 }
 
 fn generate_bash(cmd: &Command) -> String {
@@ -438,175 +637,275 @@ fn generate_bash(cmd: &Command) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# Generated by `{bin} completions bash`.");
     let _ = writeln!(out, "_{bin}_opt_takes_value() {{");
-    let _ = writeln!(out, "    case \"$1:$2\" in");
+    bash_push(&mut out, "    case \"$1:$2\" in");
+    bash_push(&mut out, "        *:--config) return 0 ;;");
     let mut value_pairs = BTreeSet::new();
     for info in &cmds {
-        for (flag, _, _) in &info.value_opts {
-            value_pairs.insert(format!("{}:{flag}", info.id));
+        for opt in &info.value_opts {
+            value_pairs.insert(format!(
+                "{}:{}",
+                escape_bash_dq(&info.id),
+                escape_bash_dq(&opt.flag)
+            ));
         }
     }
-    if value_pairs.is_empty() {
-        let _ = writeln!(out, "        *) return 1 ;;");
-    } else {
-        for pair in &value_pairs {
-            let _ = writeln!(out, "        \"{pair}\") return 0 ;;");
-        }
-        let _ = writeln!(out, "        *) return 1 ;;");
+    for pair in &value_pairs {
+        let _ = writeln!(out, "        \"{pair}\") return 0 ;;");
     }
-    let _ = writeln!(out, "    esac");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    bash_push(&mut out, "        *) return 1 ;;");
+    bash_push(&mut out, "    esac");
+    bash_push(&mut out, "}");
+    bash_push(&mut out, "");
 
     let _ = writeln!(out, "_{bin}_resolve_subcmd() {{");
-    let _ = writeln!(out, "    case \"$1:$2\" in");
+    bash_push(&mut out, "    case \"$1:$2\" in");
     for info in &cmds {
-        for (token, target_id) in &info.subcommands {
+        for (token, target) in &info.transitions {
             let _ = writeln!(
                 out,
-                "        \"{}:{token}\") printf '%s' \"{target_id}\" ;;",
-                info.id
+                "        \"{}:{}\") printf '%s' \"{}\" ;;",
+                escape_bash_dq(&info.id),
+                escape_bash_dq(token),
+                escape_bash_dq(target)
             );
         }
     }
-    let _ = writeln!(out, "    esac");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    bash_push(&mut out, "    esac");
+    bash_push(&mut out, "}");
+    bash_push(&mut out, "");
 
     let _ = writeln!(out, "_{bin}_complete_opt_value() {{");
-    let _ = writeln!(
-        out,
-        "    local cmd=\"$1\" opt=\"$2\" cur=\"$3\" prefix=\"$4\""
+    bash_push(
+        &mut out,
+        "    local cmd=\"$1\" opt=\"$2\" cur=\"$3\" prefix=\"$4\"",
     );
-    let _ = writeln!(out, "    local words=\"\" is_path=0");
-    let _ = writeln!(out, "    case \"$cmd:$opt\" in");
+    bash_push(
+        &mut out,
+        "    local words=\"\" is_path=0 is_dir=0 dynamic=\"\"",
+    );
+    bash_push(&mut out, "    case \"$cmd:$opt\" in");
+    bash_push(&mut out, "        *:--config) is_path=1 ;;");
     for info in &cmds {
-        for (flag, pvs, is_path) in &info.value_opts {
-            if !pvs.is_empty() {
-                let joined = pvs.join(" ");
-                let _ = writeln!(out, "        \"{}:{flag}\") words=\"{joined}\" ;;", info.id);
-            } else if *is_path {
-                let _ = writeln!(out, "        \"{}:{flag}\") is_path=1 ;;", info.id);
+        for opt in &info.value_opts {
+            let key = format!("{}:{}", escape_bash_dq(&info.id), escape_bash_dq(&opt.flag));
+            if let Some(kind) = opt.dynamic {
+                let _ = writeln!(
+                    out,
+                    "        \"{key}\") dynamic=\"{}\" ;;",
+                    escape_bash_dq(fish_dynamic_command(kind))
+                );
+            } else if !opt.values.is_empty() {
+                let joined = escape_bash_dq(&opt.values.join(" "));
+                let _ = writeln!(out, "        \"{key}\") words=\"{joined}\" ;;");
+            } else {
+                match opt.path {
+                    PathKind::Dir => {
+                        let _ = writeln!(out, "        \"{key}\") is_dir=1 ;;");
+                    }
+                    PathKind::File | PathKind::Any => {
+                        let _ = writeln!(out, "        \"{key}\") is_path=1 ;;");
+                    }
+                    PathKind::None => {}
+                }
             }
         }
     }
-    let _ = writeln!(out, "    esac");
-    let _ = writeln!(out, "    if [[ -n \"$words\" ]]; then");
-    let _ = writeln!(out, "        local item");
-    let _ = writeln!(out, "        while IFS= read -r item; do");
-    let _ = writeln!(out, "            COMPREPLY+=(\"${{prefix}}${{item}}\")");
-    let _ = writeln!(out, "        done < <(compgen -W \"$words\" -- \"$cur\")");
-    let _ = writeln!(out, "    elif [[ $is_path -eq 1 ]]; then");
-    let _ = writeln!(out, "        local item");
-    let _ = writeln!(out, "        while IFS= read -r item; do");
-    let _ = writeln!(out, "            COMPREPLY+=(\"${{prefix}}${{item}}\")");
-    let _ = writeln!(out, "        done < <(compgen -f -- \"$cur\")");
-    let _ = writeln!(out, "    fi");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    bash_push(&mut out, "    esac");
+    bash_push(&mut out, "    if [[ -n \"$dynamic\" ]]; then");
+    bash_push(&mut out, "        local item");
+    bash_push(&mut out, "        while IFS= read -r item; do");
+    bash_push(&mut out, "            COMPREPLY+=(\"${prefix}${item}\")");
+    bash_push(
+        &mut out,
+        "        done < <(command hegn __complete \"$dynamic\" 2>/dev/null)",
+    );
+    bash_push(&mut out, "    elif [[ -n \"$words\" ]]; then");
+    bash_push(&mut out, "        local item");
+    bash_push(&mut out, "        while IFS= read -r item; do");
+    bash_push(&mut out, "            COMPREPLY+=(\"${prefix}${item}\")");
+    bash_push(
+        &mut out,
+        "        done < <(compgen -W \"$words\" -- \"$cur\")",
+    );
+    bash_push(&mut out, "    elif [[ $is_dir -eq 1 ]]; then");
+    bash_push(&mut out, "        local item");
+    bash_push(&mut out, "        while IFS= read -r item; do");
+    bash_push(&mut out, "            COMPREPLY+=(\"${prefix}${item}\")");
+    bash_push(&mut out, "        done < <(compgen -d -- \"$cur\")");
+    bash_push(&mut out, "    elif [[ $is_path -eq 1 ]]; then");
+    bash_push(&mut out, "        local item");
+    bash_push(&mut out, "        while IFS= read -r item; do");
+    bash_push(&mut out, "            COMPREPLY+=(\"${prefix}${item}\")");
+    bash_push(&mut out, "        done < <(compgen -f -- \"$cur\")");
+    bash_push(&mut out, "    fi");
+    bash_push(&mut out, "}");
+    bash_push(&mut out, "");
 
     let _ = writeln!(out, "_{bin}() {{");
-    let _ = writeln!(out, "    local i cur prev");
-    let _ = writeln!(out, "    COMPREPLY=()");
-    let _ = writeln!(out, "    cur=\"${{COMP_WORDS[COMP_CWORD]}}\"");
-    let _ = writeln!(out, "    prev=\"\"");
-    let _ = writeln!(out, "    if [[ $COMP_CWORD -gt 0 ]]; then");
-    let _ = writeln!(out, "        prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"");
-    let _ = writeln!(out, "    fi");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    local cmd=\"{bin}\"");
-    let _ = writeln!(out, "    local skip_next=0");
-    let _ = writeln!(out, "    for ((i = 1; i < COMP_CWORD; i++)); do");
-    let _ = writeln!(out, "        local word=\"${{COMP_WORDS[i]}}\"");
-    let _ = writeln!(out, "        if [[ $skip_next -eq 1 ]]; then");
-    let _ = writeln!(out, "            skip_next=0");
-    let _ = writeln!(out, "            continue");
-    let _ = writeln!(out, "        fi");
-    let _ = writeln!(out, "        case \"$word\" in");
-    let _ = writeln!(out, "            --*=*) continue ;;");
-    let _ = writeln!(out, "            -*)");
+    bash_push(&mut out, "    local i cur prev pos_index=0 prefix=\"\"");
+    bash_push(&mut out, "    COMPREPLY=()");
+    bash_push(&mut out, "    cur=\"${COMP_WORDS[COMP_CWORD]}\"");
+    bash_push(&mut out, "    prev=\"\"");
+    bash_push(&mut out, "    if [[ $COMP_CWORD -gt 0 ]]; then");
+    bash_push(&mut out, "        prev=\"${COMP_WORDS[COMP_CWORD-1]}\"");
+    bash_push(&mut out, "    fi");
+    bash_push(&mut out, "");
+    let _ = writeln!(out, "    local cmd=\"{}\"", escape_bash_dq(&bin));
+    bash_push(&mut out, "    local skip_next=0");
+    bash_push(&mut out, "    for ((i = 1; i < COMP_CWORD; i++)); do");
+    bash_push(&mut out, "        local word=\"${COMP_WORDS[i]}\"");
+    bash_push(&mut out, "        if [[ $skip_next -eq 1 ]]; then");
+    bash_push(&mut out, "            skip_next=0");
+    bash_push(&mut out, "            continue");
+    bash_push(&mut out, "        fi");
+    bash_push(&mut out, "        case \"$word\" in");
+    bash_push(&mut out, "            --*=*) continue ;;");
+    bash_push(&mut out, "            -*)");
     let _ = writeln!(
         out,
         "                if _{bin}_opt_takes_value \"$cmd\" \"$word\"; then"
     );
-    let _ = writeln!(out, "                    skip_next=1");
-    let _ = writeln!(out, "                fi");
-    let _ = writeln!(out, "                continue");
-    let _ = writeln!(out, "                ;;");
-    let _ = writeln!(out, "        esac");
-    let _ = writeln!(out, "        local next_cmd");
+    bash_push(&mut out, "                    skip_next=1");
+    bash_push(&mut out, "                fi");
+    bash_push(&mut out, "                continue");
+    bash_push(&mut out, "                ;;");
+    bash_push(&mut out, "        esac");
+    bash_push(&mut out, "        local next_cmd");
     let _ = writeln!(
         out,
         "        next_cmd=$(_{bin}_resolve_subcmd \"$cmd\" \"$word\")"
     );
-    let _ = writeln!(out, "        if [[ -n \"$next_cmd\" ]]; then");
-    let _ = writeln!(out, "            cmd=\"$next_cmd\"");
-    let _ = writeln!(out, "        fi");
-    let _ = writeln!(out, "    done");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    if [[ $skip_next -eq 1 ]]; then");
+    bash_push(&mut out, "        if [[ -n \"$next_cmd\" ]]; then");
+    bash_push(&mut out, "            cmd=\"$next_cmd\"");
+    bash_push(&mut out, "        else");
+    bash_push(&mut out, "            pos_index=$((pos_index + 1))");
+    bash_push(&mut out, "        fi");
+    bash_push(&mut out, "    done");
+    bash_push(&mut out, "");
+    bash_push(&mut out, "    if [[ $skip_next -eq 1 ]]; then");
     let _ = writeln!(
         out,
         "        _{bin}_complete_opt_value \"$cmd\" \"$prev\" \"$cur\" \"\""
     );
-    let _ = writeln!(out, "        return 0");
-    let _ = writeln!(out, "    fi");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    if [[ \"$cur\" == --*=* ]]; then");
-    let _ = writeln!(out, "        local opt=\"${{cur%%=*}}\"");
-    let _ = writeln!(out, "        local val=\"${{cur#*=}}\"");
+    bash_push(&mut out, "        return 0");
+    bash_push(&mut out, "    fi");
+    bash_push(&mut out, "");
+    bash_push(&mut out, "    if [[ \"$cur\" == --*=* ]]; then");
+    bash_push(&mut out, "        local opt=\"${cur%%=*}\"");
+    bash_push(&mut out, "        local val=\"${cur#*=}\"");
     let _ = writeln!(
         out,
         "        _{bin}_complete_opt_value \"$cmd\" \"$opt\" \"$val\" \"${{opt}}=\""
     );
-    let _ = writeln!(out, "        return 0");
-    let _ = writeln!(out, "    fi");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    if [[ \"$cur\" == -* ]]; then");
-    let _ = writeln!(out, "        local flags=\"\"");
-    let _ = writeln!(out, "        case \"$cmd\" in");
+    bash_push(&mut out, "        return 0");
+    bash_push(&mut out, "    fi");
+    bash_push(&mut out, "");
+    bash_push(&mut out, "    if [[ \"$cur\" == -* ]]; then");
+    let _ = writeln!(out, "        local flags=\"{}\"", bash_common_flags());
+    bash_push(&mut out, "        case \"$cmd\" in");
     for info in &cmds {
-        let joined = info.flags.join(" ");
-        let _ = writeln!(out, "            \"{}\") flags=\"{joined}\" ;;", info.id);
-    }
-    let _ = writeln!(out, "        esac");
-    let _ = writeln!(
-        out,
-        "        COMPREPLY=($(compgen -W \"$flags\" -- \"$cur\"))"
-    );
-    let _ = writeln!(out, "        return 0");
-    let _ = writeln!(out, "    fi");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "    local words=\"\" is_path=0");
-    let _ = writeln!(out, "    case \"$cmd\" in");
-    for info in &cmds {
-        if !info.subcommands.is_empty() {
-            let mut seen = BTreeSet::new();
-            let sub_names: Vec<&str> = info
-                .subcommands
-                .iter()
-                .filter(|(name, _)| seen.insert(name.as_str()))
-                .map(|(name, _)| name.as_str())
-                .collect();
-            let joined = sub_names.join(" ");
-            let _ = writeln!(out, "        \"{}\") words=\"{joined}\" ;;", info.id);
-        } else if !info.positional_values.is_empty() {
-            let joined = info.positional_values.join(" ");
-            let _ = writeln!(out, "        \"{}\") words=\"{joined}\" ;;", info.id);
-        } else if info.positional_is_path {
-            let _ = writeln!(out, "        \"{}\") is_path=1 ;;", info.id);
+        if info.flags.is_empty() {
+            continue;
         }
+        let joined = info
+            .flags
+            .iter()
+            .map(|flag| escape_bash_dq(flag))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let _ = writeln!(
+            out,
+            "            \"{}\") flags+=\" {joined}\" ;;",
+            escape_bash_dq(&info.id)
+        );
     }
-    let _ = writeln!(out, "    esac");
-    let _ = writeln!(out, "    if [[ -n \"$words\" ]]; then");
-    let _ = writeln!(
-        out,
-        "        COMPREPLY=($(compgen -W \"$words\" -- \"$cur\"))"
+    bash_push(&mut out, "        esac");
+    bash_push(
+        &mut out,
+        "        COMPREPLY=($(compgen -W \"$flags\" -- \"$cur\"))",
     );
-    let _ = writeln!(out, "    elif [[ $is_path -eq 1 ]]; then");
-    let _ = writeln!(out, "        COMPREPLY=($(compgen -f -- \"$cur\"))");
-    let _ = writeln!(out, "    fi");
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    bash_push(&mut out, "        return 0");
+    bash_push(&mut out, "    fi");
+    bash_push(&mut out, "");
+    bash_push(
+        &mut out,
+        "    local words=\"\" is_path=0 is_dir=0 dynamic=\"\"",
+    );
+    bash_push(&mut out, "    case \"$cmd\" in");
+    for info in &cmds {
+        if !info.suggestions.is_empty() {
+            let names = info.suggestions.join(" ");
+            let _ = writeln!(
+                out,
+                "        \"{}\") words=\"{}\" ;;",
+                escape_bash_dq(&info.id),
+                escape_bash_dq(&names)
+            );
+            continue;
+        }
+        if info.positionals.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "        \"{}\")", escape_bash_dq(&info.id));
+        bash_push(&mut out, "            case \"$pos_index\" in");
+        for (index, pos) in info.positionals.iter().enumerate() {
+            let mut action = String::new();
+            if let Some(kind) = pos.dynamic {
+                action = format!("dynamic=\"{}\"", escape_bash_dq(fish_dynamic_command(kind)));
+            } else if !pos.values.is_empty() {
+                action = format!("words=\"{}\"", escape_bash_dq(&pos.values.join(" ")));
+            } else {
+                match pos.path {
+                    PathKind::Dir => action = "is_dir=1".to_string(),
+                    PathKind::File | PathKind::Any => action = "is_path=1".to_string(),
+                    PathKind::None => {}
+                }
+            }
+            if !action.is_empty() {
+                let _ = writeln!(out, "                {index}) {action} ;;");
+            }
+        }
+        bash_push(&mut out, "            esac");
+        bash_push(&mut out, "            ;;");
+    }
+    bash_push(&mut out, "    esac");
+    bash_push(&mut out, "    if [[ -n \"$dynamic\" ]]; then");
+    bash_push(
+        &mut out,
+        "        compopt +o default +o bashdefault 2>/dev/null || true",
+    );
+    bash_push(&mut out, "        local item");
+    bash_push(&mut out, "        while IFS= read -r item; do");
+    bash_push(&mut out, "            COMPREPLY+=(\"${item}\")");
+    bash_push(
+        &mut out,
+        "        done < <(command hegn __complete \"$dynamic\" 2>/dev/null)",
+    );
+    bash_push(&mut out, "    elif [[ -n \"$words\" ]]; then");
+    bash_push(
+        &mut out,
+        "        compopt +o default +o bashdefault 2>/dev/null || true",
+    );
+    bash_push(
+        &mut out,
+        "        COMPREPLY=($(compgen -W \"$words\" -- \"$cur\"))",
+    );
+    bash_push(&mut out, "    elif [[ $is_dir -eq 1 ]]; then");
+    bash_push(
+        &mut out,
+        "        compopt +o default +o bashdefault 2>/dev/null || true",
+    );
+    bash_push(&mut out, "        COMPREPLY=($(compgen -d -- \"$cur\"))");
+    bash_push(&mut out, "    elif [[ $is_path -eq 1 ]]; then");
+    bash_push(&mut out, "        COMPREPLY=($(compgen -f -- \"$cur\"))");
+    bash_push(&mut out, "    else");
+    bash_push(
+        &mut out,
+        "        compopt +o default +o bashdefault 2>/dev/null || true",
+    );
+    bash_push(&mut out, "    fi");
+    bash_push(&mut out, "}");
+    bash_push(&mut out, "");
     let _ = writeln!(out, "complete -F _{bin} -o bashdefault -o default {bin}");
     out
 }
@@ -615,36 +914,30 @@ fn generate_bash(cmd: &Command) -> String {
 // Zsh generator
 // ---------------------------------------------------------------------------
 
-fn escape_zsh_sq(s: &str) -> String {
-    s.replace('\'', "'\\''")
-}
-
-fn escape_zsh_arg_desc(s: &str) -> String {
-    let escaped = s
-        .replace('\\', "\\\\")
-        .replace('[', "\\[")
-        .replace(']', "\\]")
-        .replace(':', "\\:");
-    escape_zsh_sq(&escaped)
-}
-
-fn zsh_opt_spec(arg: &Arg) -> Vec<String> {
+fn zsh_opt_spec(arg: &Arg, path: &[String]) -> Vec<String> {
     let desc = escape_zsh_arg_desc(&arg_description(arg));
     let repeatable = if arg_is_repeatable(arg) { "*" } else { "" };
+    let dynamic = dynamic_kind(path, arg);
     let val_spec = if arg_takes_value(arg) {
         let vname = escape_zsh_arg_desc(&value_name(arg));
-        let pvs = arg_possible_values(arg);
-        if !pvs.is_empty() {
-            let choices = pvs
-                .into_iter()
-                .map(|(name, _)| escape_zsh_sq(&name))
-                .collect::<Vec<_>>()
-                .join(" ");
-            format!(":{vname}:({choices})")
-        } else if arg_is_path(arg) {
-            format!(":{vname}:_files")
+        if let Some(kind) = dynamic {
+            format!(":{vname}:{}", zsh_dynamic_helper(kind))
         } else {
-            format!(":{vname}: ")
+            let pvs = arg_possible_values(arg);
+            if !pvs.is_empty() {
+                let choices = pvs
+                    .into_iter()
+                    .map(|(name, _)| escape_zsh_sq(&name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                format!(":{vname}:({choices})")
+            } else {
+                match arg_path_kind(arg) {
+                    PathKind::Dir => format!(":{vname}:_files -/"),
+                    PathKind::File | PathKind::Any => format!(":{vname}:_files"),
+                    PathKind::None => format!(":{vname}: "),
+                }
+            }
         }
     } else {
         String::new()
@@ -675,32 +968,30 @@ fn zsh_opt_spec(arg: &Arg) -> Vec<String> {
 
 fn write_zsh_fn(cmd: &Command, path: &[String], out: &mut String) {
     let fn_name = format!("_{}", sanitize_ident(path));
+    let cmd_path = command_path(path);
     let subs = visible_subcommands(cmd);
     let opts = visible_options(cmd);
     let positionals = visible_positionals(cmd);
 
     let _ = writeln!(out, "{fn_name}() {{");
-    let _ = writeln!(out, "    local context state state_descr line");
-    let _ = writeln!(out, "    typeset -A opt_args");
-    let _ = writeln!(out);
+    bash_push(out, "    local context state state_descr line");
+    bash_push(out, "    typeset -A opt_args");
+    bash_push(out, "");
 
     if !subs.is_empty() {
-        let _ = writeln!(out, "    local -a commands");
-        let _ = writeln!(out, "    commands=(");
+        bash_push(out, "    local -a commands");
+        bash_push(out, "    commands=(");
         for sub in &subs {
             let desc = escape_zsh_sq(&cmd_description(sub));
             let _ = writeln!(out, "        '{}:{}'", sub.get_name(), desc);
-            for alias in sub.get_visible_aliases() {
-                let _ = writeln!(out, "        '{}:{}'", alias, desc);
-            }
         }
-        let _ = writeln!(out, "    )");
-        let _ = writeln!(out);
+        bash_push(out, "    )");
+        bash_push(out, "");
     }
 
     let mut arg_lines = Vec::new();
     for arg in opts {
-        arg_lines.extend(zsh_opt_spec(arg));
+        arg_lines.extend(zsh_opt_spec(arg, cmd_path));
     }
     if !subs.is_empty() {
         arg_lines.push("'1: :->cmds'".to_string());
@@ -708,31 +999,41 @@ fn write_zsh_fn(cmd: &Command, path: &[String], out: &mut String) {
     } else {
         for (idx, pos) in positionals.iter().enumerate() {
             let vname = escape_zsh_arg_desc(&value_name(pos));
+            let dynamic = dynamic_kind(cmd_path, pos);
             let pvs = arg_possible_values(pos);
             let prefix = if pos.get_num_args().is_some_and(|r| r.max_values() > 1) {
                 "*".to_string()
             } else {
                 (idx + 1).to_string()
             };
-            if !pvs.is_empty() {
+            if let Some(kind) = dynamic {
+                arg_lines.push(format!("'{prefix}:{vname}:{}'", zsh_dynamic_helper(kind)));
+            } else if !pvs.is_empty() {
                 let choices = pvs
                     .into_iter()
                     .map(|(name, _)| escape_zsh_sq(&name))
                     .collect::<Vec<_>>()
                     .join(" ");
                 arg_lines.push(format!("'{prefix}:{vname}:({choices})'"));
-            } else if arg_is_path(pos) {
-                arg_lines.push(format!("'{prefix}:{vname}:_files'"));
             } else {
-                arg_lines.push(format!("'{prefix}:{vname}: '"));
+                match arg_path_kind(pos) {
+                    PathKind::Dir => arg_lines.push(format!("'{prefix}:{vname}:_files -/'")),
+                    PathKind::File | PathKind::Any => {
+                        arg_lines.push(format!("'{prefix}:{vname}:_files'"));
+                    }
+                    PathKind::None => arg_lines.push(format!("'{prefix}:{vname}: '")),
+                }
             }
         }
     }
 
     if arg_lines.is_empty() {
-        let _ = writeln!(out, "    _arguments -C && return 0");
+        bash_push(
+            out,
+            "    _arguments -C \"${_hegn_global_opts[@]}\" && return 0",
+        );
     } else {
-        let _ = writeln!(out, "    _arguments -C \\");
+        bash_push(out, "    _arguments -C \"${_hegn_global_opts[@]}\" \\");
         for (idx, line) in arg_lines.iter().enumerate() {
             let suffix = if idx + 1 == arg_lines.len() {
                 " && return 0"
@@ -745,16 +1046,16 @@ fn write_zsh_fn(cmd: &Command, path: &[String], out: &mut String) {
 
     if !subs.is_empty() {
         let prompt = path.join(" ");
-        let _ = writeln!(out);
-        let _ = writeln!(out, "    case \"$state\" in");
-        let _ = writeln!(out, "        cmds)");
+        bash_push(out, "");
+        bash_push(out, "    case \"$state\" in");
+        bash_push(out, "        cmds)");
         let _ = writeln!(
             out,
             "            _describe -t commands '{prompt} command' commands"
         );
-        let _ = writeln!(out, "            ;;");
-        let _ = writeln!(out, "        args)");
-        let _ = writeln!(out, "            case \"$line[1]\" in");
+        bash_push(out, "            ;;");
+        bash_push(out, "        args)");
+        bash_push(out, "            case \"$line[1]\" in");
         for sub in &subs {
             let mut child_path = path.to_vec();
             child_path.push(sub.get_name().to_string());
@@ -765,12 +1066,12 @@ fn write_zsh_fn(cmd: &Command, path: &[String], out: &mut String) {
             }
             let _ = writeln!(out, "                {}) {child_fn} ;;", patterns.join("|"));
         }
-        let _ = writeln!(out, "            esac");
-        let _ = writeln!(out, "            ;;");
-        let _ = writeln!(out, "    esac");
+        bash_push(out, "            esac");
+        bash_push(out, "            ;;");
+        bash_push(out, "    esac");
     }
-    let _ = writeln!(out, "}}");
-    let _ = writeln!(out);
+    bash_push(out, "}");
+    bash_push(out, "");
 
     for sub in subs {
         let mut child_path = path.to_vec();
@@ -784,9 +1085,55 @@ fn generate_zsh(cmd: &Command) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#compdef {bin}");
     let _ = writeln!(out, "# Generated by `{bin} completions zsh`.");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "autoload -Uz is-at-least");
-    let _ = writeln!(out);
+    bash_push(&mut out, "");
+    bash_push(&mut out, "_hegn_complete_values() {");
+    bash_push(&mut out, "    local kind=\"$1\"");
+    bash_push(&mut out, "    local -a values");
+    bash_push(
+        &mut out,
+        "    values=(${(f)\"$(command hegn __complete \"$kind\" 2>/dev/null)\"})",
+    );
+    bash_push(&mut out, "    (( ${#values} )) && compadd -a values");
+    bash_push(&mut out, "}");
+    bash_push(
+        &mut out,
+        "_hegn_complete_projects() { _hegn_complete_values projects }",
+    );
+    bash_push(
+        &mut out,
+        "_hegn_complete_vms() { _hegn_complete_values vms }",
+    );
+    bash_push(
+        &mut out,
+        "_hegn_complete_snapshots() { _hegn_complete_values snapshots }",
+    );
+    bash_push(
+        &mut out,
+        "_hegn_complete_harnesses() { _hegn_complete_values harnesses }",
+    );
+    bash_push(
+        &mut out,
+        "_hegn_complete_profiles() { _hegn_complete_values profiles }",
+    );
+    bash_push(
+        &mut out,
+        "_hegn_complete_selectors() { _hegn_complete_values selectors }",
+    );
+    bash_push(&mut out, "");
+    bash_push(&mut out, "typeset -ga _hegn_global_opts");
+    bash_push(&mut out, "_hegn_global_opts=(");
+    bash_push(
+        &mut out,
+        "    '--config[Path to config.toml (defaults to ~/.config/hegn/config.toml)]:PATH:_files'",
+    );
+    bash_push(
+        &mut out,
+        "    '--json[Emit machine-readable JSON where supported]'",
+    );
+    bash_push(&mut out, "    '(-h --help)-h[Print help]'");
+    bash_push(&mut out, "    '(-h --help)--help[Print help]'");
+    bash_push(&mut out, ")");
+    bash_push(&mut out, "");
     write_zsh_fn(cmd, std::slice::from_ref(&bin), &mut out);
     let _ = writeln!(out, "if [ \"$funcstack[1]\" = \"_{bin}\" ]; then");
     let _ = writeln!(out, "    _{bin} \"$@\"");
@@ -800,14 +1147,18 @@ fn generate_zsh(cmd: &Command) -> String {
 // Fish generator
 // ---------------------------------------------------------------------------
 
-fn escape_fish_sq(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('\'', "\\'")
-}
-
 struct FishTraversal {
     value_flags: BTreeMap<String, BTreeSet<String>>,
     subcmd_transitions: BTreeMap<(String, String), String>,
     rules: Vec<String>,
+}
+
+impl FishTraversal {
+    fn push_rule(&mut self, rule: String) {
+        if !self.rules.contains(&rule) {
+            self.rules.push(rule);
+        }
+    }
 }
 
 fn collect_fish(cmd: &Command, bin: &str, path: &[String], state: &mut FishTraversal) {
@@ -824,9 +1175,6 @@ fn collect_fish(cmd: &Command, bin: &str, path: &[String], state: &mut FishTrave
             }
         }
 
-        // Global flags like --config, --json, -h/--help are duplicated on
-        // every subcommand after `cmd.build()`, so emit them for this path
-        // specifically to avoid duplicate Fish completions.
         let mut rule = format!("complete -c {bin} -n \"{cond}\"");
         if let Some(short) = arg.get_short() {
             let _ = write!(rule, " -s {short}");
@@ -839,21 +1187,37 @@ fn collect_fish(cmd: &Command, bin: &str, path: &[String], state: &mut FishTrave
             let _ = write!(rule, " -d '{desc}'");
         }
         if takes_val {
-            let pvs = arg_possible_values(arg);
-            if !pvs.is_empty() {
-                let choices = pvs
-                    .into_iter()
-                    .map(|(name, _)| escape_fish_sq(&name))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let _ = write!(rule, " -x -a '{choices}'");
-            } else if arg_is_path(arg) {
-                let _ = write!(rule, " -r -F");
+            if let Some(kind) = dynamic_kind(path, arg) {
+                let _ = write!(
+                    rule,
+                    " -x -a '(command hegn __complete {} 2>/dev/null)'",
+                    fish_dynamic_command(kind)
+                );
             } else {
-                let _ = write!(rule, " -x");
+                let pvs = arg_possible_values(arg);
+                if !pvs.is_empty() {
+                    let choices = pvs
+                        .into_iter()
+                        .map(|(name, _)| escape_fish_sq(&name))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let _ = write!(rule, " -x -a '{choices}'");
+                } else {
+                    match arg_path_kind(arg) {
+                        PathKind::Dir => {
+                            let _ = write!(rule, " -x -a '(__fish_complete_directories)'");
+                        }
+                        PathKind::File | PathKind::Any => {
+                            let _ = write!(rule, " -r -F");
+                        }
+                        PathKind::None => {
+                            let _ = write!(rule, " -x");
+                        }
+                    }
+                }
             }
         }
-        state.rules.push(rule);
+        state.push_rule(rule);
     }
     if !path_value_flags.is_empty() {
         state.value_flags.insert(path_str.clone(), path_value_flags);
@@ -869,6 +1233,12 @@ fn collect_fish(cmd: &Command, bin: &str, path: &[String], state: &mut FishTrave
             (path_str.clone(), sub.get_name().to_string()),
             next_str.clone(),
         );
+        for alias in sub.get_visible_aliases() {
+            state
+                .subcmd_transitions
+                .insert((path_str.clone(), alias.to_string()), next_str.clone());
+        }
+
         let mut rule = format!(
             "complete -c {bin} -n \"{cond}\" -f -a '{}'",
             escape_fish_sq(sub.get_name())
@@ -876,21 +1246,7 @@ fn collect_fish(cmd: &Command, bin: &str, path: &[String], state: &mut FishTrave
         if !desc.is_empty() {
             let _ = write!(rule, " -d '{desc}'");
         }
-        state.rules.push(rule);
-
-        for alias in sub.get_visible_aliases() {
-            state
-                .subcmd_transitions
-                .insert((path_str.clone(), alias.to_string()), next_str.clone());
-            let mut alias_rule = format!(
-                "complete -c {bin} -n \"{cond}\" -f -a '{}'",
-                escape_fish_sq(alias)
-            );
-            if !desc.is_empty() {
-                let _ = write!(alias_rule, " -d '{desc}'");
-            }
-            state.rules.push(alias_rule);
-        }
+        state.push_rule(rule);
 
         collect_fish(sub, bin, &next_path, state);
     }
@@ -898,31 +1254,43 @@ fn collect_fish(cmd: &Command, bin: &str, path: &[String], state: &mut FishTrave
     if subs.is_empty() {
         let positionals = visible_positionals(cmd);
         let mut has_path = false;
-        let mut has_choices = false;
-        for pos in positionals {
+        for (index, pos) in positionals.into_iter().enumerate() {
+            let cond = format!("{cond}; and test (__hegn_pos_index) -eq {index}");
+            if let Some(kind) = dynamic_kind(path, pos) {
+                state.push_rule(format!(
+                    "complete -c {bin} -n \"{cond}\" -f -a '(command hegn __complete {} 2>/dev/null)'",
+                    fish_dynamic_command(kind)
+                ));
+                continue;
+            }
             let pvs = arg_possible_values(pos);
             if !pvs.is_empty() {
-                has_choices = true;
-                for (name, desc) in pvs {
-                    let mut rule = format!(
-                        "complete -c {bin} -n \"{cond}\" -f -a '{}'",
-                        escape_fish_sq(&name)
-                    );
-                    if !desc.is_empty() {
-                        let _ = write!(rule, " -d '{}'", escape_fish_sq(&desc));
-                    }
-                    state.rules.push(rule);
+                let choices = pvs
+                    .into_iter()
+                    .map(|(name, _)| escape_fish_sq(&name))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                state.push_rule(format!("complete -c {bin} -n \"{cond}\" -f -a '{choices}'"));
+                continue;
+            }
+            match arg_path_kind(pos) {
+                PathKind::Dir => {
+                    state.push_rule(format!(
+                        "complete -c {bin} -n \"{cond}\" -f -a '(__fish_complete_directories)'"
+                    ));
                 }
-            } else if arg_is_path(pos) {
-                has_path = true;
+                PathKind::File | PathKind::Any => {
+                    has_path = true;
+                    state.push_rule(format!("complete -c {bin} -n \"{cond}\" -F"));
+                }
+                PathKind::None => {}
             }
         }
-        if !has_path && !has_choices {
-            // Suppress stray file completions on commands whose positionals are
-            // VM/project/snapshot names unless a path is explicitly expected.
-            state
-                .rules
-                .push(format!("complete -c {bin} -n \"{cond}\" -f"));
+        if !has_path {
+            // Suppress stray file completions on commands whose positionals
+            // are VM/project/snapshot names or fixed choices. File/AnyPath
+            // positionals set `has_path` and keep the shell's file fallback.
+            state.push_rule(format!("complete -c {bin} -n \"{cond}\" -f"));
         }
     }
 }
@@ -938,26 +1306,28 @@ fn generate_fish(cmd: &Command) -> String {
 
     let mut out = String::new();
     let _ = writeln!(out, "# Generated by `{bin} completions fish`.");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "function __hegn_takes_value");
-    let _ = writeln!(out, "    switch \"$argv[1]:$argv[2]\"");
+    bash_push(&mut out, "");
+    bash_push(&mut out, "function __hegn_takes_value");
+    bash_push(&mut out, "    switch \"$argv[1]:$argv[2]\"");
+    bash_push(&mut out, "        case '*:--config'");
+    bash_push(&mut out, "            return 0");
     for (path, flags) in &state.value_flags {
         let cases = flags
             .iter()
-            .map(|f| format!("'{}:{}'", escape_fish_sq(path), escape_fish_sq(f)))
+            .map(|flag| format!("'{}:{}'", escape_fish_sq(path), escape_fish_sq(flag)))
             .collect::<Vec<_>>()
             .join(" ");
         let _ = writeln!(out, "        case {cases}");
-        let _ = writeln!(out, "            return 0");
+        bash_push(&mut out, "            return 0");
     }
-    let _ = writeln!(out, "        case '*'");
-    let _ = writeln!(out, "            return 1");
-    let _ = writeln!(out, "    end");
-    let _ = writeln!(out, "end");
-    let _ = writeln!(out);
+    bash_push(&mut out, "        case '*'");
+    bash_push(&mut out, "            return 1");
+    bash_push(&mut out, "    end");
+    bash_push(&mut out, "end");
+    bash_push(&mut out, "");
 
-    let _ = writeln!(out, "function __hegn_resolve_subcmd");
-    let _ = writeln!(out, "    switch \"$argv[1]:$argv[2]\"");
+    bash_push(&mut out, "function __hegn_resolve_subcmd");
+    bash_push(&mut out, "    switch \"$argv[1]:$argv[2]\"");
     for ((path, tok), next) in &state.subcmd_transitions {
         let _ = writeln!(
             out,
@@ -967,52 +1337,105 @@ fn generate_fish(cmd: &Command) -> String {
         );
         let _ = writeln!(out, "            echo '{}'", escape_fish_sq(next));
     }
-    let _ = writeln!(out, "    end");
-    let _ = writeln!(out, "end");
-    let _ = writeln!(out);
+    bash_push(&mut out, "    end");
+    bash_push(&mut out, "end");
+    bash_push(&mut out, "");
 
-    let _ = writeln!(out, "function __hegn_cmd_path");
-    let _ = writeln!(out, "    set -l tokens (commandline -opc)");
-    let _ = writeln!(out, "    set -e tokens[1]");
-    let _ = writeln!(out, "    set -l path ''");
-    let _ = writeln!(out, "    set -l skip_next 0");
-    let _ = writeln!(out, "    for tok in $tokens");
-    let _ = writeln!(out, "        if test $skip_next -eq 1");
-    let _ = writeln!(out, "            set skip_next 0");
-    let _ = writeln!(out, "            continue");
-    let _ = writeln!(out, "        end");
-    let _ = writeln!(out, "        switch $tok");
-    let _ = writeln!(out, "            case '--*=*'");
-    let _ = writeln!(out, "                continue");
-    let _ = writeln!(out, "            case '-*'");
-    let _ = writeln!(
-        out,
-        "                if __hegn_takes_value \"$path\" \"$tok\""
+    bash_push(&mut out, "function __hegn_cmd_path");
+    bash_push(&mut out, "    set -l tokens (commandline -opc)");
+    bash_push(&mut out, "    set -e tokens[1]");
+    bash_push(&mut out, "    set -l path ''");
+    bash_push(&mut out, "    set -l skip_next 0");
+    bash_push(&mut out, "    for tok in $tokens");
+    bash_push(&mut out, "        if test $skip_next -eq 1");
+    bash_push(&mut out, "            set skip_next 0");
+    bash_push(&mut out, "            continue");
+    bash_push(&mut out, "        end");
+    bash_push(&mut out, "        switch $tok");
+    bash_push(&mut out, "            case '--*=*'");
+    bash_push(&mut out, "                continue");
+    bash_push(&mut out, "            case '-*'");
+    bash_push(
+        &mut out,
+        "                if __hegn_takes_value \"$path\" \"$tok\"",
     );
-    let _ = writeln!(out, "                    set skip_next 1");
-    let _ = writeln!(out, "                end");
-    let _ = writeln!(out, "                continue");
-    let _ = writeln!(out, "        end");
-    let _ = writeln!(
-        out,
-        "        set -l next (__hegn_resolve_subcmd \"$path\" \"$tok\")"
+    bash_push(&mut out, "                    set skip_next 1");
+    bash_push(&mut out, "                end");
+    bash_push(&mut out, "                continue");
+    bash_push(&mut out, "        end");
+    bash_push(
+        &mut out,
+        "        set -l next (__hegn_resolve_subcmd \"$path\" \"$tok\")",
     );
-    let _ = writeln!(out, "        if test -n \"$next\"");
-    let _ = writeln!(out, "            set path \"$next\"");
-    let _ = writeln!(out, "        end");
-    let _ = writeln!(out, "    end");
-    let _ = writeln!(out, "    echo $path");
-    let _ = writeln!(out, "end");
-    let _ = writeln!(out);
+    bash_push(&mut out, "        if test -n \"$next\"");
+    bash_push(&mut out, "            set path \"$next\"");
+    bash_push(&mut out, "        end");
+    bash_push(&mut out, "    end");
+    bash_push(&mut out, "    echo $path");
+    bash_push(&mut out, "end");
+    bash_push(&mut out, "");
 
-    let _ = writeln!(out, "function __hegn_cmd_is");
-    let _ = writeln!(out, "    set -l cur (__hegn_cmd_path)");
-    let _ = writeln!(out, "    test \"$cur\" = \"$argv[1]\"");
-    let _ = writeln!(out, "end");
-    let _ = writeln!(out);
+    // Positional index for commands with more than one positional argument
+    // (for example `vm primary <VM> <PROJECT>`), so Fish does not offer the
+    // wrong dynamic value set at each position.
+    bash_push(&mut out, "function __hegn_pos_index");
+    bash_push(&mut out, "    set -l tokens (commandline -opc)");
+    bash_push(&mut out, "    set -e tokens[1]");
+    bash_push(&mut out, "    set -l path ''");
+    bash_push(&mut out, "    set -l skip_next 0");
+    bash_push(&mut out, "    set -l count 0");
+    bash_push(&mut out, "    for tok in $tokens");
+    bash_push(&mut out, "        if test $skip_next -eq 1");
+    bash_push(&mut out, "            set skip_next 0");
+    bash_push(&mut out, "            continue");
+    bash_push(&mut out, "        end");
+    bash_push(&mut out, "        switch $tok");
+    bash_push(&mut out, "            case '--*=*'");
+    bash_push(&mut out, "                continue");
+    bash_push(&mut out, "            case '-*'");
+    bash_push(
+        &mut out,
+        "                if __hegn_takes_value \"$path\" \"$tok\"",
+    );
+    bash_push(&mut out, "                    set skip_next 1");
+    bash_push(&mut out, "                end");
+    bash_push(&mut out, "                continue");
+    bash_push(&mut out, "        end");
+    bash_push(
+        &mut out,
+        "        set -l next (__hegn_resolve_subcmd \"$path\" \"$tok\")",
+    );
+    bash_push(&mut out, "        if test -n \"$next\"");
+    bash_push(&mut out, "            set path \"$next\"");
+    bash_push(&mut out, "        else");
+    bash_push(&mut out, "            set count (math $count + 1)");
+    bash_push(&mut out, "        end");
+    bash_push(&mut out, "    end");
+    bash_push(&mut out, "    echo $count");
+    bash_push(&mut out, "end");
+    bash_push(&mut out, "");
+
+    bash_push(&mut out, "function __hegn_cmd_is");
+    bash_push(&mut out, "    set -l cur (__hegn_cmd_path)");
+    bash_push(&mut out, "    test \"$cur\" = \"$argv[1]\"");
+    bash_push(&mut out, "end");
+    bash_push(&mut out, "");
+
+    // Common flags are valid on every command; emit them exactly once instead
+    // of repeating them for every subcommand path.
+    bash_push(&mut out, "complete -c hegn -s h -l help -d 'Print help'");
+    bash_push(
+        &mut out,
+        "complete -c hegn -l json -d 'Emit machine-readable JSON where supported'",
+    );
+    bash_push(
+        &mut out,
+        "complete -c hegn -l config -d 'Path to config.toml (defaults to ~/.config/hegn/config.toml)' -r -F",
+    );
+    bash_push(&mut out, "");
 
     for rule in state.rules {
-        let _ = writeln!(out, "{rule}");
+        bash_push(&mut out, &rule);
     }
     out
 }
@@ -1020,6 +1443,14 @@ fn generate_fish(cmd: &Command) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::args::Cli;
+
+    fn built_cli() -> Command {
+        let mut cmd = Cli::command();
+        prepare_command(&mut cmd);
+        cmd.build();
+        cmd
+    }
 
     #[test]
     fn detect_shell_from_parses_supported_and_unsupported_shells() {
@@ -1068,7 +1499,38 @@ mod tests {
     }
 
     #[test]
-    fn generated_completions_include_commands_enums_and_exclude_hidden_items() {
+    fn data_search_dirs_use_xdg_and_fall_back_to_fhs_defaults() {
+        assert_eq!(
+            data_search_dirs_from(Some(std::ffi::OsStr::new("/opt/share:/usr/share"))),
+            vec![PathBuf::from("/opt/share"), PathBuf::from("/usr/share")]
+        );
+        assert_eq!(
+            data_search_dirs_from(None),
+            vec![
+                PathBuf::from("/usr/local/share"),
+                PathBuf::from("/usr/share")
+            ]
+        );
+    }
+
+    #[test]
+    fn symlinked_install_targets_are_detected_but_not_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::write(&real, "keep").unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        assert_eq!(
+            existing_install_at([link.clone()]),
+            Some((link.clone(), true))
+        );
+        assert!(install_to(CompletionShell::Fish, &link).is_err());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "keep");
+    }
+
+    #[test]
+    fn generated_completions_include_commands_values_and_dynamic_hooks() {
         for shell in CompletionShell::ALL {
             let script = generate(shell);
             assert!(!script.is_empty(), "{shell:?} script must not be empty");
@@ -1092,8 +1554,6 @@ mod tests {
                 "benchmark",
                 "completions",
                 "sync-back",
-                "opencode",
-                "claude-code",
                 "worktree",
                 "herdr",
                 "bash",
@@ -1104,6 +1564,22 @@ mod tests {
                     script.contains(expected),
                     "{shell:?} script is missing '{expected}'"
                 );
+            }
+
+            for dynamic in [
+                "projects",
+                "vms",
+                "snapshots",
+                "harnesses",
+                "profiles",
+                "selectors",
+            ] {
+                let found = match shell {
+                    CompletionShell::Bash => script.contains(&format!("dynamic=\"{dynamic}\"")),
+                    CompletionShell::Zsh => script.contains(&format!("_hegn_complete_{dynamic}")),
+                    CompletionShell::Fish => script.contains(&format!("__complete {dynamic}")),
+                };
+                assert!(found, "{shell:?} script is missing the {dynamic} completer");
             }
 
             let flags = match shell {
@@ -1117,7 +1593,12 @@ mod tests {
                 );
             }
 
-            for hidden in ["explicit-endpoints", "sandbox"] {
+            for hidden in [
+                "explicit-endpoints",
+                "sandbox",
+                "__hegn__help",
+                "_hegn__help",
+            ] {
                 assert!(
                     !script.contains(hidden),
                     "{shell:?} script must not expose hidden '{hidden}'"
@@ -1127,36 +1608,217 @@ mod tests {
     }
 
     #[test]
-    fn zsh_and_bash_headers_and_fish_helpers_are_present() {
-        let bash = generate(CompletionShell::Bash);
-        assert!(bash.contains("complete -F _hegn -o bashdefault -o default hegn"));
-
-        let zsh = generate(CompletionShell::Zsh);
-        assert!(zsh.starts_with("#compdef hegn\n"));
-        assert!(zsh.contains("compdef _hegn hegn"));
-
+    fn global_flags_are_emitted_once_in_fish() {
         let fish = generate(CompletionShell::Fish);
-        assert!(fish.contains("function __hegn_cmd_path"));
-        assert!(fish.contains("complete -c hegn "));
+        assert_eq!(fish.matches("-l config").count(), 1, "{fish}");
+        assert_eq!(fish.matches("-l json").count(), 1, "{fish}");
+        assert_eq!(fish.matches("-l help").count(), 1, "{fish}");
+        assert!(!fish.contains("__hegn_cmd_is 'help'"), "{fish}");
     }
 
     #[test]
-    fn install_to_writes_file_and_refuses_symlinks() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("completions/_hegn");
-        install_to(CompletionShell::Zsh, &target).unwrap();
-        assert!(target.is_file());
-        let contents = fs::read_to_string(&target).unwrap();
-        assert!(contents.starts_with("#compdef hegn\n"));
+    fn aliases_stay_resolvable_but_are_not_suggested() {
+        let cmd = built_cli();
+        let vm = cmd.find_subcommand("vm").expect("vm subcommand");
+        let names = visible_subcommands(vm)
+            .into_iter()
+            .map(|sub| sub.get_name().to_string())
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"list".to_string()));
+        assert!(!names.contains(&"ls".to_string()));
 
-        #[cfg(unix)]
+        let fish = generate(CompletionShell::Fish);
+        assert!(!fish.contains("-a 'ls'"), "{fish}");
+        assert!(!fish.contains("-a 'log'"), "{fish}");
+
+        let zsh = generate(CompletionShell::Zsh);
+        assert!(!zsh.contains("'ls:"), "{zsh}");
+    }
+
+    #[test]
+    fn install_flag_is_only_suggested_for_the_shell_subcommands() {
+        let fish = generate(CompletionShell::Fish);
+        for line in fish
+            .lines()
+            .filter(|line| line.contains("__hegn_cmd_is 'completions install'"))
         {
-            let real = dir.path().join("real");
-            fs::write(&real, "keep").unwrap();
-            let link = dir.path().join("link");
-            std::os::unix::fs::symlink(&real, &link).unwrap();
-            assert!(install_to(CompletionShell::Fish, &link).is_err());
-            assert_eq!(fs::read_to_string(&real).unwrap(), "keep");
+            assert!(!line.contains("-l install"), "{line}");
+        }
+        for line in fish
+            .lines()
+            .filter(|line| line.contains("__hegn_cmd_is 'completions status'"))
+        {
+            assert!(!line.contains("-l install"), "{line}");
+        }
+        assert!(
+            fish.lines()
+                .any(|line| line.contains("__hegn_cmd_is 'completions bash'")
+                    && line.contains("-l install")),
+            "{fish}"
+        );
+    }
+
+    #[test]
+    fn dynamic_kinds_match_existing_values_only() {
+        let cmd = built_cli();
+
+        let open = cmd.find_subcommand("open").expect("open");
+        let project = open
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == "project")
+            .expect("project positional");
+        assert_eq!(
+            dynamic_kind(&["open".to_string()], project),
+            Some(CompletionValueKind::Projects)
+        );
+
+        let attach = cmd.find_subcommand("attach").expect("attach");
+        let vm = attach
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("vm"))
+            .expect("attach --vm");
+        assert_eq!(
+            dynamic_kind(&["attach".to_string()], vm),
+            Some(CompletionValueKind::Vms)
+        );
+
+        let launch = cmd.find_subcommand("launch").expect("launch");
+        let selector = launch
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == "selector")
+            .expect("launch selector");
+        assert_eq!(
+            dynamic_kind(&["launch".to_string()], selector),
+            Some(CompletionValueKind::Selectors)
+        );
+
+        let snapshot = cmd.find_subcommand("snapshot").expect("snapshot");
+        let restore = snapshot.find_subcommand("restore").expect("restore");
+        let name = restore
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == "name")
+            .expect("restore name");
+        assert_eq!(
+            dynamic_kind(&["snapshot".to_string(), "restore".to_string()], name),
+            Some(CompletionValueKind::Snapshots)
+        );
+
+        let create = snapshot.find_subcommand("create").expect("create");
+        let new_name = create
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == "name")
+            .expect("create name");
+        assert_eq!(
+            dynamic_kind(&["snapshot".to_string(), "create".to_string()], new_name),
+            None
+        );
+
+        let vm_cmd = cmd.find_subcommand("vm").expect("vm");
+        let vm_create = vm_cmd.find_subcommand("create").expect("vm create");
+        let harness = vm_create
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("harness"))
+            .expect("vm create --harness");
+        assert_eq!(
+            dynamic_kind(&["vm".to_string(), "create".to_string()], harness),
+            Some(CompletionValueKind::Harnesses)
+        );
+        let profile = vm_create
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("profile"))
+            .expect("vm create --profile");
+        assert_eq!(
+            dynamic_kind(&["vm".to_string(), "create".to_string()], profile),
+            Some(CompletionValueKind::Profiles)
+        );
+    }
+
+    #[test]
+    fn bash_generator_escapes_possible_values() {
+        let mut cmd = Command::new("hegn");
+        cmd = cmd.arg(
+            Arg::new("value")
+                .value_name("VALUE")
+                .value_parser(["a\"b", "a$b", "a`b", "a\\b"]),
+        );
+        let script = generate_for_command(&mut cmd, CompletionShell::Bash);
+        assert!(script.contains(r#"a\"b"#), "{script}");
+        assert!(script.contains(r#"a\$b"#), "{script}");
+        assert!(script.contains(r#"a\`b"#), "{script}");
+        assert!(script.contains(r#"a\\b"#), "{script}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("weird.bash");
+        fs::write(&path, &script).unwrap();
+        match std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&path)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "escaped bash did not parse"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to run bash: {err}"),
+        }
+    }
+
+    #[test]
+    fn hidden_value_provider_is_not_suggested() {
+        let bash = generate(CompletionShell::Bash);
+        let root = bash
+            .lines()
+            .find(|line| line.trim_start().starts_with("\"hegn\") words="))
+            .expect("root bash word list");
+        assert!(!root.contains("__complete"), "{root}");
+
+        let fish = generate(CompletionShell::Fish);
+        assert!(!fish.contains("-a '__complete'"), "{fish}");
+
+        let zsh = generate(CompletionShell::Zsh);
+        assert!(!zsh.contains("'__complete:"), "{zsh}");
+    }
+
+    #[test]
+    fn generated_bash_is_syntactically_valid_when_bash_is_available() {
+        let script = generate(CompletionShell::Bash);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hegn.bash");
+        fs::write(&path, script).unwrap();
+        match std::process::Command::new("bash")
+            .arg("-n")
+            .arg(&path)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "generated bash did not parse"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to run bash: {err}"),
+        }
+    }
+
+    #[test]
+    fn generated_zsh_and_fish_parse_when_the_shells_are_available() {
+        let dir = tempfile::tempdir().unwrap();
+        let zsh_path = dir.path().join("_hegn");
+        fs::write(&zsh_path, generate(CompletionShell::Zsh)).unwrap();
+        match std::process::Command::new("zsh")
+            .arg("-n")
+            .arg(&zsh_path)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "generated zsh did not parse"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to run zsh: {err}"),
+        }
+
+        let fish_path = dir.path().join("hegn.fish");
+        fs::write(&fish_path, generate(CompletionShell::Fish)).unwrap();
+        match std::process::Command::new("fish")
+            .arg("-n")
+            .arg(&fish_path)
+            .status()
+        {
+            Ok(status) => assert!(status.success(), "generated fish did not parse"),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => panic!("failed to run fish: {err}"),
         }
     }
 }

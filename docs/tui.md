@@ -203,7 +203,9 @@ On the first TUI launch in `bash`, `zsh`, or `fish` (when `$SHELL` matches one o
 them and completions are not installed yet), hegn asks once whether to install CLI
 completions for that shell (`y` installs, `n`/`Esc` skips). If the doctor opens
 first, the completions prompt appears once the doctor closes. You can install or
-print completions anytime later with `hegn completions`.
+print completions anytime later with `hegn completions`. The generated scripts
+complete project, VM, snapshot and harness names dynamically when `hegn` is on
+`PATH`.
 
 ### Security prompt
 
