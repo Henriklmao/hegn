@@ -191,6 +191,52 @@ pub enum Commands {
         #[arg(long, conflicts_with = "project")]
         clean: bool,
     },
+    /// Generate or install shell completions for bash, zsh and fish.
+    Completions {
+        /// Install the completion script into the user's shell directory.
+        #[arg(long, global = true)]
+        install: bool,
+        #[command(subcommand)]
+        command: Option<CompletionCommands>,
+    },
+}
+
+/// Supported shells for CLI completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CompletionShell {
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl CompletionShell {
+    pub const ALL: [Self; 3] = [Self::Bash, Self::Zsh, Self::Fish];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CompletionCommands {
+    /// Print bash completions (pass `--install` to write them to disk).
+    Bash,
+    /// Print zsh completions (pass `--install` to write them to disk).
+    Zsh,
+    /// Print fish completions (pass `--install` to write them to disk).
+    Fish,
+    /// Install completions into the user's shell completion directory.
+    Install {
+        /// Target shell (defaults to the shell detected from $SHELL).
+        #[arg(value_enum)]
+        shell: Option<CompletionShell>,
+    },
+    /// Show the detected shell and completion installation status.
+    Status,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1671,5 +1717,55 @@ mod tests {
             .find(|subcommand| subcommand.get_name() == "instance")
             .unwrap();
         assert!(instance.is_hide_set(), "instance must stay hidden");
+    }
+
+    #[test]
+    fn completions_subcommands_and_install_flags_parse() {
+        let cli = Cli::try_parse_from(["hegn", "completions"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Completions {
+                install: false,
+                command: None
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["hegn", "completions", "--install"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Completions {
+                install: true,
+                command: None
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["hegn", "completions", "bash"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Completions {
+                install: false,
+                command: Some(CompletionCommands::Bash)
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["hegn", "completions", "zsh", "--install"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Completions {
+                install: true,
+                command: Some(CompletionCommands::Zsh)
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["hegn", "completions", "install", "fish"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Completions {
+                install: false,
+                command: Some(CompletionCommands::Install {
+                    shell: Some(CompletionShell::Fish)
+                })
+            })
+        ));
     }
 }
