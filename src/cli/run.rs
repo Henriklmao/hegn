@@ -8,6 +8,7 @@ use crate::diagnostics::benchmark;
 use crate::project;
 
 use super::args::{Cli, Commands, LogCommands};
+use super::commands::completions::completions_command;
 use super::commands::config::config_command;
 use super::commands::doctor::{check, doctor};
 use super::commands::image::image_command;
@@ -39,7 +40,7 @@ pub fn run(cli: Cli) -> Result<i32> {
                 explicit_endpoints: true,
                 ..
             }
-        })
+        }) | Some(Commands::Completions { .. })
     );
     let config = if skip_config {
         Config::default()
@@ -136,5 +137,6 @@ fn dispatch(command: Commands, config: Config, json: bool) -> Result<i32> {
         Commands::Benchmark { project, clean } => {
             benchmark::run(&config, project.as_deref(), clean, json)
         }
+        Commands::Completions { install, command } => completions_command(install, command, json),
     }
 }
