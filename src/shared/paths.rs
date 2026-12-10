@@ -22,6 +22,19 @@ pub fn expand_home(path: &Path) -> PathBuf {
 /// Alias used by the project import flow.
 pub use self::expand_home as expand_tilde;
 
+/// Shorten a path inside the user's home directory to `~/...` for display.
+pub fn contract_home(path: &Path) -> String {
+    if let Some(home) = dirs::home_dir()
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        if rest.as_os_str().is_empty() {
+            return "~".to_string();
+        }
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
