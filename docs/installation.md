@@ -99,6 +99,10 @@ hegn doctor          # every required check should show ok
 `doctor --fix` may ask for privileges (through `pkexec` or `sudo`) to set up
 the network guard. Then continue with [Getting started](getting-started.md).
 
+For shell completions (`bash`, `zsh`, `fish`), the TUI asks once on first launch
+when running under one of those shells, or you can run `hegn completions` /
+`hegn completions install` at any time.
+
 A coding agent can also install hegn for you. See [LLM setup](llm-setup.md).
 
 ---
