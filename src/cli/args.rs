@@ -21,7 +21,12 @@ Run without a subcommand to open the TUI."
 )]
 pub struct Cli {
     /// Path to config.toml (defaults to ~/.config/hegn/config.toml).
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(
+        long,
+        global = true,
+        value_name = "PATH",
+        value_hint = clap::ValueHint::FilePath
+    )]
     pub config: Option<PathBuf>,
 
     /// Emit machine-readable JSON where supported.
@@ -144,7 +149,7 @@ pub enum Commands {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
         /// Working directory used for policy discovery.
-        #[arg(long)]
+        #[arg(long, value_hint = clap::ValueHint::DirPath)]
         cwd: Option<PathBuf>,
     },
     /// Show or initialize configuration.
@@ -194,11 +199,31 @@ pub enum Commands {
     /// Generate or install shell completions for bash, zsh and fish.
     Completions {
         /// Install the completion script into the user's shell directory.
-        #[arg(long, global = true)]
+        #[arg(long)]
         install: bool,
         #[command(subcommand)]
         command: Option<CompletionCommands>,
     },
+    /// Internal completion-value provider for the generated shell scripts.
+    ///
+    /// Hidden from help, `--help` output and generated completions. Prints one
+    /// candidate per line and never fails the shell.
+    #[command(name = "__complete", hide = true)]
+    CompleteValues {
+        #[arg(value_enum)]
+        kind: CompletionValueKind,
+    },
+}
+
+/// Value kinds the hidden `__complete` command can enumerate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CompletionValueKind {
+    Projects,
+    Vms,
+    Snapshots,
+    Harnesses,
+    Profiles,
+    Selectors,
 }
 
 /// Supported shells for CLI completions.
@@ -224,11 +249,23 @@ impl CompletionShell {
 #[derive(Debug, Subcommand)]
 pub enum CompletionCommands {
     /// Print bash completions (pass `--install` to write them to disk).
-    Bash,
+    Bash {
+        /// Write the script to the user completion directory instead of stdout.
+        #[arg(long)]
+        install: bool,
+    },
     /// Print zsh completions (pass `--install` to write them to disk).
-    Zsh,
+    Zsh {
+        /// Write the script to the user completion directory instead of stdout.
+        #[arg(long)]
+        install: bool,
+    },
     /// Print fish completions (pass `--install` to write them to disk).
-    Fish,
+    Fish {
+        /// Write the script to the user completion directory instead of stdout.
+        #[arg(long)]
+        install: bool,
+    },
     /// Install completions into the user's shell completion directory.
     Install {
         /// Target shell (defaults to the shell detected from $SHELL).
@@ -245,7 +282,7 @@ pub enum ProjectCommands {
     Create {
         name: String,
         /// AGENTS.md template to copy.
-        #[arg(long)]
+        #[arg(long, value_hint = clap::ValueHint::FilePath)]
         template: Option<PathBuf>,
         /// Assign the new project to an existing VM.
         #[arg(long, value_name = "VM", conflicts_with = "solo")]
@@ -261,6 +298,7 @@ pub enum ProjectCommands {
     /// anything that overlaps hegn state.
     Import {
         /// Existing project directory (absolute, relative or starting with ~).
+        #[arg(value_hint = clap::ValueHint::DirPath)]
         path: PathBuf,
         /// Name in the picker (defaults to the directory name).
         #[arg(long)]
@@ -321,7 +359,7 @@ pub enum ProjectCommands {
         #[arg(long, value_enum, default_value_t = ForkModeArg::Clone)]
         mode: ForkModeArg,
         /// Optional worktree path inside the parent (worktree mode only).
-        #[arg(long, value_name = "PATH")]
+        #[arg(long, value_name = "PATH", value_hint = clap::ValueHint::DirPath)]
         target: Option<PathBuf>,
     },
     /// Remove a project from the picker or delete a managed workspace.
@@ -1744,7 +1782,7 @@ mod tests {
             cli.command,
             Some(Commands::Completions {
                 install: false,
-                command: Some(CompletionCommands::Bash)
+                command: Some(CompletionCommands::Bash { install: false })
             })
         ));
 
@@ -1752,8 +1790,17 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Completions {
+                install: false,
+                command: Some(CompletionCommands::Zsh { install: true })
+            })
+        ));
+
+        let cli = Cli::try_parse_from(["hegn", "completions", "--install", "fish"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Completions {
                 install: true,
-                command: Some(CompletionCommands::Zsh)
+                command: Some(CompletionCommands::Fish { install: false })
             })
         ));
 
@@ -1767,5 +1814,11 @@ mod tests {
                 })
             })
         ));
+
+        // `--install` is meaningful only for the shell print/install
+        // subcommands and the bare form; it must not leak into `install` or
+        // `status`.
+        assert!(Cli::try_parse_from(["hegn", "completions", "install", "--install"]).is_err());
+        assert!(Cli::try_parse_from(["hegn", "completions", "status", "--install"]).is_err());
     }
 }

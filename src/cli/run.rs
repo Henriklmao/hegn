@@ -138,5 +138,8 @@ fn dispatch(command: Commands, config: Config, json: bool) -> Result<i32> {
             benchmark::run(&config, project.as_deref(), clean, json)
         }
         Commands::Completions { install, command } => completions_command(install, command, json),
+        Commands::CompleteValues { kind } => {
+            crate::cli::completion_values::print_values(kind, &config)
+        }
     }
 }

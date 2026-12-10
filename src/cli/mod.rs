@@ -7,15 +7,16 @@
 
 mod args;
 mod commands;
+mod completion_values;
 pub mod completions;
 mod output;
 mod resolve;
 mod run;
 
 pub use self::args::{
-    Cli, Commands, CompletionCommands, CompletionShell, ConfigCommands, ForkModeArg, ImageCommands,
-    LegacyMappingCommands, LogCommands, NetworkCommands, ProfileCommands, ProjectCommands,
-    SkillCommands, SnapshotCommands, VmCommands,
+    Cli, Commands, CompletionCommands, CompletionShell, CompletionValueKind, ConfigCommands,
+    ForkModeArg, ImageCommands, LegacyMappingCommands, LogCommands, NetworkCommands,
+    ProfileCommands, ProjectCommands, SkillCommands, SnapshotCommands, VmCommands,
 };
 pub use self::commands::doctor::check_command_for_test;
 pub use self::resolve::{resolve_project, resolve_project_entry};

@@ -1,11 +1,13 @@
 //! `hegn completions`: generate or install shell completions for bash, zsh,
 //! and fish.
 
+use std::io::Write;
+
 use anyhow::Result;
 
 use crate::cli::args::{CompletionCommands, CompletionShell};
 use crate::cli::completions::{
-    InstallReport, ShellStatus, detect_shell, existing_install_path, generate, install, status_all,
+    InstallReport, ShellStatus, detect_shell, existing_install, generate, install, status_all,
     user_install_path,
 };
 use crate::cli::output::should_prompt;
@@ -18,12 +20,14 @@ pub(crate) fn completions_command(
     json: bool,
 ) -> Result<i32> {
     match command {
-        Some(CompletionCommands::Bash) => {
-            emit_or_install(CompletionShell::Bash, install_flag, json)
+        Some(CompletionCommands::Bash { install }) => {
+            emit_or_install(CompletionShell::Bash, install_flag || install, json)
         }
-        Some(CompletionCommands::Zsh) => emit_or_install(CompletionShell::Zsh, install_flag, json),
-        Some(CompletionCommands::Fish) => {
-            emit_or_install(CompletionShell::Fish, install_flag, json)
+        Some(CompletionCommands::Zsh { install }) => {
+            emit_or_install(CompletionShell::Zsh, install_flag || install, json)
+        }
+        Some(CompletionCommands::Fish { install }) => {
+            emit_or_install(CompletionShell::Fish, install_flag || install, json)
         }
         Some(CompletionCommands::Install { shell }) => {
             let shell = resolve_target_shell(shell)?;
@@ -41,25 +45,32 @@ pub(crate) fn completions_command(
     }
 }
 
+/// Write to stdout without panicking when the reader closes the pipe (for
+/// example `hegn completions ... | head` or a shell cancelling Tab completion).
+fn write_stdout(text: &str) -> Result<()> {
+    let mut stdout = std::io::stdout().lock();
+    match stdout.write_all(text.as_bytes()) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn print_line(text: &str) -> Result<()> {
+    write_stdout(&format!("{text}\n"))
+}
+
 fn emit_or_install(shell: CompletionShell, install_flag: bool, json: bool) -> Result<i32> {
     if install_flag {
         return run_install(shell, json);
     }
     if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "shell": shell.as_str(),
-                "script": generate(shell),
-            }))?
-        );
+        print_line(&serde_json::to_string_pretty(&serde_json::json!({
+            "shell": shell.as_str(),
+            "script": generate(shell),
+        }))?)?;
     } else {
-        use std::io::Write;
-        if let Err(err) = std::io::stdout().write_all(generate(shell).as_bytes())
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            return Err(err.into());
-        }
+        write_stdout(&generate(shell))?;
     }
     Ok(0)
 }
@@ -88,15 +99,15 @@ fn run_install(shell: CompletionShell, json: bool) -> Result<i32> {
 
 fn print_install_report(report: &InstallReport, json: bool) -> Result<()> {
     if json {
-        println!("{}", serde_json::to_string_pretty(report)?);
+        print_line(&serde_json::to_string_pretty(report)?)?;
     } else {
-        println!(
+        print_line(&format!(
             "Installed {} completions to {}",
             report.shell,
             report.path.display()
-        );
+        ))?;
         if let Some(note) = &report.note {
-            println!("{note}");
+            print_line(note)?;
         }
     }
     Ok(())
@@ -111,30 +122,43 @@ fn bare_completions(json: bool) -> Result<i32> {
         && let Some(shell) = detect_shell()
     {
         let target = user_install_path(shell)?;
-        let question = if let Some(existing) = existing_install_path(shell) {
-            format!(
-                "Shell completions for {} are already installed at {}.\nReinstall at {}?",
-                shell.as_str(),
-                existing.display(),
-                target.display()
-            )
-        } else {
-            format!(
-                "Install hegn completions for {} to {}?",
-                shell.as_str(),
-                target.display()
-            )
-        };
-        if confirm(json, &question, "--install")? {
-            return run_install(shell, false);
+        match existing_install(shell) {
+            Some((existing, true)) => {
+                print_line(&format!(
+                    "Shell completions for {} are managed by a symlink at {}; replace the link manually to reinstall.",
+                    shell.as_str(),
+                    existing.display()
+                ))?;
+            }
+            Some((existing, false)) => {
+                let question = format!(
+                    "Shell completions for {} are already installed at {}.\nReinstall at {}?",
+                    shell.as_str(),
+                    existing.display(),
+                    target.display()
+                );
+                if confirm(json, &question, "--install")? {
+                    return run_install(shell, false);
+                }
+            }
+            None => {
+                let question = format!(
+                    "Install hegn completions for {} to {}?",
+                    shell.as_str(),
+                    target.display()
+                );
+                if confirm(json, &question, "--install")? {
+                    return run_install(shell, false);
+                }
+            }
         }
     }
     print_status(false)?;
-    println!();
-    println!("Print a completion script:");
-    println!("  hegn completions bash|zsh|fish");
-    println!("Install to your user directory:");
-    println!("  hegn completions install [bash|zsh|fish]");
+    print_line("")?;
+    print_line("Print a completion script:")?;
+    print_line("  hegn completions bash|zsh|fish")?;
+    print_line("Install to your user directory:")?;
+    print_line("  hegn completions install [bash|zsh|fish]")?;
     Ok(0)
 }
 
@@ -146,30 +170,35 @@ fn print_status(json: bool) -> Result<()> {
             detected_shell: Option<&'static str>,
             shells: Vec<ShellStatus>,
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&Out {
-                detected_shell: detect_shell().map(CompletionShell::as_str),
-                shells: statuses,
-            })?
-        );
+        print_line(&serde_json::to_string_pretty(&Out {
+            detected_shell: detect_shell().map(CompletionShell::as_str),
+            shells: statuses,
+        })?)?;
         return Ok(());
     }
     match detect_shell() {
-        Some(shell) => println!("Detected shell: {}", shell.as_str()),
+        Some(shell) => print_line(&format!("Detected shell: {}", shell.as_str()))?,
         None => {
             let raw = std::env::var("SHELL").unwrap_or_default();
             if raw.trim().is_empty() {
-                println!("Detected shell: none ($SHELL is unset)");
+                print_line("Detected shell: none ($SHELL is unset)")?;
             } else {
-                println!("Detected shell: {raw} (unsupported; use bash, zsh, or fish)");
+                print_line(&format!(
+                    "Detected shell: {raw} (unsupported; use bash, zsh, or fish)"
+                ))?;
             }
         }
     }
-    println!("{:<8} {:<11} PATH", "SHELL", "STATUS");
+    print_line(&format!("{:<8} {:<11} PATH", "SHELL", "STATUS"))?;
+    let mut symlinked = false;
     for status in statuses {
         let state = if status.installed {
-            "installed"
+            if status.existing_symlink {
+                symlinked = true;
+                "symlink"
+            } else {
+                "installed"
+            }
         } else {
             "missing"
         };
@@ -178,7 +207,13 @@ fn print_status(json: bool) -> Result<()> {
             .or(status.install_path)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "-".to_string());
-        println!("{:<8} {:<11} {}", status.shell, state, path);
+        print_line(&format!("{:<8} {:<11} {}", status.shell, state, path))?;
+    }
+    if symlinked {
+        print_line("")?;
+        print_line(
+            "Symlinked completion targets are left untouched; replace the link manually to reinstall.",
+        )?;
     }
     Ok(())
 }
@@ -188,19 +223,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn emit_or_install_prints_or_installs_cleanly() {
-        assert_eq!(
-            emit_or_install(CompletionShell::Bash, false, false).unwrap(),
-            0
-        );
-        assert_eq!(
-            emit_or_install(CompletionShell::Zsh, false, false).unwrap(),
-            0
-        );
-        assert_eq!(
-            emit_or_install(CompletionShell::Fish, false, false).unwrap(),
-            0
-        );
+    fn generated_scripts_are_not_empty() {
+        for shell in CompletionShell::ALL {
+            assert!(generate(shell).len() > 100, "{shell:?} script is empty");
+        }
     }
 
     #[test]

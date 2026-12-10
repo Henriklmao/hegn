@@ -304,11 +304,19 @@ Generate or install CLI completions for `bash`, `zsh`, and `fish`:
 | `hegn completions --install` | Install completions for the shell detected from `$SHELL`. |
 | `hegn completions status` | Show the detected shell and installation status. |
 
-Default user install paths:
+`--install` is accepted by the bare form and by the `bash`, `zsh`, and `fish`
+script commands. It is not accepted by `install` or `status`.
 
-- **bash:** `$BASH_COMPLETION_USER_DIR/completions/hegn` or `~/.local/share/bash-completion/completions/hegn`
-- **zsh:** `~/.local/share/zsh/site-functions/_hegn`
-- **fish:** `~/.config/fish/completions/hegn.fish`
+The generated scripts complete project names, VM names, snapshot names,
+harnesses and toolchain profiles dynamically by calling the hidden
+`hegn __complete` command, so values are never stale. Keep `hegn` on `PATH` for
+dynamic values; the static commands and flags still complete without it.
+
+Default user install paths (`$XDG_DATA_HOME`/`$XDG_CONFIG_HOME` are honored):
+
+- **bash:** `$BASH_COMPLETION_USER_DIR/completions/hegn`, else `$XDG_DATA_HOME/bash-completion/completions/hegn` (default `~/.local/share/bash-completion/completions/hegn`)
+- **zsh:** `$XDG_DATA_HOME/zsh/site-functions/_hegn` (default `~/.local/share/zsh/site-functions/_hegn`)
+- **fish:** `$XDG_CONFIG_HOME/fish/completions/hegn.fish` (default `~/.config/fish/completions/hegn.fish`)
 
 ## Other commands
 
