@@ -291,6 +291,33 @@ the report. Without lingering it only runs while a user session exists; see
 `benchmark` flags: `--clean` creates a throwaway project, measures it and
 removes it again. It cannot be combined with `PROJECT`.
 
+## Shell completions
+
+Generate or install CLI completions for `bash`, `zsh`, and `fish`:
+
+| Command | What it does |
+| --- | --- |
+| `hegn completions` | Show status (and offer to install when `$SHELL` is `bash`, `zsh`, or `fish` in a terminal). |
+| `hegn completions bash\|zsh\|fish` | Print the completion script to stdout. |
+| `hegn completions bash\|zsh\|fish --install` | Install the completion script to the user's shell completion directory. |
+| `hegn completions install [SHELL]` | Install completions for `SHELL` (or the shell detected from `$SHELL`). |
+| `hegn completions --install` | Install completions for the shell detected from `$SHELL`. |
+| `hegn completions status` | Show the detected shell and installation status. |
+
+`--install` is accepted by the bare form and by the `bash`, `zsh`, and `fish`
+script commands. It is not accepted by `install` or `status`.
+
+The generated scripts complete project names, VM names, snapshot names,
+harnesses and toolchain profiles dynamically by calling the hidden
+`hegn __complete` command, so values are never stale. Keep `hegn` on `PATH` for
+dynamic values; the static commands and flags still complete without it.
+
+Default user install paths (`$XDG_DATA_HOME`/`$XDG_CONFIG_HOME` are honored):
+
+- **bash:** `$BASH_COMPLETION_USER_DIR/completions/hegn`, else `$XDG_DATA_HOME/bash-completion/completions/hegn` (default `~/.local/share/bash-completion/completions/hegn`)
+- **zsh:** `$XDG_DATA_HOME/zsh/site-functions/_hegn` (default `~/.local/share/zsh/site-functions/_hegn`)
+- **fish:** `$XDG_CONFIG_HOME/fish/completions/hegn.fish` (default `~/.config/fish/completions/hegn.fish`)
+
 ## Other commands
 
 | Command | What it does |

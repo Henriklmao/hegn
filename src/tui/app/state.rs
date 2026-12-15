@@ -130,6 +130,7 @@ impl App {
             project_entry_index: HashMap::new(),
             project_alias_index: HashMap::new(),
             zoxide_cache: None,
+            pending_completions_prompt: None,
             last_click: None,
         };
         app.rebuild_project_entry_index();
@@ -970,6 +971,64 @@ impl App {
         self.pending_apply.contains(vm)
     }
 
+    /// Ask to install CLI completions on the first TUI launch in bash, zsh, or
+    /// fish (unless completions are already present or the user already answered).
+    pub fn prepare_completions_prompt(&mut self) {
+        self.prepare_completions_prompt_for(
+            crate::cli::completions::detect_shell(),
+            crate::cli::completions::is_installed,
+        );
+    }
+
+    pub(super) fn prepare_completions_prompt_for(
+        &mut self,
+        shell: Option<crate::cli::CompletionShell>,
+        is_installed: impl FnOnce(crate::cli::CompletionShell) -> bool,
+    ) {
+        if self.store.state().completions_prompted {
+            return;
+        }
+        let Some(shell) = shell else {
+            return;
+        };
+        if is_installed(shell) {
+            return;
+        }
+        if self.modal.is_none() {
+            self.open_completions_prompt(shell);
+        } else {
+            self.pending_completions_prompt = Some(shell);
+        }
+    }
+
+    pub(super) fn open_completions_prompt(&mut self, shell: crate::cli::CompletionShell) {
+        let target = crate::cli::completions::user_install_path(shell)
+            .map(|path| crate::shared::paths::contract_home(&path))
+            .unwrap_or_else(|_| format!("user {} completion directory", shell.as_str()));
+        self.modal = Some(Modal::Confirm(ConfirmPrompt {
+            title: "Shell completions".into(),
+            message: format!(
+                "Detected shell: {}\nInstall CLI completions to:\n  {target}\n\n\
+                 You can also run 'hegn completions' anytime.",
+                shell.as_str(),
+            ),
+            confirm_label: format!("Install {} completions", shell.as_str()),
+            action: ConfirmAction::InstallCompletions(shell),
+            scroll: 0,
+        }));
+    }
+
+    pub(super) fn flush_pending_completions_prompt(&mut self, effects: &[Effect]) {
+        if self.modal.is_none()
+            && !self.should_quit
+            && effects.is_empty()
+            && self.busy_jobs.is_empty()
+            && let Some(shell) = self.pending_completions_prompt.take()
+        {
+            self.open_completions_prompt(shell);
+        }
+    }
+
     /// Record the latest image download progress shown in the notification.
     pub fn set_download_progress(&mut self, progress: crate::vm::images::DownloadProgress) {
         self.download = Some(progress);
@@ -1156,6 +1215,14 @@ impl App {
             .is_some_and(|toast| toast.expired(Instant::now()))
         {
             self.toast = None;
+            changed = true;
+        }
+        if self.modal.is_none()
+            && !self.should_quit
+            && self.busy_jobs.is_empty()
+            && let Some(shell) = self.pending_completions_prompt.take()
+        {
+            self.open_completions_prompt(shell);
             changed = true;
         }
         changed
@@ -1897,5 +1964,50 @@ mod tests {
         assert!(app.download.is_none());
         assert!(app.wait_indicators().is_empty());
         assert!(!app.needs_animation_tick());
+    }
+
+    #[test]
+    fn completions_prompt_runs_once_for_supported_shells_and_defers_behind_doctor() {
+        let (_dir, mut app) = test_app();
+
+        // Unsupported shell: no prompt.
+        app.prepare_completions_prompt_for(None, |_| false);
+        assert!(app.modal.is_none());
+
+        // Already installed: no prompt.
+        app.prepare_completions_prompt_for(Some(crate::cli::CompletionShell::Zsh), |_| true);
+        assert!(app.modal.is_none());
+
+        // Doctor modal open on first start: defer prompt until it closes.
+        app.modal = Some(Modal::Help(HelpState::default()));
+        app.prepare_completions_prompt_for(Some(crate::cli::CompletionShell::Fish), |_| false);
+        assert!(matches!(app.modal, Some(Modal::Help(_))));
+        assert_eq!(
+            app.pending_completions_prompt,
+            Some(crate::cli::CompletionShell::Fish)
+        );
+
+        app.handle_key(key(KeyCode::Esc));
+        match &app.modal {
+            Some(Modal::Confirm(prompt)) => assert!(matches!(
+                prompt.action,
+                ConfirmAction::InstallCompletions(crate::cli::CompletionShell::Fish)
+            )),
+            other => panic!("expected completions confirm modal, got {other:?}"),
+        }
+
+        // Accepting persists completions_prompted and emits the install effect.
+        let effects = app.handle_key(key(KeyCode::Char('y')));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::InstallCompletions(
+                crate::cli::CompletionShell::Fish
+            )]
+        ));
+        assert!(app.store.state().completions_prompted);
+
+        // Subsequent startups do not prompt again.
+        app.prepare_completions_prompt_for(Some(crate::cli::CompletionShell::Fish), |_| false);
+        assert!(app.modal.is_none());
     }
 }
