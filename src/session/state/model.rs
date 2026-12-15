@@ -25,6 +25,10 @@ pub struct PersistedState {
     /// Projects removed from the picker while keeping their directory on disk.
     #[serde(default)]
     pub hidden_projects: Vec<PathBuf>,
+    /// Whether the TUI has already asked the user about installing shell
+    /// completions on first launch.
+    #[serde(default)]
+    pub completions_prompted: bool,
 }
 
 impl Default for PersistedState {
@@ -34,6 +38,7 @@ impl Default for PersistedState {
             recent: Vec::new(),
             last_project: None,
             hidden_projects: Vec::new(),
+            completions_prompted: false,
         }
     }
 }

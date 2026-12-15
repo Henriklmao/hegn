@@ -197,6 +197,16 @@ a VM start or attach fails.
 Setup may ask for root rights through `pkexec` (or `sudo` if `pkexec` is not
 installed). Optional findings are marked with `!` and never fail the report.
 
+### Shell completions (first start)
+
+On the first TUI launch in `bash`, `zsh`, or `fish` (when `$SHELL` matches one of
+them and completions are not installed yet), hegn asks once whether to install CLI
+completions for that shell (`y` installs, `n`/`Esc` skips). If the doctor opens
+first, the completions prompt appears once the doctor closes. You can install or
+print completions anytime later with `hegn completions`. The generated scripts
+complete project, VM, snapshot and harness names dynamically when `hegn` is on
+`PATH`.
+
 ### Security prompt
 
 Shown when a terminal command is flagged, or when a clone is rated as a warning.

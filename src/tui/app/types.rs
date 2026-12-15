@@ -270,6 +270,8 @@ pub enum Effect {
     },
     /// Clone and scan a repository in a background worker.
     CloneProject(crate::project::ClonePlan),
+    /// Install CLI shell completions into the user's shell directory.
+    InstallCompletions(crate::cli::CompletionShell),
     RefreshVms,
 }
 
@@ -991,6 +993,8 @@ pub enum ConfirmAction {
     SetupEnvironment,
     /// Restart a VM so a changed config or membership takes effect.
     ApplyVm(String),
+    /// Install CLI completions for the detected shell on first TUI launch.
+    InstallCompletions(crate::cli::CompletionShell),
 }
 
 #[derive(Debug, Clone)]
@@ -1559,6 +1563,9 @@ pub struct App {
     pub(super) project_alias_index: HashMap<PathBuf, usize>,
     /// Cached zoxide database: outer `None` means not queried yet.
     pub(super) zoxide_cache: Option<Option<Vec<PathBuf>>>,
+    /// First-launch shell completions prompt waiting for a startup modal (such
+    /// as the doctor) to close first.
+    pub(super) pending_completions_prompt: Option<crate::cli::CompletionShell>,
     pub(super) last_click: Option<(Instant, String)>,
 }
 
