@@ -12,7 +12,9 @@
 
 </div>
 
-<!-- Screenshots: add docs/assets/preview-dashboard.png and docs/assets/preview-session.png, then restore the centered <p align="center"> image block here. -->
+<p align="center">
+  <img src="docs/assets/preview-dashboard.png" alt="hegn TUI dashboard with projects, VMs, details and preview panes" width="49%"> <img src="docs/assets/preview-session.png" alt="hegn project screen with VM status, snapshots, health, git and the serial terminal" width="49%">
+</p>
 
 *hegn* (Norwegian/Danish for "fence") runs your coding agents inside hardware-isolated
 [Cloud Hypervisor](https://www.cloudhypervisor.org/) VMs. Projects are exported individually via
