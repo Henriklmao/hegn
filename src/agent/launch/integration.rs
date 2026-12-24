@@ -7,6 +7,8 @@
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::ValueEnum;
@@ -345,15 +347,117 @@ fn spawn_herdr_tab_with(program: &Path, command: &str, cwd: &Path, label: &str) 
         );
     }
     let (tab, root_pane) = parse_tab_ids(&String::from_utf8_lossy(&output.stdout))?;
+    if let Err(err) = dispatch_herdr_command(program, &root_pane, command) {
+        // Never leave a ready host shell in the project directory behind.
+        let _ = Command::new(program).args(["tab", "close", &tab]).output();
+        return Err(err);
+    }
+    Ok(())
+}
+
+static HERDR_MARKER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct HerdrMarkers {
+    dir: PathBuf,
+    ready: PathBuf,
+    started: PathBuf,
+}
+
+impl HerdrMarkers {
+    fn new() -> Result<Self> {
+        for _ in 0..64 {
+            let seq = HERDR_MARKER_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos());
+            let dir = std::env::temp_dir()
+                .join(format!("hegn-herdr-{}-{seq}-{nanos}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => {
+                    return Ok(Self {
+                        ready: dir.join("ready"),
+                        started: dir.join("started"),
+                        dir,
+                    });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => {
+                    return Err(err).with_context(|| {
+                        format!("failed to create herdr marker directory {}", dir.display())
+                    });
+                }
+            }
+        }
+        bail!("could not allocate a unique herdr marker directory");
+    }
+}
+
+impl Drop for HerdrMarkers {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn wait_for_marker(path: &Path, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if path.exists() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn run_herdr_pane(program: &Path, pane: &str, command: &str) -> Result<()> {
     let output = Command::new(program)
-        .args(["pane", "run", &root_pane, command])
+        .args(["pane", "run", pane, command])
         .output()
         .context("failed to run the launch command in herdr")?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        // Do not leave an empty tab behind when the command could not run.
-        let _ = Command::new(program).args(["tab", "close", &tab]).output();
         bail!("herdr pane run failed: {message}");
+    }
+    Ok(())
+}
+
+/// Queue the command only after the new tab's shell accepts input.
+///
+/// `herdr pane run` acknowledges admission even when the pane's shell is still
+/// starting and drops the keystrokes; that used to leave a plain host shell in
+/// the project directory. An idempotent marker probe waits until the shell
+/// actually executes input. The final `exec` replaces the shell so an exiting
+/// or failed attach closes the pane instead of falling back to a host shell.
+fn dispatch_herdr_command(program: &Path, pane: &str, command: &str) -> Result<()> {
+    let markers = HerdrMarkers::new()?;
+
+    let ready_quoted = shell_quote_cross_shell(&markers.ready.display().to_string());
+    let probe = format!("printf '' > {ready_quoted}");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        run_herdr_pane(program, pane, &probe)?;
+        if wait_for_marker(&markers.ready, Duration::from_millis(200)) {
+            break;
+        }
+        if Instant::now() >= deadline {
+            bail!("herdr pane '{pane}' did not accept the attach command in time");
+        }
+    }
+    let _ = std::fs::remove_file(&markers.ready);
+
+    let started_quoted = shell_quote_cross_shell(&markers.started.display().to_string());
+    let wrapped = format!("printf '' > {started_quoted}; exec {command}");
+    run_herdr_pane(program, pane, &wrapped)?;
+    if !wait_for_marker(&markers.started, Duration::from_secs(2)) {
+        bail!("herdr pane '{pane}' did not execute the attach command");
     }
     Ok(())
 }
@@ -580,6 +684,60 @@ mod tests {
             .to_string();
         assert!(err.contains("root pane"), "{err}");
         assert!(err.contains("response"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_command_waits_for_the_new_shell_and_never_returns_to_it() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let count = dir.path().join("count");
+        let target = dir.path().join("attached");
+        let program = dir.path().join("herdr");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n\
+                 'tab create') echo '{{\"result\":{{\"tab\":\"t1\",\"root_pane\":\"p1\"}}}}' ;;\n\
+                 'pane run')\n\
+                   n=$(cat '{}' 2>/dev/null || echo 0)\n\
+                   n=$((n + 1)); echo \"$n\" > '{}'\n\
+                   if [ \"$n\" -gt 1 ]; then /bin/sh -c \"$4\"; fi ;;\n\
+                 'tab close') : ;;\n\
+                 esac\nexit 0\n",
+                log.display(),
+                count.display(),
+                count.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        spawn_herdr_tab_with(
+            &program,
+            &format!("touch '{}'", target.display()),
+            Path::new("/tmp"),
+            "hegn-demo",
+        )
+        .unwrap();
+
+        assert!(target.exists(), "the attach command must eventually run");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            calls
+                .lines()
+                .filter(|line| line.starts_with("pane run"))
+                .count()
+                >= 3,
+            "expected dropped probe + accepted probe + wrapped command: {calls}"
+        );
+        assert!(
+            calls.contains("; exec touch '"),
+            "the command must replace the pane shell, not return to it: {calls}"
+        );
+        assert!(!calls.contains("tab close"), "{calls}");
     }
 
     #[cfg(unix)]

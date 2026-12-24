@@ -415,10 +415,8 @@ runcmd:
   - chown root:root {authorized_keys_path} && chmod 0600 {authorized_keys_path}
   - set -e; rm -f /etc/ssh/ssh_host_*; ssh-keygen -A; sshd -t; systemctl enable ssh; systemctl restart ssh
   - systemctl daemon-reload || true
-  - systemctl enable serial-getty@ttyS0.service || true
-  - systemctl restart serial-getty@ttyS0.service || true
-  - systemctl enable serial-getty@ttyAMA0.service || true
-  - systemctl restart serial-getty@ttyAMA0.service || true
+  - if [ -e /dev/ttyS0 ]; then systemctl enable serial-getty@ttyS0.service || true; systemctl restart serial-getty@ttyS0.service || true; else systemctl disable serial-getty@ttyS0.service || true; fi
+  - if [ -e /dev/ttyAMA0 ]; then systemctl enable serial-getty@ttyAMA0.service || true; systemctl restart serial-getty@ttyAMA0.service || true; else systemctl disable serial-getty@ttyAMA0.service || true; fi
   - systemctl enable hegn-mounts.service || true
   - /usr/local/sbin/hegn-mounts
   - systemctl enable --now hegn-provision.service || true
@@ -717,10 +715,10 @@ mod tests {
 
     #[test]
     fn meta_data_is_a_single_instance_block() {
-        let meta = meta_data("hegn-demo-v15-0123456789ab", "demo");
+        let meta = meta_data("hegn-demo-v16-0123456789ab", "demo");
         assert_eq!(
             meta,
-            "instance-id: hegn-demo-v15-0123456789ab\nlocal-hostname: demo\n"
+            "instance-id: hegn-demo-v16-0123456789ab\nlocal-hostname: demo\n"
         );
         assert_eq!(meta.lines().count(), 2);
     }
@@ -1548,6 +1546,27 @@ mod tests {
             "{data}"
         );
         assert!(!data.contains("sshd -t || true"), "{data}");
+    }
+
+    #[test]
+    fn serial_getty_is_only_enabled_for_an_existing_console_device() {
+        let data = user_data(
+            &mounts(),
+            "/projects/parser",
+            &plan(),
+            None,
+            None,
+            false,
+            &identity(),
+        );
+        for device in ["ttyS0", "ttyAMA0"] {
+            assert!(
+                data.contains(&format!(
+                    "  - if [ -e /dev/{device} ]; then systemctl enable serial-getty@{device}.service || true; systemctl restart serial-getty@{device}.service || true; else systemctl disable serial-getty@{device}.service || true; fi\n"
+                )),
+                "missing conditional serial getty setup for {device}: {data}"
+            );
+        }
     }
 
     #[test]

@@ -316,6 +316,10 @@ impl VmManager {
     /// cache the image host key and then fail once cloud-init rotates it. The
     /// host-key cache is cleared before every probe and once more at the end,
     /// so the next attach accepts the host key that is current at that time.
+    ///
+    /// The boot path masks the non-native serial getty on the kernel command
+    /// line, so `/dev/ttyAMA0` on x86 (or `/dev/ttyS0` on aarch64) no longer
+    /// stalls `multi-user.target` and `cloud-final` for 90 seconds.
     fn wait_for_guest_ssh(&self, report: &VmReport) -> Result<()> {
         self.wait_for_ssh(report, true)
     }
