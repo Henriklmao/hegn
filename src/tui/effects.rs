@@ -574,6 +574,16 @@ pub(super) fn handle_effects(
                 };
                 if multiplexed {
                     // The TUI keeps running; the tab/window owns the session.
+                    // Validate the recorded SSH endpoint again right before
+                    // opening a pane, so a VM that stopped meanwhile cannot
+                    // leave a host shell in the project directory.
+                    if let Err(err) = prepare_ssh_session(&app.config, &vm, project.as_deref()) {
+                        let message = format!("attach to {vm} failed: {err:#}");
+                        app.vm.note = None;
+                        app.toast(message.clone(), ToastLevel::Error);
+                        app.show_error("Attach failed", message);
+                        continue;
+                    }
                     match super::launch::attach_multiplexed(app, &vm, project.as_deref()) {
                         Ok(message) => app.toast(message, ToastLevel::Info),
                         Err(err) => {

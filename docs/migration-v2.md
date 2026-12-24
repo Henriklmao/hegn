@@ -18,7 +18,7 @@ sessions over a control TAP**. There is no automatic migration from v1 instances
    Creates control TAPs (`hegnc0`–`hegnc15`) + control nftables rules (required even for
    `network = "off"`).
 3. **Refresh running/stopped VMs:** `hegn vm apply <vm>` (or `hegn vm start <vm>`) regenerates the
-   cloud-init seed (v15), configures `sshd`, rotates host keys, and authorizes the per-VM key.
+   cloud-init seed (v16), configures `sshd`, rotates host keys, and authorizes the per-VM key.
 4. **Snapshots & old sessions:** Pre-v3 snapshots (`hegn-snapshot-boot-v3`) are skipped on boot and
    refused on manual restore; take a fresh snapshot after `vm apply`. Use
    `hegn attach --vm <vm> --serial` if an already-running VM predates `guest_ip`/`ssh_user`.

@@ -33,11 +33,15 @@ pub(super) const RELAY_START_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(target_arch = "x86_64")]
 const SERIAL_CONSOLE: &str = "ttyS0";
+#[cfg(target_arch = "x86_64")]
+const MASKED_SERIAL_GETTY: &str = "systemd.mask=serial-getty@ttyAMA0.service";
 #[cfg(target_arch = "aarch64")]
 const SERIAL_CONSOLE: &str = "ttyAMA0";
+#[cfg(target_arch = "aarch64")]
+const MASKED_SERIAL_GETTY: &str = "systemd.mask=serial-getty@ttyS0.service";
 
 pub(super) fn boot_args(root_device: &str) -> String {
-    format!("console={SERIAL_CONSOLE} reboot=k panic=1 root={root_device} rw")
+    format!("console={SERIAL_CONSOLE} reboot=k panic=1 root={root_device} rw {MASKED_SERIAL_GETTY}")
 }
 
 pub(super) fn virtiofs_config_at(
@@ -554,7 +558,7 @@ mod tests {
             "data rule comes before control: {args:?}"
         );
         // The host TAP addresses are owned by `hegn network setup`, not the VMM.
-        for forbidden in ["ip=10.213.0.", "ip=10.214.0.", "mask="] {
+        for forbidden in ["ip=10.213.0.", "ip=10.214.0.", ",mask="] {
             assert!(!joined.contains(forbidden), "{forbidden} in {joined}");
         }
     }
@@ -688,6 +692,21 @@ mod tests {
         let args = boot_args("/dev/vda1");
         assert!(args.contains(SERIAL_CONSOLE), "{args}");
         assert!(args.contains("root=/dev/vda1 rw"), "{args}");
+    }
+
+    #[test]
+    fn boot_args_mask_the_serial_getty_for_the_other_architecture() {
+        let args = boot_args("/dev/vda1");
+        assert!(
+            args.contains(MASKED_SERIAL_GETTY),
+            "missing serial getty mask: {args}"
+        );
+        assert!(
+            !args.contains(&format!(
+                "systemd.mask=serial-getty@{SERIAL_CONSOLE}.service"
+            )),
+            "the active serial console must stay enabled: {args}"
+        );
     }
 
     #[test]
@@ -912,7 +931,7 @@ mod tests {
             joined.contains("--landlock-rules path=/sys/devices/virtual/net/hegnc15,access=r"),
             "{joined}"
         );
-        for forbidden in ["ip=", "mask=", "gateway=", "dns="] {
+        for forbidden in ["ip=", ",mask=", "gateway=", "dns="] {
             assert!(!joined.contains(forbidden), "{forbidden} in {joined}");
         }
     }

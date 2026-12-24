@@ -878,7 +878,7 @@ the history stays readable.
   guarantee.
 - **Consequence:** the host needs `ssh` and `ssh-keygen`. Each VM has its own key
   and `known_hosts`. Existing VMs need `hegn vm apply` before SSH attach, and
-  snapshots from before seed version 15 or the v3 domain cold boot. SSH bypasses
+  snapshots from before seed version 16 or the v3 domain cold boot. SSH bypasses
   `tirith-core`, exactly like serial input.
 
 ---

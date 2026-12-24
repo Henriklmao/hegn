@@ -30,8 +30,10 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// authorized key, host-key rotation and the guest identity files. The
 /// previous version dropped the `/workspace` symlink and changed the
 /// login-shell fallback. Version 15 owns a marked block in `/etc/fstab`,
-/// unmounts stale members and fails loudly on mount errors.
-pub const SEED_VERSION: u32 = 15;
+/// unmounts stale members and fails loudly on mount errors. Version 16 only
+/// enables the serial getty for a console device that actually exists, so a
+/// missing `/dev/ttyAMA0` on x86 no longer stalls boot for 90 seconds.
+pub const SEED_VERSION: u32 = 16;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -1348,8 +1350,8 @@ mod tests {
     }
 
     #[test]
-    fn seed_version_is_fifteen_and_binds_the_instance_id() {
-        assert_eq!(SEED_VERSION, 15);
+    fn seed_version_is_sixteen_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 16);
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
         let id = instance_id(
             &mounts(),
@@ -1361,7 +1363,7 @@ mod tests {
             false,
             &identity(),
         );
-        assert!(id.starts_with("hegn-demo-v15-"), "{id}");
+        assert!(id.starts_with("hegn-demo-v16-"), "{id}");
     }
 
     #[test]

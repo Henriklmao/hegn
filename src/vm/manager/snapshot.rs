@@ -1452,7 +1452,7 @@ mod tests {
             "rootfs /vms/rust/old-rootfs.qcow2 ->",
             "rootfs format raw -> qcow2",
             "network index 9 -> none",
-            "seed version 11 -> 15",
+            "seed version 11 -> 16",
             "network mode off -> guarded",
             "ssh user someone -> ",
             &format!("ssh public key {} -> ", "0".repeat(64)),
