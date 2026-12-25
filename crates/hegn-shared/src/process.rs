@@ -103,7 +103,19 @@ mod tests {
             return;
         }
         fs::copy(source, &impostor).unwrap();
-        let mut child = Command::new(&impostor).arg("5").spawn().unwrap();
+        let mut child = {
+            let mut attempt = 0;
+            loop {
+                match Command::new(&impostor).arg("5").spawn() {
+                    Ok(child) => break child,
+                    Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt < 10 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5 * attempt));
+                    }
+                    Err(err) => panic!("failed to spawn impostor: {err}"),
+                }
+            }
+        };
         assert!(!executable_matches(child.id(), &expected));
         let _ = child.kill();
         let _ = child.wait();
