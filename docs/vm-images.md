@@ -22,7 +22,7 @@ All four accept `--json`.
 
 ## Pinned images
 
-Pins live in `src/vm/images/assets.rs`, one set per architecture.
+Pins live in `crates/hegn-config/src/pins.rs`, one set per architecture.
 
 | | x86_64 | aarch64 |
 | --- | --- | --- |
@@ -80,8 +80,8 @@ The `vm-images` GitHub Actions workflow
 (`.github/workflows/vm-images.yml`) runs every Monday at 04:17 UTC and on manual
 dispatch. It runs `scripts/update_vm_images.py` for both architectures and, if
 the pins changed, opens or updates the pull request `chore/vm-images`. The
-pull request changes only `src/vm/images/assets.rs`. Review it before merging;
-the new pins apply to users in the next release.
+pull request changes only `crates/hegn-config/src/pins.rs`. Review it before
+merging; the new pins apply to users in the next release.
 
 ## Guest login
 

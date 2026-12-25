@@ -54,6 +54,14 @@ paru -S hegn-bin   # pre-built x86_64 binary (or `hegn` to build from source)
 Other distributions: use a [GitHub release binary / AppImage](https://github.com/Henriklmao/hegn/releases)
 or build from source with Rust 1.89+. Full details in [Installation](docs/installation.md).
 
+```bash
+cargo build --release --workspace --locked
+```
+
+Building from source on Linux GNU also needs `sccache` and `mold` (configured in
+`.cargo/config.toml`): Arch `pacman -S sccache mold`, Debian/Ubuntu
+`apt install sccache mold`. The binary is `target/release/hegn`.
+
 ### 2. Launch the TUI
 
 ```bash
@@ -81,6 +89,8 @@ hegn project create my-app --vm dev
 hegn open my-app              # boot if needed, wait for SSH, attach
 hegn launch my-app            # start the configured agent
 ```
+
+From a source checkout, run `cargo run -p hegn -- <args>` instead of `hegn`.
 
 </details>
 
@@ -158,6 +168,8 @@ Full screen-by-screen reference: [TUI guide](docs/tui.md).
 - Linux with KVM (`/dev/kvm`) and Landlock (kernel 6.2+)
 - `cloud-hypervisor` and `virtiofsd`
 - OpenSSH client (`ssh`, `ssh-keygen`) and `git`
+- Building from source: Rust 1.89+ (CI pins 1.99.1) plus `sccache` and `mold`
+  on Linux GNU
 
 Run `hegn doctor` (or press `!` in the TUI) to verify everything at once.
 
@@ -174,10 +186,14 @@ hegn is actively developed (`0.1.0`) and **open to contributions** of all kinds:
 Before opening a pull request, read [`AGENTS.md`](AGENTS.md) and run the full check suite locally:
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace --locked
 ```
+
+For fast iteration, check individual crates such as `cargo check -p hegn-tui-ui`
+(aliases: `cargo check-tui-ui`, `check-tui-app`, `check-vm`, `check-cli`).
 
 > Expect breaking changes to the config format until `1.0.0`.
 

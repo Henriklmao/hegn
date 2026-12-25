@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Refresh the pinned upstream Cloud Hypervisor VM images in
-src/vm/images/assets.rs.
+crates/hegn-config/src/pins.rs.
 
 hegn does not build its own guest image. This script discovers the newest
 official Cloud Hypervisor Linux kernel release and the newest official Cloud
@@ -218,8 +218,8 @@ def update_block(text: str, arch: str, candidate: Candidate, kind: str) -> str:
 
     if candidate.format and kind == "rootfs":
         pattern = (
-            rf"(pub const {prefix}_FORMAT: crate::config::RootfsFormat = "
-            r"crate::config::RootfsFormat::)(\w+);"
+            rf"(pub const {prefix}_FORMAT: crate::RootfsFormat = "
+            r"crate::RootfsFormat::)(\w+);"
         )
         block, count = re.subn(pattern, lambda m: f"{m.group(1)}{candidate.format};", block)
         if count != 1:
@@ -232,7 +232,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--arch", choices=["x86_64", "aarch64"], required=True)
     parser.add_argument(
-        "--file", type=Path, default=Path("src/vm/images/assets.rs")
+        "--file", type=Path, default=Path("crates/hegn-config/src/pins.rs")
     )
     parser.add_argument("--check", action="store_true", help="fail if an update is needed")
     args = parser.parse_args()

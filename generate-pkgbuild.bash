@@ -28,7 +28,7 @@ optdepends=(
   'lazygit: open git with the g shortcut'
 )
 conflicts=('hegn-bin' 'hegn-git')
-makedepends=('git' 'rust')
+makedepends=('git' 'rust' 'sccache' 'mold')
 source=("\$pkgname::git+${url}.git#tag=${tag}")
 sha256sums=('SKIP')
 

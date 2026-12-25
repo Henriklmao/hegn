@@ -1,0 +1,27 @@
+[package]
+name = "hegn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description.workspace = true
+publish = false
+
+[dependencies]
+hegn-agent = { workspace = true }
+hegn-cli = { workspace = true }
+hegn-cloud-init = { workspace = true }
+hegn-completions = { workspace = true }
+hegn-config = { workspace = true }
+hegn-diagnostics = { workspace = true }
+hegn-images = { workspace = true }
+hegn-network = { workspace = true }
+hegn-project = { workspace = true }
+hegn-security = { workspace = true }
+hegn-session = { workspace = true }
+hegn-shared = { workspace = true }
+hegn-tui = { workspace = true }
+hegn-tui-app = { workspace = true }
+hegn-tui-ui = { workspace = true }
+hegn-vm = { workspace = true }
+clap = { workspace = true }

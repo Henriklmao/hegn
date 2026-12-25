@@ -39,7 +39,7 @@ optdepends=(
 )
 provides=('hegn')
 conflicts=('hegn' 'hegn-bin')
-makedepends=('cargo' 'rust' 'git')
+makedepends=('cargo' 'rust' 'git' 'sccache' 'mold')
 install=hegn.install
 # aws-lc-sys (pulled in by rustls/reqwest) does not link with makepkg's
 # GCC LTO flags; the Rust release profile already uses thin LTO.
