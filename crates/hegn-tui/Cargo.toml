@@ -1,0 +1,29 @@
+[package]
+name = "hegn-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hegn-agent = { workspace = true }
+hegn-completions = { workspace = true }
+hegn-config = { workspace = true }
+hegn-diagnostics = { workspace = true }
+hegn-images = { workspace = true }
+hegn-network = { workspace = true }
+hegn-project = { workspace = true }
+hegn-session = { workspace = true }
+hegn-shared = { workspace = true }
+hegn-tui-app = { workspace = true }
+hegn-tui-ui = { workspace = true }
+hegn-vm = { workspace = true }
+anyhow = { workspace = true }
+crossterm = { workspace = true }
+ratatui = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+chrono = { workspace = true }

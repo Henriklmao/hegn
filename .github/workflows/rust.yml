@@ -13,6 +13,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  SCCACHE_GHA_ENABLED: "true"
 
 jobs:
   build:
@@ -28,17 +30,25 @@ jobs:
         toolchain: "1.99.1"
         components: clippy, rustfmt
 
+    - name: Install mold
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y mold
+
+    - name: Setup sccache
+      uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
+
     - name: Cache cargo
       uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
 
     - name: Run checks and tests
       run: |
-        cargo fmt --check
-        cargo clippy --all-targets -- -D warnings
-        cargo test --verbose
+        cargo fmt --all --check
+        cargo clippy --workspace --all-targets -- -D warnings
+        cargo test --workspace --verbose
 
     - name: Build release binary
-      run: cargo build --release --verbose
+      run: cargo build --release --workspace --locked
 
     - name: Set build name
       id: build
