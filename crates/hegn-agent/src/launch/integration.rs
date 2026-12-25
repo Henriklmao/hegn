@@ -253,6 +253,25 @@ fn parse_tab_ids(stdout: &str) -> Result<(String, String)> {
     Ok((tab, root_pane))
 }
 
+/// Run a command, retrying briefly while the executable is held open for
+/// writing (`ETXTBSY`).
+///
+/// A concurrent `fork` can inherit a write descriptor to a freshly written
+/// executable; retrying avoids a spurious "Text file busy" failure.
+fn command_output_retrying_busy(command: &mut Command) -> std::io::Result<std::process::Output> {
+    const ATTEMPTS: usize = 10;
+    let mut attempt = 0;
+    loop {
+        match command.output() {
+            Err(err) if err.raw_os_error() == Some(libc::ETXTBSY) && attempt + 1 < ATTEMPTS => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(5 * attempt as u64));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Create a herdr tab and run the attach command in its root pane.
 pub fn spawn_herdr_tab(command: &str, cwd: &Path, label: &str) -> Result<()> {
     spawn_herdr_tab_with(Path::new("herdr"), command, cwd, label)
@@ -260,16 +279,15 @@ pub fn spawn_herdr_tab(command: &str, cwd: &Path, label: &str) -> Result<()> {
 
 /// Whether the `herdr` binary can be executed.
 pub fn herdr_available() -> bool {
-    Command::new("herdr")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
+    let mut command = Command::new("herdr");
+    command.arg("--version");
+    command_output_retrying_busy(&mut command).is_ok_and(|output| output.status.success())
 }
 
 fn spawn_herdr_tab_with(program: &Path, command: &str, cwd: &Path, label: &str) -> Result<()> {
-    let output = Command::new(program)
-        .args(herdr_tab_args(cwd, label))
-        .output()
+    let mut create = Command::new(program);
+    create.args(herdr_tab_args(cwd, label));
+    let output = command_output_retrying_busy(&mut create)
         .context("failed to run herdr; is it installed?")?;
     if !output.status.success() {
         bail!(
@@ -280,7 +298,9 @@ fn spawn_herdr_tab_with(program: &Path, command: &str, cwd: &Path, label: &str) 
     let (tab, root_pane) = parse_tab_ids(&String::from_utf8_lossy(&output.stdout))?;
     if let Err(err) = dispatch_herdr_command(program, &root_pane, command) {
         // Never leave a ready host shell in the project directory behind.
-        let _ = Command::new(program).args(["tab", "close", &tab]).output();
+        let mut close = Command::new(program);
+        close.args(["tab", "close", &tab]);
+        let _ = command_output_retrying_busy(&mut close);
         return Err(err);
     }
     Ok(())
@@ -349,9 +369,9 @@ fn wait_for_marker(path: &Path, timeout: Duration) -> bool {
 }
 
 fn run_herdr_pane(program: &Path, pane: &str, command: &str) -> Result<()> {
-    let output = Command::new(program)
-        .args(["pane", "run", pane, command])
-        .output()
+    let mut run = Command::new(program);
+    run.args(["pane", "run", pane, command]);
+    let output = command_output_retrying_busy(&mut run)
         .context("failed to run the launch command in herdr")?;
     if !output.status.success() {
         let message = String::from_utf8_lossy(&output.stderr).trim().to_string();
