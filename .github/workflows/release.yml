@@ -13,6 +13,9 @@ concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  SCCACHE_GHA_ENABLED: "true"
+
 jobs:
   build-and-release:
     runs-on: ubuntu-latest
@@ -29,7 +32,10 @@ jobs:
       - name: Install Dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y file wget libfuse2 musl-tools
+          sudo apt-get install -y file wget libfuse2 musl-tools mold
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
 
       - name: Install appimagetool
         run: |
@@ -41,7 +47,7 @@ jobs:
         run: cargo install cargo-appimage --version 2.4.0
 
       - name: Build Rust Project (MUSL)
-        run: cargo build --release --target x86_64-unknown-linux-musl
+        run: cargo build --release --workspace --locked --target x86_64-unknown-linux-musl
 
       - name: Prepare Binary for AppImage
         run: |

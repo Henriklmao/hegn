@@ -52,7 +52,8 @@ The AUR packages depend on `virtiofsd` and `cloud-hypervisor`. Review the
 PKGBUILD before installing. Accept the dependency prompt. Do not use
 `makepkg -d`.
 
-**Other glibc distributions:** build from source (Rust 1.89 or newer):
+**Other glibc distributions:** build from source (Rust 1.89 or newer, plus
+`sccache` and `mold` on Linux GNU):
 
 ```bash
 git clone https://github.com/Henriklmao/hegn

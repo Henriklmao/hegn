@@ -1289,25 +1289,314 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 name = "hegn"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "hegn-agent",
+ "hegn-cli",
+ "hegn-cloud-init",
+ "hegn-completions",
+ "hegn-config",
+ "hegn-diagnostics",
+ "hegn-images",
+ "hegn-network",
+ "hegn-project",
+ "hegn-security",
+ "hegn-session",
+ "hegn-shared",
+ "hegn-tui",
+ "hegn-tui-app",
+ "hegn-tui-ui",
+ "hegn-vm",
+]
+
+[[package]]
+name = "hegn-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+ "hegn-config",
+ "hegn-session",
+ "hegn-shared",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "hegn-cli"
+version = "0.1.0"
+dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "crossterm",
- "dirs",
+ "hegn-agent",
+ "hegn-completions",
+ "hegn-config",
+ "hegn-diagnostics",
+ "hegn-images",
+ "hegn-network",
+ "hegn-project",
+ "hegn-security",
+ "hegn-session",
+ "hegn-shared",
+ "hegn-tui",
+ "hegn-vm",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "hegn-cloud-init"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
  "fatfs",
+ "hegn-agent",
+ "hegn-config",
+ "hegn-network",
+ "hegn-shared",
  "hex",
  "libc",
- "ratatui",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "hegn-completions"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dirs",
+ "libc",
+ "serde",
+ "tempfile",
+]
+
+[[package]]
+name = "hegn-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "dirs",
+ "hegn-shared",
+ "libc",
+ "serde",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "hegn-diagnostics"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs",
+ "hegn-agent",
+ "hegn-config",
+ "hegn-images",
+ "hegn-network",
+ "hegn-project",
+ "hegn-session",
+ "hegn-shared",
+ "hegn-vm",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "hegn-images"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "hegn-config",
+ "hegn-shared",
+ "hex",
+ "libc",
  "reqwest 0.13.5",
+ "serde",
+ "sha2 0.11.3",
+ "tempfile",
+]
+
+[[package]]
+name = "hegn-network"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hegn-config",
+ "hegn-shared",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "hegn-project"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "dirs",
+ "hegn-config",
+ "hegn-security",
+ "hegn-shared",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
+name = "hegn-security"
+version = "0.1.0"
+dependencies = [
+ "hegn-config",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tirith-core",
+]
+
+[[package]]
+name = "hegn-session"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crossterm",
+ "hegn-config",
+ "hegn-project",
+ "hegn-shared",
+ "hex",
+ "libc",
  "serde",
  "serde_json",
  "sha2 0.11.3",
  "tempfile",
  "thiserror 2.0.21",
- "tirith-core",
- "tokio",
- "toml 1.2.3+spec-1.1.0",
  "unicode-width",
+]
+
+[[package]]
+name = "hegn-shared"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
+name = "hegn-tui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crossterm",
+ "hegn-agent",
+ "hegn-completions",
+ "hegn-config",
+ "hegn-diagnostics",
+ "hegn-images",
+ "hegn-network",
+ "hegn-project",
+ "hegn-session",
+ "hegn-shared",
+ "hegn-tui-app",
+ "hegn-tui-ui",
+ "hegn-vm",
+ "ratatui",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "hegn-tui-app"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crossterm",
+ "dirs",
+ "hegn-agent",
+ "hegn-completions",
+ "hegn-config",
+ "hegn-diagnostics",
+ "hegn-images",
+ "hegn-project",
+ "hegn-security",
+ "hegn-session",
+ "hegn-shared",
+ "hegn-vm",
+ "ratatui",
+ "tempfile",
+]
+
+[[package]]
+name = "hegn-tui-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crossterm",
+ "hegn-agent",
+ "hegn-config",
+ "hegn-diagnostics",
+ "hegn-images",
+ "hegn-project",
+ "hegn-security",
+ "hegn-session",
+ "hegn-shared",
+ "hegn-tui-app",
+ "hegn-vm",
+ "ratatui",
+ "tempfile",
+ "unicode-width",
+]
+
+[[package]]
+name = "hegn-vm"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "crossterm",
+ "dirs",
+ "hegn-agent",
+ "hegn-cloud-init",
+ "hegn-config",
+ "hegn-images",
+ "hegn-network",
+ "hegn-project",
+ "hegn-security",
+ "hegn-session",
+ "hegn-shared",
+ "hex",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]
