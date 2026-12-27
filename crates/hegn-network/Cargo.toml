@@ -1,0 +1,19 @@
+[package]
+name = "hegn-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hegn-config = { workspace = true }
+hegn-shared = { workspace = true }
+anyhow = { workspace = true }
+chrono = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

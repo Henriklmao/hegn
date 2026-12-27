@@ -29,10 +29,11 @@ mkdir -p "$workdir/target"
 export CARGO_TARGET_DIR="$workdir/target"
 export RUSTFLAGS="${RUSTFLAGS:-} -C instrument-coverage"
 export LLVM_PROFILE_FILE="$workdir/hegn-%p-%m.profraw"
+export SCCACHE_DISABLE=1
 
 echo "coverage: building instrumented library tests" >&2
 set +e
-cargo test --lib --no-run --message-format=json \
+cargo test --workspace --lib --no-run --message-format=json \
   >"$workdir/cargo.json" 2>"$workdir/build.log"
 cargo_status=$?
 set -e
@@ -42,7 +43,7 @@ if (( cargo_status != 0 )); then
   exit "$cargo_status"
 fi
 
-binary="$(
+mapfile -t binaries < <(
   python3 -c '
 import json, sys
 for line in sys.stdin:
@@ -56,20 +57,24 @@ for line in sys.stdin:
         and message.get("profile", {}).get("test")
     ):
         print(message["executable"])
-        break
 ' <"$workdir/cargo.json"
-)"
-if [[ -z "$binary" ]]; then
-  echo "coverage: could not locate the instrumented test binary" >&2
+)
+if (( ${#binaries[@]} == 0 )); then
+  echo "coverage: could not locate any instrumented test binaries" >&2
   sed -n '1,120p' "$workdir/build.log" >&2
   exit 1
 fi
 
-echo "coverage: running tests" >&2
-"$binary" --test-threads=1 >"$workdir/test.log" 2>&1 || {
-  cat "$workdir/test.log" >&2
-  exit 1
-}
+echo "coverage: running ${#binaries[@]} test binary(ies)" >&2
+for i in "${!binaries[@]}"; do
+  binary="${binaries[$i]}"
+  log="$workdir/test-$i.log"
+  if ! "$binary" --test-threads=1 >"$log" 2>&1; then
+    echo "coverage: tests failed in $binary" >&2
+    cat "$log" >&2
+    exit 1
+  fi
+done
 
 shopt -s nullglob
 profiles=("$workdir"/*.profraw)
@@ -81,14 +86,19 @@ fi
 echo "coverage: merging ${#profiles[@]} profile file(s)" >&2
 "$LLVM_PROFDATA" merge -sparse "${profiles[@]}" -o "$workdir/hegn.profdata"
 
+object_args=()
+for binary in "${binaries[@]}"; do
+  object_args+=(--object "$binary")
+done
+
 echo "coverage: report" >&2
-"$LLVM_COV" report "$binary" \
+"$LLVM_COV" report "${object_args[@]}" \
   -instr-profile="$workdir/hegn.profdata" \
   --ignore-filename-regex='(^|/)(vendor|target|\.cargo)/' \
   --summary-only
 
 echo
 echo "Per-file coverage (hegn sources):" >&2
-"$LLVM_COV" report "$binary" \
+"$LLVM_COV" report "${object_args[@]}" \
   -instr-profile="$workdir/hegn.profdata" \
   --ignore-filename-regex='(^|/)(vendor|target|\.cargo)/'

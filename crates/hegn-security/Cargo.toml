@@ -1,0 +1,16 @@
+[package]
+name = "hegn-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hegn-config = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tirith-core = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

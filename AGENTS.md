@@ -4,17 +4,36 @@ Working agreement for agents and contributors in this repository.
 
 ## Required workflow
 
-1. **Always run `cargo fmt`** after making changes, before committing. Do not
-   hand-format Rust code.
+1. **Always run `cargo fmt --all`** after making changes, before committing. Do
+   not hand-format Rust code.
 2. **Always run the open-code-review delegate check after every commit.** Use
    the `open-code-review-delegate` skill (invoked as
    `@open-code-review-delegate`) to review the commit you just created.
+
+### Build prerequisites
+
+The repository is a Cargo virtual workspace (17 crates under `crates/`).
+`.cargo/config.toml` sets `rustc-wrapper = "sccache"` and links Linux GNU
+targets with `mold`, so every Cargo build/check/test command in this shell
+requires both tools on `PATH`:
+
+```bash
+# Arch Linux
+pacman -S sccache mold
+
+# Debian / Ubuntu
+apt install sccache mold
+```
+
+CI installs both as well. Coverage instrumentation must bypass sccache by
+running with `SCCACHE_DISABLE=1` so instrumented builds never enter the shared
+cache.
 
 ### After each commit
 
 ```bash
 # 1. Format (again, in case anything was generated)
-cargo fmt
+cargo fmt --all
 
 # 2. Commit
 git add -A
@@ -37,46 +56,53 @@ step.
 ## Before pushing
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --workspace --locked
 ```
 
 CI pins Rust `1.99.1` and treats clippy warnings as errors, so a clean local run
-is the minimum bar.
+is the minimum bar. The release binary is still `target/release/hegn`.
+
+Useful Cargo aliases from `.cargo/config.toml`:
+
+- `cargo check-all` — `cargo check --workspace --all-targets`
+- `cargo test-all` — `cargo test --workspace`
+- `cargo clippy-all` — `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo check-tui-ui` / `check-tui-app` / `check-vm` / `check-cli` — targeted
+  `cargo check -p hegn-tui-ui`, `-p hegn-tui-app`, `-p hegn-vm`,
+  `-p hegn-cli`
+
+For fast iteration, prefer targeted checks (`cargo check -p hegn-tui-ui`,
+`cargo check -p hegn-tui-app`, `cargo check -p hegn-vm`, `cargo check -p hegn-cli`,
+or the aliases above) over a full workspace check. Changes to core crates such as
+`hegn-config` and `hegn-shared` still rebuild most downstream crates. Run the
+binary from the workspace with `cargo run -p hegn -- <args>` (for example
+`cargo run -p hegn -- --help`).
 
 ## Project layout
 
-- `src/lib.rs` — module tree and domain re-exports; the crate is a library with
-  a thin `main.rs`.
-- `src/shared/` — dependency-free fs, process, path, text and numeric helpers.
-- `src/cli/` — every TUI action needs a non-interactive CLI counterpart.
-- `src/config/` — config schema; unknown keys are rejected, so update the
-  struct *and* `docs/configuration.md` when adding options. `form/` is the TUI
-  settings editor.
-- `src/security/` — `tirith-core` integration plus hegn-specific guardrails.
-- `src/network/` — guarded TAP pool, nftables rules and privileged setup.
-- `src/vm/hypervisor/` / `src/vm/instance/` / `src/vm/virtiofs/` — VM lifecycle.
-- `src/session/relay/` / `src/session/console/` — detached serial relay and
-  attach transport.
-- `src/vm/cloud_init/` — NoCloud seed for the official cloud images.
-- `src/vm/instance_config/` — per-instance `hegn.toml`, cloning and rootfs copies.
-- `src/session/snapshot/` / `src/session/state/` — persisted metadata under XDG
-  dirs.
-- `src/vm/images/` / `src/diagnostics/doctor/` — pinned upstream VM assets and
-  shared prerequisite checks.
-- `src/agent/launch/` — named agent commands and embedded/external/tmux/herdr
-  launch integrations.
-- `src/agent/profile/` — per-harness profiles, skill sync and guest payloads.
-- `src/agent/provision/` — first-boot harness preset installers.
-- `src/vm/rootfs/` — sparse per-instance disk growth (raw and qcow2).
-- `src/diagnostics/benchmark/` — `hegn benchmark`: measured host cost and disk
-  usage.
-- `src/session/logs/` / `src/session/terminal/` / `src/session/attach_bar/` —
-  persistent serial logs, scrollback and the attach status bar.
-- `src/tui/app/` / `src/tui/ui/` / `src/tui/` — state machine, rendering,
-  terminal event loop and background jobs.
-- `docs/architecture.md` — detailed module, lifecycle, safety and CI documentation.
+| Crate | Contents |
+| --- | --- |
+| `crates/hegn/` (`hegn`) | Binary entry point (`main.rs`) plus a thin library facade re-exporting the domain crates; keeps historic `hegn::config`, `hegn::session::relay` and `hegn::vm::manager::autosave` paths stable. |
+| `crates/hegn-shared/` (`hegn-shared`) | Lightweight fs, process, path, text and numeric helpers (`std`, `dirs`, `libc`). |
+| `crates/hegn-config/` (`hegn-config`) | Config schema, validation, paths, pins and constants, launch schema (`LaunchConfig`, `HARNESS`, `Integration`), and the per-VM `vm` schema (`vm.toml`). Unknown keys are rejected, so update the struct *and* `docs/configuration.md` when adding options. |
+| `crates/hegn-security/` (`hegn-security`) | `tirith-core` integration plus hegn-specific guardrails. |
+| `crates/hegn-project/` (`hegn-project`) | Project discovery, metadata (`hegn.toml`), lifecycle, git status, cloning/worktree forks, resolution, and persisted session state (`state/`) under XDG dirs. |
+| `crates/hegn-session/` (`hegn-session`) | Detached serial relay, SSH client, snapshot persistence, serial logs, terminal buffer/key encoding and the attach status bar. |
+| `crates/hegn-agent/` (`hegn-agent`) | Named agent commands and embedded/external/tmux/herdr launch integrations, per-harness profiles, skill sync, guest payloads and first-boot harness preset installers. |
+| `crates/hegn-network/` (`hegn-network`) | Guarded TAP pool, nftables rules and privileged setup. |
+| `crates/hegn-images/` (`hegn-images`) | Pinned upstream VM assets (download/verify) and sparse per-instance rootfs growth (raw and qcow2). |
+| `crates/hegn-cloud-init/` (`hegn-cloud-init`) | NoCloud seed for the official cloud images. |
+| `crates/hegn-vm/` (`hegn-vm`) | VM lifecycle: Cloud Hypervisor client, instance manager, registry, virtiofs, snapshots/autosave, plus the console/attach transport (`console/`). |
+| `crates/hegn-diagnostics/` (`hegn-diagnostics`) | `doctor` prerequisite checks/setup and `hegn benchmark` (measured host cost and disk usage). |
+| `crates/hegn-completions/` (`hegn-completions`) | Shell completion detection, install paths and install helpers (script generation from `Cli` stays in `hegn-cli`). |
+| `crates/hegn-tui-app/` (`hegn-tui-app`) | TUI state machine, actions, modal logic and the `form/` settings editor. |
+| `crates/hegn-tui-ui/` (`hegn-tui-ui`) | TUI rendering: screens, modals, widgets, theme and toasts. |
+| `crates/hegn-tui/` (`hegn-tui`) | TUI runtime: terminal setup, event loop, effects, background jobs and launch integration. |
+| `crates/hegn-cli/` (`hegn-cli`) | CLI argument parsing, non-interactive commands, output formatting and completion script generation; every TUI action needs a non-interactive CLI counterpart. |
+| `docs/architecture.md` | Detailed crate/module, lifecycle, safety and CI documentation. |
 
 `README.md` is a short overview. The user documentation lives in `docs/`
 (index: `docs/README.md`). Keep both in sync when behavior changes.

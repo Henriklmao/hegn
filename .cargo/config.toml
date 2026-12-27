@@ -1,0 +1,17 @@
+[build]
+rustc-wrapper = "sccache"
+
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+
+[alias]
+check-all = "check --workspace --all-targets"
+test-all = "test --workspace"
+clippy-all = "clippy --workspace --all-targets -- -D warnings"
+check-tui-ui = "check -p hegn-tui-ui"
+check-tui-app = "check -p hegn-tui-app"
+check-vm = "check -p hegn-vm"
+check-cli = "check -p hegn-cli"

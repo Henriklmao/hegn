@@ -75,8 +75,10 @@ Both still need Cloud Hypervisor and virtiofsd installed on the host.
 
 ## Build from source
 
-You need Rust 1.89 or newer (edition 2024). The `vendor/` directory is part of
-the repository, so there is nothing else to fetch.
+You need Rust 1.89 or newer (edition 2024), plus `sccache` and `mold` on Linux
+GNU (Arch: `pacman -S sccache mold`; Debian/Ubuntu: `apt install sccache mold`).
+The `vendor/` directory is part of the repository, so there is nothing else to
+fetch.
 
 ```bash
 git clone https://github.com/Henriklmao/hegn

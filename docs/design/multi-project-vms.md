@@ -683,7 +683,7 @@ although I'm the only user...
 
 ## 15. Implementation plan
 
-Each phase compiles, passes `cargo fmt --check`, clippy and tests, and gets
+Each phase compiles, passes `cargo fmt --all --check`, clippy and tests, and gets
 its own commit and review.
 
 1. **Registry and config v2** — private project registry, `vm.toml`, global
