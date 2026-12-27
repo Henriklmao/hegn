@@ -181,6 +181,71 @@ fn snapshot_fs_tags(dir: &Path) -> Result<Vec<String>> {
         .unwrap_or_default())
 }
 
+/// Check that the snapshot's embedded Cloud Hypervisor config keeps Landlock
+/// enabled with the rules a restore needs.
+///
+/// Cloud Hypervisor puts `--landlock-rules` in its `vm-config` clap group,
+/// which requires a boot payload (`--kernel` or `--firmware`); passing one
+/// makes the VMM ignore `--restore` and cold boot instead. Restore therefore
+/// relies on the Landlock config stored in the snapshot itself, so it must be
+/// verified before we stop a running VM.
+fn validate_snapshot_landlock(
+    snapshot_name: &str,
+    dir: &Path,
+    staging: &Path,
+    lease: &network::NetworkLease,
+) -> Result<()> {
+    let path = dir.join("config.json");
+    let raw =
+        fs::read_to_string(&path).with_context(|| format!("failed to read {}", path.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&raw)
+        .with_context(|| format!("failed to parse {}", path.display()))?;
+    if value
+        .get("landlock_enable")
+        .and_then(serde_json::Value::as_bool)
+        != Some(true)
+    {
+        bail!(
+            "snapshot '{snapshot_name}' has Landlock disabled; refusing to restore without the \
+             sandbox"
+        );
+    }
+    let rules = value
+        .get("landlock_rules")
+        .and_then(serde_json::Value::as_array);
+    let grants = |path: &Path, access: char| {
+        rules.is_some_and(|rules| {
+            rules.iter().any(|rule| {
+                rule.get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|stored| Path::new(stored) == path)
+                    && rule
+                        .get("access")
+                        .and_then(serde_json::Value::as_str)
+                        .is_some_and(|stored| stored.contains(access))
+            })
+        })
+    };
+    if !grants(staging, 'r') || !grants(staging, 'w') {
+        bail!(
+            "snapshot '{snapshot_name}' does not grant Landlock read/write access to the staging \
+             directory {}; cold boot required",
+            staging.display()
+        );
+    }
+    for tap in lease.taps() {
+        let sysfs = PathBuf::from(format!("/sys/devices/virtual/net/{}", tap.tap));
+        if !grants(&sysfs, 'r') {
+            bail!(
+                "snapshot '{snapshot_name}' does not grant Landlock read access to {}; cold boot \
+                 required",
+                sysfs.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Membership of a boot plan as recorded in snapshot metadata.
 pub(super) fn current_membership(plan: &BootPlan) -> Vec<SnapshotMember> {
     plan.members.iter().map(member_from_shared).collect()
@@ -778,7 +843,7 @@ pub(super) async fn restore_snapshot_locked(
         .context("the recorded membership lost its primary project")?;
     paths.ensure()?;
     config.ensure_dirs()?;
-    SnapshotStore::new(&config.snapshots_dir).ensure_staging_for_vm(&vm.name)?;
+    let staging = SnapshotStore::new(&config.snapshots_dir).ensure_staging_for_vm(&vm.name)?;
     if !snapshot.dir.is_dir() {
         bail!("snapshot directory {} is missing", snapshot.dir.display());
     }
@@ -869,7 +934,11 @@ pub(super) async fn restore_snapshot_locked(
         }
     };
     if let Err(err) =
-        validate_snapshot_taps(&snapshot.name, &vm.name, &network_lease, &snapshot_nics)
+        validate_snapshot_taps(&snapshot.name, &vm.name, &network_lease, &snapshot_nics).and_then(
+            |()| {
+                validate_snapshot_landlock(&snapshot.name, &snapshot.dir, &staging, &network_lease)
+            },
+        )
     {
         if !had_running {
             network::release(config, &vm.name);
@@ -996,7 +1065,7 @@ pub(super) async fn restore_snapshot_locked(
     }
     let serial_log = logs.create_session(&primary_path, started_at, std::process::id())?;
 
-    let vm_child = spawn_restore(config, &paths, snapshot, &vm_binary, Some(&network_lease))?;
+    let vm_child = spawn_restore(config, &paths, snapshot, &vm_binary)?;
     let vm_pid = vm_child.id();
     rollback.vm = Some(vm_child);
     let relay_pid = {
@@ -1243,6 +1312,59 @@ mod tests {
         assert!(err.contains("has no control NIC"), "{err}");
         assert!(err.contains("hegnc3"), "{err}");
         assert!(err.contains("cold boot required"), "{err}");
+    }
+
+    #[test]
+    fn snapshot_landlock_must_be_enabled_with_the_current_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let lease = network_lease(3, true);
+        let rule = |path: &Path, access: &str| serde_json::json!({"path": path, "access": access});
+        let write = |enabled: bool, rules: serde_json::Value| {
+            let config = serde_json::json!({
+                "landlock_enable": enabled,
+                "landlock_rules": rules,
+            });
+            std::fs::write(dir.path().join("config.json"), config.to_string()).unwrap();
+        };
+        let required = serde_json::json!([
+            rule(&staging, "rw"),
+            rule(Path::new("/sys/devices/virtual/net/hegn3"), "r"),
+            rule(Path::new("/sys/devices/virtual/net/hegnc3"), "r"),
+        ]);
+
+        // A snapshot created by a cold boot carries every rule a restore needs
+        // because Cloud Hypervisor applies them from this embedded config.
+        write(true, required.clone());
+        assert!(validate_snapshot_landlock("snap", dir.path(), &staging, &lease).is_ok());
+
+        write(false, required.clone());
+        let err = validate_snapshot_landlock("snap", dir.path(), &staging, &lease)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Landlock disabled"), "{err}");
+
+        write(true, serde_json::json!([]));
+        let err = validate_snapshot_landlock("snap", dir.path(), &staging, &lease)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("staging directory"), "{err}");
+
+        write(
+            true,
+            serde_json::json!([
+                rule(&staging, "rw"),
+                rule(Path::new("/sys/devices/virtual/net/hegnc3"), "r"),
+            ]),
+        );
+        let err = validate_snapshot_landlock("snap", dir.path(), &staging, &lease)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("hegn3"), "{err}");
+
+        // Off mode only needs the control TAP's sysfs rule.
+        let off = network_lease(3, false);
+        assert!(validate_snapshot_landlock("snap", dir.path(), &staging, &off).is_ok());
     }
 
     fn snapshot(dir: &Path, owner: &str) -> SnapshotMeta {
