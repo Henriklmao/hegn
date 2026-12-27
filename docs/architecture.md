@@ -117,10 +117,14 @@ VMM is needed. hegn passes one `--fs tag=<prefix>-<i>,socket=…` per project an
 not reorder devices.
 
 **VMM hardening.** Cloud Hypervisor always runs with `--seccomp true` and
-`--landlock`; there is no switch to disable either. For each TAP, hegn adds a
-read-only Landlock rule for `/sys/devices/virtual/net/<tap>`. Without it the VMM
-fails with `EACCES` while creating virtio-net, because its own ruleset grants
-only `/dev/net/tun`. Each `virtiofsd` runs with `--sandbox namespace` (or
+`--landlock`; there is no switch to disable either. On cold boot hegn adds a
+read-only Landlock rule for `/sys/devices/virtual/net/<tap>` per TAP. Without it
+the VMM fails with `EACCES` while creating virtio-net, because its own ruleset
+grants only `/dev/net/tun`. Cloud Hypervisor stores those rules in the snapshot
+`config.json`; restore verifies them there and applies the embedded config,
+because passing `--landlock-rules` on the restore command line trips a clap
+group that demands `--kernel`, which would silently turn the restore into a
+cold boot. Each `virtiofsd` runs with `--sandbox namespace` (or
 `chroot`) and `--cache never`. A finished snapshot is moved out of
 `snapshots_dir/.staging/` and its files are tightened to `0600`, so the VMM
 never gets write access to completed checkpoints.
@@ -355,17 +359,21 @@ is logged and the VM cold boots. Manual and legacy snapshots are never selected.
 **Restore** (`hegn snapshot restore`):
 
 1. Validate the directory (`config.json`, `state.json`, `memory-ranges`). Refuse
-   a legacy snapshot, an older domain, a snapshot without a control NIC, and a
-   manual restore whose fingerprint differs. The error names the changed fields.
-   There is no `--force`.
+   a legacy snapshot, an older domain, a snapshot without a control NIC, a
+   snapshot whose embedded config disables Landlock or lacks the staging/TAP
+   rules, and a manual restore whose fingerprint differs. The error names the
+   changed fields. There is no `--force`.
 2. Validate every recorded member path with the boot rules.
 3. Preflight Cloud Hypervisor and virtiofsd **before** stopping the current VM.
 4. Take the lock. Terminate the old VMM, relay and filesystem daemons. Reserve
    the same slot's TAPs.
 5. Re-spawn the recorded daemons on the same sockets, regenerate the seed from
    the recorded membership and network mode, and start the VMM with
-   `--restore source_url=file://<dir>,resume=true`, which repeats the seccomp and
-   Landlock rules. Both TAP MACs are checked against the snapshot first.
+   `--seccomp true --landlock --restore source_url=file://<dir>,resume=true`.
+   The restored VMM applies the Landlock rules embedded in the snapshot's
+   `config.json`; no `vm-config` flag is passed, because Cloud Hypervisor
+   requires a kernel/firmware payload for those and then ignores `--restore`.
+   Both TAP MACs are checked against the snapshot first.
 6. On success, write the new session record and manifest and restart autosave.
    On failure, kill the children and remove the new log.
 

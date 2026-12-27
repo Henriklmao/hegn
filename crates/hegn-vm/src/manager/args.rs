@@ -97,6 +97,11 @@ pub(super) fn cloud_hypervisor_args(
     profile_socket: Option<&Path>,
 ) -> Result<Vec<OsString>> {
     let mut args = common_args(config, paths)?;
+    // Cloud Hypervisor applies Landlock at VM create. Grant only this VM's
+    // isolated staging directory so one VMM can never inspect or tamper with
+    // another VM's in-flight memory snapshot.
+    args.push("--landlock-rules".into());
+    args.push(staging_landlock_rule(config, paths)?);
     args.push("--kernel".into());
     args.push(config.kernel_image.clone().into_os_string());
     args.push("--cmdline".into());
@@ -177,42 +182,32 @@ pub(super) fn cloud_hypervisor_args(
 /// Build the command line for a restore. The VM configuration comes from the
 /// snapshot itself, but the VMM process is new, so seccomp and Landlock must be
 /// requested again — otherwise a restored VM would run unsandboxed.
+///
+/// No `vm-config` flag from Cloud Hypervisor's `vm-config` clap group may be
+/// passed here. That group requires a payload (`--kernel` or `--firmware`), and
+/// passing one makes Cloud Hypervisor ignore `--restore` and cold boot the
+/// kernel instead. In particular the per-TAP and staging Landlock rules live in
+/// the snapshot's embedded `config.json`; `restore_snapshot_locked` verifies
+/// them before stopping the current VM.
 pub(super) fn restore_args(
     config: &Config,
     paths: &VmPaths,
     snapshot: &SnapshotMeta,
-    network: Option<&network::NetworkLease>,
 ) -> Result<Vec<OsString>> {
     let mut args = common_args(config, paths)?;
-    if let Some(lease) = network {
-        // The snapshot owns the device tree, so no `--net` is passed. Cloud
-        // Hypervisor still probes each existing TAP's multiqueue flags while
-        // recreating the virtio-net devices, so every TAP needs its sysfs
-        // directory granted read-only.
-        for tap in lease.taps() {
-            args.push("--landlock-rules".into());
-            args.push(format!("path=/sys/devices/virtual/net/{},access=r", tap.tap).into());
-        }
-    }
     args.push("--restore".into());
     args.push(format!("source_url={},resume=true", snapshot.source_url()).into());
     Ok(args)
 }
 
-/// Build the arguments shared by a cold boot and a restore.
+/// Build the base arguments shared by a cold boot and a restore.
 ///
-/// `staging_dir_for_vm` validates the VM name before it becomes part of the
-/// Landlock rule. A failure is a state error: falling back to the shared
-/// staging root would widen the VMM's write access to every VM's in-flight
-/// snapshot, so the error is propagated instead.
-pub(super) fn common_args(config: &Config, paths: &VmPaths) -> Result<Vec<OsString>> {
-    let store = SnapshotStore::new(&config.snapshots_dir);
-    let vm_name = paths
-        .vm_name()
-        .context("VM paths do not contain a VM name")?;
-    let staging = store.staging_dir_for_vm(vm_name).context(
-        "invalid VM name; refusing to grant Landlock access to the shared staging directory",
-    )?;
+/// Neither Landlock rules nor any other `vm-config` flag may be added here:
+/// Cloud Hypervisor's clap group requires a kernel/firmware payload for those,
+/// and that makes a `--restore` invocation cold boot instead. Cold boot adds
+/// its own rules in [`cloud_hypervisor_args`]; restore uses the rules embedded
+/// in the snapshot config.
+pub(super) fn common_args(_config: &Config, paths: &VmPaths) -> Result<Vec<OsString>> {
     let args: Vec<OsString> = vec![
         "--api-socket".into(),
         paths.api_socket.clone().into_os_string(),
@@ -225,13 +220,25 @@ pub(super) fn common_args(config: &Config, paths: &VmPaths) -> Result<Vec<OsStri
         // Landlock is applied per process, so both a cold boot and a restore
         // ask for it explicitly.
         "--landlock".into(),
-        // Cloud Hypervisor applies Landlock at VM create. Grant only this VM's
-        // isolated staging directory so one VMM can never inspect or tamper
-        // with another VM's in-flight memory snapshot.
-        "--landlock-rules".into(),
-        format!("path={},access=rw", staging.display()).into(),
     ];
     Ok(args)
+}
+
+/// Build the Landlock rule for this VM's isolated snapshot staging directory.
+///
+/// `staging_dir_for_vm` validates the VM name before it becomes part of the
+/// rule. A failure is a state error: falling back to the shared staging root
+/// would widen the VMM's write access to every VM's in-flight snapshot, so the
+/// error is propagated instead.
+fn staging_landlock_rule(config: &Config, paths: &VmPaths) -> Result<OsString> {
+    let store = SnapshotStore::new(&config.snapshots_dir);
+    let vm_name = paths
+        .vm_name()
+        .context("VM paths do not contain a VM name")?;
+    let staging = store.staging_dir_for_vm(vm_name).context(
+        "invalid VM name; refusing to grant Landlock access to the shared staging directory",
+    )?;
+    Ok(format!("path={},access=rw", staging.display()).into())
 }
 
 /// Spawn Cloud Hypervisor for a cold boot.
@@ -256,9 +263,8 @@ pub(super) fn spawn_restore(
     paths: &VmPaths,
     snapshot: &SnapshotMeta,
     binary: &Path,
-    network: Option<&network::NetworkLease>,
 ) -> Result<Child> {
-    let args = restore_args(config, paths, snapshot, network)?;
+    let args = restore_args(config, paths, snapshot)?;
     spawn_vmm(binary, paths, args)
 }
 
@@ -663,7 +669,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, _vm, _plan, paths, _manager) = plan_and_paths(dir.path());
         let snapshot = snapshot(dir.path());
-        let joined = strings(&restore_args(&config, &paths, &snapshot, None).unwrap()).join(" ");
+        let joined = strings(&restore_args(&config, &paths, &snapshot).unwrap()).join(" ");
         assert!(
             joined.contains(&format!(
                 "source_url=file://{},resume=true",
@@ -783,11 +789,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (config, _vm, _plan, paths, _manager) = plan_and_paths(dir.path());
         let snapshot = snapshot(dir.path());
-        let args = restore_args(&config, &paths, &snapshot, None).unwrap();
+        let args = restore_args(&config, &paths, &snapshot).unwrap();
         let joined = strings(&args).join(" ");
         assert!(joined.contains("--seccomp true"), "{joined}");
         assert!(joined.contains("--landlock"), "{joined}");
-        assert!(joined.contains("--landlock-rules"), "{joined}");
         assert!(
             joined.contains(&format!("--api-socket {}", paths.api_socket.display())),
             "{joined}"
@@ -808,71 +813,67 @@ mod tests {
     }
 
     #[test]
-    fn restore_args_keep_landlock_and_add_both_tap_rules() {
+    fn restore_args_avoid_every_flag_that_demands_a_boot_payload() {
         let dir = tempfile::tempdir().unwrap();
-        let (config, vm, _plan, paths, _manager) = plan_and_paths(dir.path());
+        let (config, _vm, _plan, paths, _manager) = plan_and_paths(dir.path());
         let snapshot = snapshot(dir.path());
-        let lease = network_lease(&vm.name, 4, true);
-        let joined =
-            strings(&restore_args(&config, &paths, &snapshot, Some(&lease)).unwrap()).join(" ");
+        let joined = strings(&restore_args(&config, &paths, &snapshot).unwrap()).join(" ");
+        // Cloud Hypervisor puts `--landlock-rules` in the `vm-config` clap
+        // group, which requires `--kernel` or `--firmware`. Passing either
+        // makes Cloud Hypervisor ignore `--restore` and boot cold instead, so
+        // restore relies on the Landlock rules embedded in the snapshot config.
+        for forbidden in [
+            "--landlock-rules",
+            "--kernel",
+            "--firmware",
+            "--cmdline",
+            "--initramfs",
+            "--console",
+        ] {
+            assert!(!joined.contains(forbidden), "{forbidden} in {joined}");
+        }
         assert!(joined.contains("--landlock"), "{joined}");
-        assert!(
-            joined.contains("--landlock-rules path=/sys/devices/virtual/net/hegn4,access=r"),
-            "{joined}"
-        );
-        assert!(
-            joined.contains("--landlock-rules path=/sys/devices/virtual/net/hegnc4,access=r"),
-            "{joined}"
-        );
-        assert!(!joined.contains("--net"), "{joined}");
-        assert!(joined.contains("--seccomp true"), "{joined}");
-    }
-
-    #[test]
-    fn restore_off_network_grants_only_the_control_tap_rule() {
-        let dir = tempfile::tempdir().unwrap();
-        let (config, vm, _plan, paths, _manager) = plan_and_paths(dir.path());
-        let snapshot = snapshot(dir.path());
-        let lease = network_lease(&vm.name, 4, false);
-        let joined =
-            strings(&restore_args(&config, &paths, &snapshot, Some(&lease)).unwrap()).join(" ");
-        assert!(
-            joined.contains("--landlock-rules path=/sys/devices/virtual/net/hegnc4,access=r"),
-            "{joined}"
-        );
-        assert!(!joined.contains("net/hegn4,"), "{joined}");
-        assert!(!joined.contains("--net"), "{joined}");
+        assert!(joined.contains("--restore"), "{joined}");
     }
 
     #[test]
     fn common_args_always_enable_the_sandbox() {
         let dir = tempfile::tempdir().unwrap();
+        let (config, _vm, _plan, paths, _manager) = plan_and_paths(dir.path());
+
+        let base = strings(&common_args(&config, &paths).unwrap()).join(" ");
+        assert!(base.contains("--seccomp true"), "{base}");
+        assert!(base.contains("--landlock"), "{base}");
+        assert!(!base.contains("--landlock-rules"), "{base}");
+    }
+
+    #[test]
+    fn cold_boot_grants_only_this_vms_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
         let (config, vm, _plan, paths, _manager) = plan_and_paths(dir.path());
 
-        let boot = strings(&common_args(&config, &paths).unwrap()).join(" ");
-        assert!(boot.contains("--seccomp true"), "{boot}");
-        assert!(boot.contains("--landlock"), "{boot}");
-        assert!(
-            boot.contains(&format!(
+        let rule = staging_landlock_rule(&config, &paths).unwrap();
+        assert_eq!(
+            rule.to_string_lossy(),
+            format!(
                 "path={},access=rw",
                 SnapshotStore::new(&config.snapshots_dir)
                     .staging_dir_for_vm(&vm.name)
                     .unwrap()
                     .display()
-            )),
-            "{boot}"
+            )
         );
     }
 
     #[test]
-    fn common_args_fail_closed_for_an_invalid_vm_name() {
+    fn staging_rule_fails_closed_for_an_invalid_vm_name() {
         let dir = tempfile::tempdir().unwrap();
         let (config, _vm, _plan, mut paths, _manager) = plan_and_paths(dir.path());
         // A name that `sanitize_name` rejects must never widen the Landlock
         // rule to the shared staging root.
         paths.run_dir = dir.path().join(".hidden").join("run");
 
-        let err = format!("{:#}", common_args(&config, &paths).unwrap_err());
+        let err = format!("{:#}", staging_landlock_rule(&config, &paths).unwrap_err());
         assert!(err.contains("refusing to grant Landlock"), "{err}");
         assert!(!err.contains(".staging/"), "{err}");
     }
