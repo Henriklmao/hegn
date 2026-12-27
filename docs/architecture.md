@@ -16,8 +16,8 @@ must keep, and how it fails. User documentation starts at
 - **Processes:** `hegn` (UI and orchestration, may exit while the VM keeps
   running), `cloud-hypervisor` (one per VM), `virtiofsd` (one per exported
   project), `hegn __console-relay` (one per VM, owns the serial log),
-  `hegn __autosnapshot` (optional checkpoint worker) and `ssh` (one per
-  interactive session).
+  optional checkpoint/idle/shutdown workers (`__autosnapshot`, `__idlewatch`,
+  `__shutdown-checkpoint`) and `ssh` (one per interactive session).
 - **State:** config in `~/.config/hegn/`; private project registry and serial
   logs in `~/.local/state/hegn/`; VMs, snapshots and images in
   `~/.local/share/hegn/`. Runtime sockets live in `<vm>/run/` (mode `0700`).
@@ -30,29 +30,31 @@ must keep, and how it fails. User documentation starts at
 
 | Concern | Start here |
 | --- | --- |
-| CLI commands, flags, output | `src/cli/args.rs`, `src/cli/commands/` |
-| VM start, stop, plan, VMM argv | `src/vm/manager/` (`start.rs`, `stop.rs`, `plan.rs`, `args.rs`) |
-| VM config (`vm.toml`) | `src/vm/config/` |
-| Project membership registry | `src/project/registry.rs`, `src/project/assign.rs` |
-| Create, import, clone, fork | `src/project/create.rs`, `import.rs`, `clone.rs`, `workspace.rs` |
-| Guest first boot (NoCloud, fstab, sshd) | `src/vm/cloud_init/` |
-| Cloud Hypervisor REST client | `src/vm/hypervisor/` |
-| One sandboxed virtiofsd per project | `src/vm/virtiofs/` |
-| Host network guard (TAPs, nftables) | `src/network/` |
-| Snapshot metadata and boot fingerprint | `src/session/snapshot/`, `src/vm/manager/snapshot.rs` |
-| SSH attach | `src/session/ssh/` |
-| Serial relay, logs, attach bar | `src/session/relay/`, `src/session/logs/`, `src/session/console/`, `src/session/attach_bar/` |
-| Harness profiles and skills | `src/agent/profile/` |
-| Guest provisioning script | `src/agent/provision/` |
-| Launch commands, tmux/herdr | `src/agent/launch/` |
-| Command guardrails (tirith-core) | `src/security/` |
-| Image pins, downloads, rootfs growth | `src/vm/images/`, `src/vm/rootfs/` |
-| Doctor and automatic setup | `src/diagnostics/doctor/` |
-| TUI state, effects, background jobs | `src/tui/app/`, `src/tui/effects.rs`, `src/tui/jobs.rs` |
-| TUI rendering | `src/tui/ui/` |
-| Settings editor | `src/config/form/` |
-| Config schema and validation | `src/config/` |
-| Dependency-free helpers | `src/shared/` |
+| Binary entry point and facade | `crates/hegn/src/main.rs`, `crates/hegn/src/lib.rs` |
+| CLI commands, flags, output | `crates/hegn-cli/src/args.rs`, `crates/hegn-cli/src/commands/` |
+| Shell completion helpers | `crates/hegn-completions/src/lib.rs` |
+| VM start, stop, plan, VMM argv | `crates/hegn-vm/src/manager/` (`start.rs`, `stop.rs`, `plan.rs`, `args.rs`) |
+| VM config (`vm.toml`) | `crates/hegn-config/src/vm/` |
+| Project membership registry | `crates/hegn-project/src/registry.rs`, `crates/hegn-project/src/assign.rs` |
+| Create, import, clone, fork | `crates/hegn-project/src/create.rs`, `crates/hegn-project/src/import.rs`, `crates/hegn-project/src/clone.rs`, `crates/hegn-project/src/workspace.rs` |
+| Guest first boot (NoCloud, fstab, sshd) | `crates/hegn-cloud-init/src/` |
+| Cloud Hypervisor REST client | `crates/hegn-vm/src/hypervisor/` |
+| One sandboxed virtiofsd per project | `crates/hegn-vm/src/virtiofs/` |
+| Host network guard (TAPs, nftables) | `crates/hegn-network/src/` |
+| Snapshot metadata and boot fingerprint | `crates/hegn-session/src/snapshot/`, `crates/hegn-vm/src/manager/snapshot.rs` |
+| SSH attach | `crates/hegn-session/src/ssh/` |
+| Serial relay, logs, attach bar, console | `crates/hegn-session/src/relay/`, `crates/hegn-session/src/logs/`, `crates/hegn-session/src/attach_bar/`, `crates/hegn-vm/src/console/` |
+| Harness profiles and skills | `crates/hegn-agent/src/profile/` |
+| Guest provisioning script | `crates/hegn-agent/src/provision/` |
+| Launch commands, tmux/herdr | `crates/hegn-agent/src/launch/` |
+| Command guardrails (tirith-core) | `crates/hegn-security/src/` |
+| Image pins, downloads, rootfs growth | `crates/hegn-config/src/pins.rs`, `crates/hegn-images/src/`, `crates/hegn-images/src/rootfs/` |
+| Doctor and automatic setup | `crates/hegn-diagnostics/src/doctor/` |
+| TUI state, effects, background jobs | `crates/hegn-tui-app/src/app/`, `crates/hegn-tui/src/effects.rs`, `crates/hegn-tui/src/jobs.rs` |
+| TUI rendering | `crates/hegn-tui-ui/src/` |
+| Settings editor | `crates/hegn-tui-app/src/form/` |
+| Config schema and validation | `crates/hegn-config/src/` |
+| Dependency-free helpers | `crates/hegn-shared/src/` |
 
 ---
 
@@ -76,21 +78,22 @@ must keep, and how it fails. User documentation starts at
 
 ```text
 HOST (Linux, KVM)
-  hegn CLI / TUI
-    ├─ security/        tirith-core inspection + workspace guardrails
-    ├─ project/         picker, registry, create/import/clone/fork
-    ├─ vm/manager/      lifecycle, lock, membership, session record
-    │    ├─ vm/config/        vm.toml, VmStore
-    │    ├─ vm/hypervisor/    REST over the API unix socket
-    │    ├─ vm/virtiofs/      argv for one virtiofsd per project
-    │    ├─ vm/cloud_init/    NoCloud seed (mounts, netplan, sshd)
-    │    ├─ vm/images/        pinned kernel/rootfs, SHA-256
-    │    ├─ session/relay/    detached serial relay + log
-    │    ├─ session/ssh/      per-VM key, known_hosts, OpenSSH argv
-    │    ├─ session/snapshot/ metadata, fingerprint, restore selection
-    │    ├─ agent/profile/    harness profiles, skill copies
-    │    └─ network/          control and data TAP pools, nftables
-    └─ diagnostics/doctor/    shared prerequisite checks and setup plan
+  hegn CLI / TUI (hegn-cli, hegn-tui)
+    ├─ crates/hegn-security/       tirith-core inspection + workspace guardrails
+    ├─ crates/hegn-project/        picker, registry, create/import/clone/fork
+    ├─ crates/hegn-vm/src/manager/ lifecycle, lock, membership, session record
+    │    ├─ crates/hegn-config/src/vm/       vm.toml, VmStore
+    │    ├─ crates/hegn-vm/src/hypervisor/   REST over the API unix socket
+    │    ├─ crates/hegn-vm/src/virtiofs/     argv for one virtiofsd per project
+    │    ├─ crates/hegn-cloud-init/          NoCloud seed (mounts, netplan, sshd)
+    │    ├─ crates/hegn-config/src/pins.rs   pinned kernel/rootfs, SHA-256
+    │    ├─ crates/hegn-images/              asset status, download, verify, rootfs growth
+    │    ├─ crates/hegn-session/src/relay/   detached serial relay + log
+    │    ├─ crates/hegn-session/src/ssh/     per-VM key, known_hosts, OpenSSH argv
+    │    ├─ crates/hegn-session/src/snapshot/ metadata, fingerprint, restore selection
+    │    ├─ crates/hegn-agent/src/profile/   harness profiles, skill copies
+    │    └─ crates/hegn-network/             control and data TAP pools, nftables
+    └─ crates/hegn-diagnostics/src/doctor/   shared prerequisite checks and setup plan
 
   virtiofsd (sandboxed, one per project) ◄── project directory on host
   cloud-hypervisor ── /dev/kvm, API + serial sockets, control TAP (+ data TAP),
@@ -136,6 +139,8 @@ never gets write access to completed checkpoints.
 | `cloud-hypervisor` | KVM VMM | Until stop, restore or guest exit |
 | `hegn __console-relay` | Sole client of the serial socket; appends the log; serves attach | Until VMM exit or stop |
 | `hegn __autosnapshot` | Periodic checkpoint worker | Until stop or VMM exit |
+| `hegn __idlewatch` | Idle-VM detector that checkpoints and stops the VM | Until stopped or disabled |
+| `hegn __shutdown-checkpoint` | Host-shutdown hook that checkpoints running VMs | One-shot at host shutdown |
 
 One `virtiofsd` per exported member, one VMM and one relay per VM. Worktrees
 are members but are not exported, so they add no daemon. The CLI deliberately
@@ -198,39 +203,41 @@ Every path can be overridden in `config.toml` or by environment variables
 
 ## 4. Modules
 
-| Module | Responsibility | Notable invariants |
+| Crate / module | Responsibility | Notable invariants |
 | --- | --- | --- |
-| `cli/` | Clap surface, per-command handlers, text/JSON output | Every TUI operation has a CLI form; hidden `instance` only prints the v2 mapping |
-| `config/` | Schema, defaults, env overrides, validation, presets; `form/` is the settings editor | Unknown keys rejected; HTTPS URLs and 64-hex SHA-256 only; `form/` edits a working copy and writes only on `Ctrl-S` |
-| `project/` | Discovery, create, import, clone, fork, assign, delete, git summaries | Registry is authoritative; import only creates a symlink; dangerous targets refused |
-| `project/registry.rs` | Private `projects.toml` (version 2) | `0600`, `O_NOFOLLOW`, atomic writes, `flock`; unique names and paths; no nesting except a named worktree |
-| `project/workspace.rs` | Clone and worktree forks | Clone is `git clone --local` under `vms/<vm>/workspaces/`; worktree must be a real member of its writable parent |
-| `security/` | `tirith-core` integration and workspace guardrails | Every exported member mount is a workspace root; scanner fails closed beyond its depth and size budget |
-| `network/` | Control and data TAP pools, nftables, marker, boot unit | Root-owned marker v3; anti-spoof; control TAP has no egress; data TAP is public HTTP(S)/DNS only |
-| `vm/config/` | `vm.toml` model (version 2) and `VmStore` | Name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes |
-| `vm/manager/` | Lifecycle, lock, boot plan, membership manifest, session record, autosave, repair | One lock per VM; preflight before spawn; every error path kills all daemons |
-| `vm/hypervisor/` | Typed REST client over `/api/v1` | Frames by `Content-Length` or chunked encoding; bounded responses; pause, resume, info, snapshot only |
-| `vm/cloud_init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud |
-| `vm/virtiofs/` | virtiofsd argv and process construction | One daemon per member; directory canonicalized; always sandboxed; `--cache never` |
-| `vm/rootfs/` | Per-VM disk growth | Sparse raw growth; qcow2 virtual size grown in place; floor of 16 GiB |
-| `vm/images/` | Pins, streaming download, SHA-256 verify and install | HTTPS only; checksum before rename; 4 GiB cap; no overwrite without `--force` |
-| `session/ssh/` | Per-VM OpenSSH identity and fixed client argv | `-F /dev/null`, `IdentitiesOnly`, per-VM `known_hosts`, `BatchMode`, no agent or TCP forwarding; no serial fallback |
-| `session/console/` | Serial transport over the relay socket, attach bar wiring | Verifies VMM and relay before attaching; `--no-bar` for full-screen guests |
-| `session/attach_bar/` | Status-bar overlay and output gate | Clamps DECSTBM; never splits an escape sequence or UTF-8 character |
-| `session/relay/` | Detached serial relay | Sole VMM serial client; append-only log; bounded buffers; refuses to replace non-socket paths |
-| `session/logs/` | Log naming, listing, tail, prune | `O_NOFOLLOW`; regular files only; active log protected; foreign files kept |
-| `session/snapshot/` | Snapshot metadata, boot fingerprint, restore selection | Sanitized names; atomic metadata; legacy snapshots never restored or pruned |
-| `session/state/` | Recent and hidden-project persistence | Atomic tmp + rename |
-| `session/terminal/` | ANSI-aware scrollback for the embedded view | Strips CSI/OSC; caps line bytes and scrollback |
-| `agent/profile/` | Harness profiles, toolchain configs, bundle, skill sync | Source, target, mode and env validated; skills seeded once per VM; sync-back skips symlinks and special files |
-| `agent/provision/` | First-boot install plan and script | Static install commands; package names validated; versioned fingerprints gate re-provisioning |
-| `agent/launch/` | Named agent commands and terminal integrations | External commands run in the guest over SSH; `auto` prefers herdr, then tmux |
-| `diagnostics/doctor/` | Host checks and automatic setup plan (CLI and TUI) | Required vs optional checks; setup is idempotent and touches only hegn-owned state |
-| `diagnostics/benchmark/` | Measured host cost (RSS, disk, snapshot estimate) | Deletes only its own `hegn-benchmark-*` projects |
-| `tui/app/` | State machine, modals, keys, mouse, effects | Pure state transitions; side effects returned as `Effect` |
-| `tui/ui/` | Ratatui renderer | Pure; returns hit rectangles; modals tested with `TestBackend` |
-| `tui/` | Terminal guard, event loop, background jobs | Restores the terminal on every exit path; scans and downloads run off the UI thread |
-| `shared/` | fs, process, path, text and numeric helpers | No domain imports, so there are no cycles |
+| `crates/hegn/` | Binary entry point and thin facade over the domain crates | Keeps the `hegn` binary and historic facade re-exports stable |
+| `crates/hegn-cli/` | Clap surface, per-command handlers, text/JSON output, completion script generation | Every TUI operation has a CLI form; hidden `instance` only prints the v2 mapping |
+| `crates/hegn-completions/` | Shell detection, install paths and completion install helpers | Script generation stays in `hegn-cli`; `hegn-tui` does not depend on the CLI |
+| `crates/hegn-config/` | Schema, defaults, env overrides, validation, presets, launch schema, pins, constants; the settings editor lives in `hegn-tui-app` | Unknown keys rejected; HTTPS URLs and 64-hex SHA-256 only; `form/` edits a working copy and writes only on `Ctrl-S` |
+| `crates/hegn-project/` | Discovery, create, import, clone, fork, assign, delete, resolve, git summaries, session state | Registry is authoritative; import only creates a symlink; dangerous targets refused |
+| `crates/hegn-project/src/registry.rs` | Private `projects.toml` (version 2) | `0600`, `O_NOFOLLOW`, atomic writes, `flock`; unique names and paths; no nesting except a named worktree |
+| `crates/hegn-project/src/workspace.rs` | Clone and worktree forks | Clone is `git clone --local` under `vms/<vm>/workspaces/`; worktree must be a real member of its writable parent |
+| `crates/hegn-security/` | `tirith-core` integration and workspace guardrails | Every exported member mount is a workspace root; scanner fails closed beyond its depth and size budget |
+| `crates/hegn-network/` | Control and data TAP pools, nftables, marker, boot unit | Root-owned marker v3; anti-spoof; control TAP has no egress; data TAP is public HTTP(S)/DNS only |
+| `crates/hegn-config/src/vm/` | `vm.toml` model (version 2) and `VmStore` | Name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes |
+| `crates/hegn-vm/src/manager/` | Lifecycle, lock, boot plan, membership manifest, session record, autosave, repair | One lock per VM; preflight before spawn; every error path kills all daemons |
+| `crates/hegn-vm/src/hypervisor/` | Typed REST client over `/api/v1` | Frames by `Content-Length` or chunked encoding; bounded responses; pause, resume, info, snapshot only |
+| `crates/hegn-cloud-init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud |
+| `crates/hegn-vm/src/virtiofs/` | virtiofsd argv and process construction | One daemon per member; directory canonicalized; always sandboxed; `--cache never` |
+| `crates/hegn-images/src/rootfs/` | Per-VM disk growth | Sparse raw growth; qcow2 virtual size grown in place; floor of 16 GiB |
+| `crates/hegn-images/` | Streaming download, SHA-256 verify, install and asset status | Pins live in `hegn-config`; HTTPS only; checksum before rename; 4 GiB cap; no overwrite without `--force` |
+| `crates/hegn-session/src/ssh/` | Per-VM OpenSSH identity and fixed client argv | `-F /dev/null`, `IdentitiesOnly`, per-VM `known_hosts`, `BatchMode`, no agent or TCP forwarding; no serial fallback |
+| `crates/hegn-vm/src/console/` | Serial transport over the relay socket, attach bar wiring | Verifies VMM and relay before attaching; `--no-bar` for full-screen guests |
+| `crates/hegn-session/src/attach_bar/` | Status-bar overlay and output gate | Clamps DECSTBM; never splits an escape sequence or UTF-8 character |
+| `crates/hegn-session/src/relay/` | Detached serial relay | Sole VMM serial client; append-only log; bounded buffers; refuses to replace non-socket paths |
+| `crates/hegn-session/src/logs/` | Log naming, listing, tail, prune | `O_NOFOLLOW`; regular files only; active log protected; foreign files kept |
+| `crates/hegn-session/src/snapshot/` | Snapshot metadata, boot fingerprint, restore selection | Sanitized names; atomic metadata; legacy snapshots never restored or pruned |
+| `crates/hegn-project/src/state/` | Recent and hidden-project persistence | Atomic tmp + rename |
+| `crates/hegn-session/src/terminal/` | ANSI-aware scrollback for the embedded view | Strips CSI/OSC; caps line bytes and scrollback |
+| `crates/hegn-agent/src/profile/` | Harness profiles, toolchain configs, bundle, skill sync | Source, target, mode and env validated; skills seeded once per VM; sync-back skips symlinks and special files |
+| `crates/hegn-agent/src/provision/` | First-boot install plan and script | Static install commands; package names validated; versioned fingerprints gate re-provisioning |
+| `crates/hegn-agent/src/launch/` | Named agent commands and terminal integrations | External commands run in the guest over SSH; `auto` prefers herdr, then tmux |
+| `crates/hegn-diagnostics/src/doctor/` | Host checks and automatic setup plan (CLI and TUI) | Required vs optional checks; setup is idempotent and touches only hegn-owned state |
+| `crates/hegn-diagnostics/src/benchmark/` | Measured host cost (RSS, disk, snapshot estimate) | Deletes only its own `hegn-benchmark-*` projects |
+| `crates/hegn-tui-app/src/app/` | State machine, modals, keys, mouse, effects; `form/` is the settings editor | Pure state transitions; side effects returned as `Effect` |
+| `crates/hegn-tui-ui/` | Ratatui renderer | Pure; returns hit rectangles; modals tested with `TestBackend` |
+| `crates/hegn-tui/` | Terminal guard, event loop, background jobs | Restores the terminal on every exit path; scans and downloads run off the UI thread |
+| `crates/hegn-shared/` | fs, process, path, text and numeric helpers | No domain imports, so there are no cycles |
 
 ---
 
@@ -400,10 +407,11 @@ NTP.
      `.clone-<name>-<random>` sibling (mode `0700`, create-only), so the final
      rename is atomic and a planted entry is never reused. Any failure removes
      the temporary directory.
-  4. Scan the finished tree without modifying it (`project/scan.rs`). The scan
-     reports hooks, `core.hooksPath`/fsmonitor/filters, credential helpers,
-     `url.*.insteadOf`, escaping symlinks, package install scripts, large files
-     and existing `AGENTS.md`/`README.md`. Existing files are never overwritten.
+  4. Scan the finished tree without modifying it
+     (`crates/hegn-project/src/scan.rs`). The scan reports hooks,
+     `core.hooksPath`/fsmonitor/filters, credential helpers, `url.*.insteadOf`,
+     escaping symlinks, package install scripts, large files and existing
+     `AGENTS.md`/`README.md`. Existing files are never overwritten.
      The walk stops at 100 000 entries and reports `truncated`.
   5. Register only after the report is accepted. `--strict` aborts on warnings or
      High findings; `--yes` keeps the clone non-interactively; `--json` always
@@ -422,9 +430,9 @@ NTP.
 
 1. `hegn config init` and `hegn doctor --fix` write one `0600` template per
    harness into `profiles/`. Existing files are never overwritten.
-2. On start, `agent/profile/` loads `profiles/<harness>.toml`, resolves
-   `vm.profiles` (built-in presets plus `profiles/configs/<slug>.toml`, with
-   `requires` ordered topologically), validates every package, source, target,
+2. On start, `crates/hegn-agent/src/profile/` loads `profiles/<harness>.toml`,
+   resolves `vm.profiles` (built-in presets plus `profiles/configs/<slug>.toml`,
+   with `requires` ordered topologically), validates every package, source, target,
    mode and env entry, and materializes `<vm>/profile/bundle/`. Packages union;
    environment keys override; file and skill targets that conflict keep the
    earlier source and warn.
@@ -437,9 +445,10 @@ NTP.
 5. A second `virtiofsd` exports only `bundle/` at `/run/hegn/profile`. The guest
    script `/usr/local/sbin/hegn-apply-profile` runs on every boot, before the
    install marker check.
-6. The provisioner (`agent/provision/`) grows the root filesystem, waits for DNS,
-   retries `apt-get`, installs toolchain configs in a `toolchains` stage, and
-   emits `hegn-progress:` JSON lines on the serial console. Two versioned markers
+6. The provisioner (`crates/hegn-agent/src/provision/`) grows the root
+   filesystem, waits for DNS, retries `apt-get`, installs toolchain configs in a
+   `toolchains` stage, and emits `hegn-progress:` JSON lines on the serial
+   console. Two versioned markers
    gate re-provisioning. The package marker covers the package list, config
    slugs, install command bodies and `PROVISION_STATE_VERSION`. The toolchain
    marker covers the toolchain inputs alone, so a package-only change does not
@@ -585,7 +594,7 @@ These are product requirements, not implementation details.
 
 ## 7. Image pinning and the weekly CI job
 
-- `src/vm/images/assets.rs` holds per-architecture pins: version, artifact,
+- `crates/hegn-config/src/pins.rs` holds per-architecture pins: version, artifact,
   URL and SHA-256 for the kernel and the rootfs. Defaults are the official Cloud
   Hypervisor kernel and cloud image (qcow2 on x86_64, raw on aarch64).
 - `config.toml` may override URLs and digests (for a mirror). URLs must be
@@ -593,7 +602,8 @@ These are product requirements, not implementation details.
 - `.github/workflows/vm-images.yml` runs on a weekly cron (`17 4 * * 1`) and on
   `workflow_dispatch`. It runs `scripts/update_vm_images.py --arch x86_64` and
   `--arch aarch64`. The script downloads the artifacts, hashes the real bytes and
-  rewrites only the matching architecture block in `assets.rs`.
+  rewrites only the matching architecture block in
+  `crates/hegn-config/src/pins.rs`.
 - If the file changed, the job force-pushes `chore/vm-images` and creates or
   updates a PR with `gh`. A human reviews the artifacts before merging. Normal Rust
   CI then re-runs.
@@ -606,7 +616,7 @@ Manual refresh:
 ```bash
 python3 scripts/update_vm_images.py --arch x86_64
 python3 scripts/update_vm_images.py --arch aarch64
-cargo fmt --check && cargo test && cargo clippy --all-targets -- -D warnings
+cargo fmt --all --check && cargo test --workspace && cargo clippy --workspace --all-targets -- -D warnings
 hegn images verify
 ```
 
@@ -617,18 +627,19 @@ qcow2 image uses `/dev/vda1`).
 
 ## 8. TUI architecture
 
-- **State.** `tui/app/` owns all state: projects, VMs, membership, selection,
-  focus, modal, VM status, snapshots, scrollback, input mode, toasts and hit
-  rectangles. Submodules cover actions, keys, mouse, modals, config, project,
-  snapshots, launch, doctor, security, provisioning and the terminal.
-- **Rendering.** `tui/ui/` is a pure renderer split into `screens/`, `modals/` and
-  `widgets/`. It returns hit rectangles for tabs, chips, rows and the settings
-  steppers. `header.rs` draws the breadcrumb line, `footer.rs` the pane tabs and
-  global keys.
-- **Event loop.** `tui/event_loop.rs` owns the terminal, a 50 ms tick, crossterm
-  events and effects. `effects.rs`, `messages.rs` and `jobs.rs` define effects,
-  messages and background work. Effects that need the terminal (editor, lazygit)
-  are returned to the loop.
+- **State.** `crates/hegn-tui-app/src/app/` owns all state: projects, VMs,
+  membership, selection, focus, modal, VM status, snapshots, scrollback, input
+  mode, toasts and hit rectangles. Submodules cover actions, keys, mouse, modals,
+  config, project, snapshots, launch, doctor, security, provisioning and the
+  terminal.
+- **Rendering.** `crates/hegn-tui-ui/src/` is a pure renderer split into
+  `screens/`, `modals/` and `widgets/`. It returns hit rectangles for tabs,
+  chips, rows and the settings steppers. `header.rs` draws the breadcrumb line,
+  `footer.rs` the pane tabs and global keys.
+- **Event loop.** `crates/hegn-tui/src/event_loop.rs` owns the terminal, a 50 ms
+  tick, crossterm events and effects. `effects.rs`, `messages.rs` and `jobs.rs`
+  define effects, messages and background work. Effects that need the terminal
+  (editor, lazygit) are returned to the loop.
 - **Background work.** Project scans, image downloads, VM start (`hegn-start-vm`),
   snapshot restore (`hegn-restore-snapshot`), clone and fork run on named threads
   and report through an `mpsc` channel. Mutating jobs are tracked as busy entries
@@ -737,20 +748,50 @@ session has a CLI form.
 - Image tests cover checksum success and mismatch, no-overwrite, the unverified
   opt-in and temporary cleanup. No network.
 - UI tests render with ratatui's `TestBackend` and assert text and hit rectangles.
-- CI (`.github/workflows/rust.yml`, on push and PR) runs `cargo fmt --check`,
-  `cargo clippy --all-targets -- -D warnings` and `cargo test` on Rust `1.99.1`,
-  then a release build. A tag additionally uploads the binary to a GitHub
-  release.
+- CI (`.github/workflows/rust.yml`, on push and PR) installs `mold`, enables
+  `sccache` (`mozilla-actions/sccache-action`, `SCCACHE_GHA_ENABLED=true`) and a
+  workspace Cargo cache (`Swatinem/rust-cache`), sets `CARGO_INCREMENTAL=0`, and
+  runs `cargo fmt --all --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo test --workspace --verbose` on Rust `1.99.1`, then
+  `cargo build --release --workspace --locked`. A tag additionally uploads the
+  binary to a GitHub release.
 
 Only the weekly image job downloads from upstream. Normal CI must stay offline
 and reproducible.
+
+### Workspace and build tooling
+
+- The repository is a Cargo virtual workspace: the root `Cargo.toml` declares
+  `members = ["crates/*"]` and excludes `vendor/tirith-core` (which is wired in
+  through `[patch.crates-io]`). The 17 crates live under `crates/`; the `hegn`
+  package in `crates/hegn/` still produces the binary at `target/release/hegn`.
+  Workspace dependencies, shared package metadata and the release profile live
+  in the root manifest.
+- `.cargo/config.toml` sets `rustc-wrapper = "sccache"` globally and links Linux
+  GNU targets with `mold`. The mold flags are target-specific so the MUSL release
+  build is unaffected. Building locally therefore requires `sccache` and `mold`
+  on `PATH` (Arch: `pacman -S sccache mold`; Debian/Ubuntu:
+  `apt install sccache mold`).
+- It also defines aliases: `cargo check-all` (`check --workspace --all-targets`),
+  `cargo test-all` (`test --workspace`), `cargo clippy-all`
+  (`clippy --workspace --all-targets -- -D warnings`), and targeted checks
+  `cargo check-tui-ui`, `check-tui-app`, `check-vm`, `check-cli`
+  (`cargo check -p hegn-tui-ui`, `-p hegn-tui-app`, `-p hegn-vm`,
+  `-p hegn-cli`). Prefer targeted `cargo check -p <crate>` while iterating; core
+  crates such as `hegn-config` and `hegn-shared` still rebuild most downstream
+  crates. Run the binary with `cargo run -p hegn -- <args>`.
+- The AppImage release workflow (`.github/workflows/release.yml`) also enables
+  `sccache` for its MUSL build. `scripts/coverage.sh` sets `SCCACHE_DISABLE=1`,
+  runs every workspace test binary and merges the profiles.
 
 ---
 
 ## 12. Contributor workflow
 
-- Run `cargo fmt`, then `cargo clippy --all-targets -- -D warnings` and
-  `cargo test` before pushing. The repository's `AGENTS.md` has the full rules.
+- Run `cargo fmt --all`, then `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo test --workspace` before pushing (or the `check-all`, `test-all`
+  and `clippy-all` aliases). The repository's `AGENTS.md` has the full rules.
 - Config fields change in three places: the struct, validation, and
   [`configuration.md`](configuration.md). Behaviour changes update
   [`../README.md`](../README.md) and the relevant `docs/` page.
@@ -920,48 +961,47 @@ the history stays readable.
 ## 15. Repository map
 
 ```text
-src/
-  main.rs           thin binary; dispatches hidden __console-relay / __autosnapshot
-  lib.rs            module tree and crate docs
-  shared/           dependency-free fs, process, path, text and numeric helpers
-  cli/              clap surface (args.rs), commands/, output, resolution
-  config/           schema, defaults, env, validate, presets (toolchains), deprecated keys
-                    form/ settings editor model
-  project/          create, import, clone, discovery, scan, assign, delete, fork
-                    registry.rs (private membership), workspace.rs (clone/worktree)
-  security/         tirith-core integration, workspace guardrails, shell scanner
-  network/          control and data TAP pools, addressing, firewall, marker,
-                    privilege, script, service (boot unit)
-  vm/
-    config/         vm.toml model and store
-    manager/        lifecycle: start, stop, plan, args, session, membership,
-                    snapshot, autosave, repair, cleanup, paths, process
-    registry.rs     VM listing and lookup
-    hypervisor/     Cloud Hypervisor REST client
-    cloud_init/     NoCloud seed, user-data, netplan, network config
-    virtiofs/       virtiofsd argv and process construction
-    images/         pins (assets.rs), download, verify
-    rootfs/         sparse raw and qcow2 growth
-  session/
-    ssh/            per-VM identity, known_hosts, client argv, title
-    relay/          detached serial relay (server, args)
-    console/        serial transport and attach
-    attach_bar/     status bar and output gate
-    logs/           store, tail, sanitize, prune
-    terminal/       ANSI-aware scrollback
-    snapshot/       snapshot metadata store and model
-    state/          recent and hidden projects
-  agent/
-    launch/         named commands and integrations (tmux, herdr)
-    profile/        harness profiles, toolchain configs, bundle, skill sync
-    provision/      install plans, first-boot script, progress watcher
-  diagnostics/
-    doctor/         host checks, permissions, setup plan
-    benchmark/      measured host cost
-  tui/
-    app/            state machine, keys, mouse, modals, effects handlers
-    ui/             ratatui renderer (screens, modals, widgets)
-    event_loop.rs   terminal loop; effects.rs, messages.rs, jobs.rs
+Cargo.toml            virtual workspace: crates/* members, workspace deps, patch, profiles
+.cargo/config.toml    sccache wrapper, mold linker (GNU targets), cargo aliases
+crates/
+  hegn/               thin binary (main.rs; dispatches hidden __console-relay, __autosnapshot,
+                      __idlewatch and __shutdown-checkpoint)
+                      plus a facade library (lib.rs) re-exporting the domain crates
+  hegn-shared/        lightweight fs, process, path, text and numeric helpers (std, dirs, libc)
+  hegn-config/        schema, defaults, env, validate, presets (toolchains), deprecated keys,
+                      launch schema (launch.rs), pins.rs, constants.rs
+                      vm/ vm.toml model and store
+  hegn-security/      tirith-core integration, workspace guardrails, shell scanner
+  hegn-project/       create, import, clone, discovery, scan, assign, delete, fork, resolve
+                      registry.rs (private membership), workspace.rs (clone/worktree)
+                      state/ recent and hidden-project persistence
+  hegn-session/       logs/ store, tail, sanitize, prune
+                      relay/ detached serial relay (server, args)
+                      ssh/ per-VM identity, known_hosts, client argv, title
+                      snapshot/ snapshot metadata store and model
+                      attach_bar/ status bar and output gate
+                      terminal/ ANSI-aware scrollback and key encoding
+  hegn-agent/         launch/ named commands and integrations (tmux, herdr)
+                      profile/ harness profiles, toolchain configs, bundle, skill sync
+                      provision/ install plans, first-boot script, progress watcher
+  hegn-network/       control and data TAP pools, addressing, firewall, marker,
+                      privilege, script, service (boot unit)
+  hegn-images/        asset status, download, verify; rootfs/ sparse raw and qcow2 growth
+  hegn-cloud-init/    NoCloud seed, user-data, netplan, network config
+  hegn-vm/            manager/ lifecycle: start, stop, plan, args, session, membership,
+                      snapshot, autosave, repair, cleanup, paths, process
+                      registry.rs VM listing and lookup
+                      hypervisor/ Cloud Hypervisor REST client
+                      virtiofs/ virtiofsd argv and process construction
+                      console/ serial transport and attach
+  hegn-diagnostics/   doctor/ host checks, permissions, setup plan
+                      benchmark/ measured host cost
+  hegn-completions/   shell detection, install paths and completion install helpers
+  hegn-tui-app/       app/ state machine, keys, mouse, modals, effects handlers
+                      form/ settings editor model
+  hegn-tui-ui/        ratatui renderer (screens, modals, widgets)
+  hegn-tui/           terminal loop; effects.rs, messages.rs, jobs.rs, launch.rs, terminal.rs
+  hegn-cli/           clap surface (args.rs), commands/, output, completion script generation
 scripts/
   update_vm_images.py   refresh upstream pins (used by CI)
 .github/workflows/

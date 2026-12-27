@@ -1,12 +1,35 @@
-[package]
-name = "hegn"
+[workspace]
+members = ["crates/*"]
+exclude = ["vendor/tirith-core"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 description = "Cloud Hypervisor sandbox manager and TUI for agentic coding"
 license = "GPL-3.0-or-later"
 rust-version = "1.89"
 
-[dependencies]
+[workspace.dependencies]
+# Internal crates
+hegn-agent = { path = "crates/hegn-agent" }
+hegn-cli = { path = "crates/hegn-cli" }
+hegn-cloud-init = { path = "crates/hegn-cloud-init" }
+hegn-completions = { path = "crates/hegn-completions" }
+hegn-config = { path = "crates/hegn-config" }
+hegn-diagnostics = { path = "crates/hegn-diagnostics" }
+hegn-images = { path = "crates/hegn-images" }
+hegn-network = { path = "crates/hegn-network" }
+hegn-project = { path = "crates/hegn-project" }
+hegn-security = { path = "crates/hegn-security" }
+hegn-session = { path = "crates/hegn-session" }
+hegn-shared = { path = "crates/hegn-shared" }
+hegn-tui = { path = "crates/hegn-tui" }
+hegn-tui-app = { path = "crates/hegn-tui-app" }
+hegn-tui-ui = { path = "crates/hegn-tui-ui" }
+hegn-vm = { path = "crates/hegn-vm" }
+
+# External crates
 anyhow = "1.0.105"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
@@ -29,7 +52,7 @@ tokio = { version = "1.54.2", features = ["full"] }
 toml = "1.2.3"
 unicode-width = "0.2.3"
 
-[dev-dependencies]
+# Dev-only
 tempfile = "3.27.0"
 
 # tirith-core 0.5.0 is the newest release, but its transitive dependencies
@@ -37,6 +60,12 @@ tempfile = "3.27.0"
 # vendored copy only updates those dependencies; see vendor/tirith-core/PATCHES.md
 [patch.crates-io]
 tirith-core = { path = "vendor/tirith-core" }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.release]
 opt-level = 3
