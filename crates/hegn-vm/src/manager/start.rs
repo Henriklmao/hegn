@@ -58,6 +58,16 @@ pub(super) fn prepare_guest_ssh(config: &Config, vm: &VmConfig) -> Result<(SshUs
     Ok((user, public_key))
 }
 
+/// Result of a start attempt that also records whether it resumed a snapshot.
+///
+/// A restored guest already passed cloud-init and harness provisioning, so
+/// callers waiting for SSH must not look for those markers in the new serial
+/// log: they will never appear.
+pub(super) struct StartOutcome {
+    pub report: VmReport,
+    pub resumed: bool,
+}
+
 impl VmManager {
     /// Boot every exported project, Cloud Hypervisor and the console relay.
     ///
@@ -65,6 +75,7 @@ impl VmManager {
     /// be diagnosed even when the guest never reached userspace.
     pub fn start(&self) -> Result<VmReport> {
         self.start_with_auto_resume(true)
+            .map(|outcome| outcome.report)
     }
 
     /// Boot without considering an automatic checkpoint.
@@ -73,20 +84,26 @@ impl VmManager {
     /// instead of restoring an older guest memory image.
     pub(crate) fn start_cold(&self) -> Result<VmReport> {
         self.start_with_auto_resume(false)
+            .map(|outcome| outcome.report)
     }
 
-    fn start_with_auto_resume(&self, auto_resume: bool) -> Result<VmReport> {
+    /// Start for an SSH attach that needs to know whether a snapshot resumed.
+    pub(super) fn start_for_ssh(&self) -> Result<StartOutcome> {
+        self.start_with_auto_resume(true)
+    }
+
+    fn start_with_auto_resume(&self, auto_resume: bool) -> Result<StartOutcome> {
         let result = self.start_inner(auto_resume);
         let paths = self.paths();
         // `start_inner` may fail before it creates the run directory.
         let _ = paths.ensure();
         let message = match &result {
-            Ok(report) => format!(
+            Ok(outcome) => format!(
                 "started vm={} members={} harness={} vm_pid={}",
-                report.vm,
-                report.members,
+                outcome.report.vm,
+                outcome.report.members,
                 self.vm.harness.label(),
-                report.vm_pid.unwrap_or(0)
+                outcome.report.vm_pid.unwrap_or(0)
             ),
             Err(err) => format!(
                 "start failed vm={} members={}: {err:#}",
@@ -100,7 +117,7 @@ impl VmManager {
         result.map_err(|err| anyhow::anyhow!("{err:#} (VM log: {})", paths.event_log.display()))
     }
 
-    fn start_inner(&self, auto_resume: bool) -> Result<VmReport> {
+    fn start_inner(&self, auto_resume: bool) -> Result<StartOutcome> {
         let paths = self.paths();
         // A missing VM is always a hard error: there is no host-process fallback.
         self.config.require_vm_assets()?;
@@ -234,7 +251,10 @@ impl VmManager {
                                         &format!("auto-resume from {} succeeded", snapshot.name),
                                     );
                                     self.clear_suspended_marker(&paths);
-                                    return self.status();
+                                    return Ok(StartOutcome {
+                                        report: self.status()?,
+                                        resumed: true,
+                                    });
                                 }
                                 Err(err) => append_event_log(
                                     &paths.event_log,
@@ -513,7 +533,10 @@ impl VmManager {
                 &format!("idle: could not start worker: {err:#}"),
             );
         }
-        Ok(report)
+        Ok(StartOutcome {
+            report,
+            resumed: false,
+        })
     }
 
     /// Drop the idle-suspend marker once the VM is actually running.

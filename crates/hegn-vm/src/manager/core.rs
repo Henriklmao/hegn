@@ -324,11 +324,13 @@ impl VmManager {
         self.wait_for_ssh(report, true)
     }
 
-    /// Probe SSH, optionally waiting for the cloud-init marker first.
+    /// Probe SSH, optionally waiting for the cloud-init and provisioning
+    /// markers first.
     ///
-    /// A running VM has already finished cloud-init; waiting for the marker in
-    /// its serial log would only add the full timeout when the log rotated.
-    fn wait_for_ssh(&self, report: &VmReport, wait_for_cloud_init: bool) -> Result<()> {
+    /// Only a fresh cold boot emits those markers on its serial log. A running
+    /// or snapshot-restored VM already finished both, so waiting for them
+    /// would block attach for minutes on a log that can never contain them.
+    fn wait_for_ssh(&self, report: &VmReport, fresh_boot: bool) -> Result<()> {
         if !self.config.cloud_init {
             return Ok(());
         }
@@ -353,7 +355,7 @@ impl VmManager {
         // Cloud-init rotates the guest host keys near the end of its run. Wait
         // for that marker before probing SSH; a missing or unreadable log is
         // not fatal, the SSH timeout below still applies.
-        if wait_for_cloud_init && let Some(log) = &report.serial_log {
+        if fresh_boot && let Some(log) = &report.serial_log {
             let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
                 if cloud_init_finished(log) {
@@ -395,7 +397,7 @@ impl VmManager {
                             self.vm.name
                         )
                     })?;
-                    if let Some(log) = &report.serial_log {
+                    if fresh_boot && let Some(log) = &report.serial_log {
                         self.wait_for_provision(log)?;
                     }
                     return Ok(());
@@ -483,8 +485,11 @@ impl VmManager {
             let report = self.status()?;
             return self.wait_for_ssh(&report, false);
         }
-        let report = self.start()?;
-        self.wait_for_guest_ssh(&report)
+        let outcome = self.start_for_ssh()?;
+        if outcome.resumed {
+            return self.wait_for_ssh(&outcome.report, false);
+        }
+        self.wait_for_guest_ssh(&outcome.report)
     }
 }
 
