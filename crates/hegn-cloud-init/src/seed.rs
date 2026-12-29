@@ -330,6 +330,7 @@ pub fn instance_id_with_generation(
     hasher.update(provision.script().as_bytes());
     hasher.update(update.plan_id().as_bytes());
     hasher.update(update.script().as_bytes());
+    hasher.update(update.systemd_unit().as_bytes());
     if let Some(profile) = profile {
         hasher.update(profile.manifest_id.as_bytes());
     }
