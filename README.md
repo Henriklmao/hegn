@@ -138,6 +138,27 @@ Full screen-by-screen reference: [TUI guide](docs/tui.md).
 
 ---
 
+## Automatic updates
+
+hegn tracks guest updates for harness CLIs, apt packages and toolchains. The default
+`[updates] mode = "prompt"` checks automatically and asks before applying; `"off"` disables
+automatic checks and `"security"` applies eligible security updates only while the VM is idle.
+Major upgrades are never automatic, `prime-agent` updates stay manual, and custom toolchains opt
+in with `update = [...]`. Pre-update backups use reflinks (no full-copy fallback; opt out with
+`backup = "none"`), stopped VMs are never booted for updates, and after upgrading hegn restart a
+VM or run `hegn vm apply <vm>` to install the current guest helper.
+
+```bash
+hegn update status             # local policy, pending updates, backups, base-image freshness
+hegn update apply --vm <vm>    # apply pending guest updates to a running VM
+hegn images update             # advance old default image pins (no automatic VM rebuild)
+```
+
+See [Configuration](docs/configuration.md), [TUI guide](docs/tui.md#updates) and the
+[CLI reference](docs/cli-reference.md#updates).
+
+---
+
 ## Documentation
 
 | Guide | Covers |
