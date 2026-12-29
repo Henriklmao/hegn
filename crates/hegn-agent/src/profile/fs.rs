@@ -202,15 +202,44 @@ impl DirFd {
         Ok(())
     }
 
+    pub(crate) fn chmod_entry_at(&self, name: &OsStr, mode: u32) -> Result<()> {
+        let c_name = c_name(name)?;
+        let rc = unsafe { libc::fchmodat(self.fd.as_raw_fd(), c_name.as_ptr(), mode, 0) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("failed to change permissions of {name:?}"));
+        }
+        Ok(())
+    }
+
     /// Recursively remove `name` below this directory descriptor without ever
     /// following symlinks.
     pub(crate) fn remove_entry_at(&self, name: &OsStr) -> Result<()> {
+        let mut visited = 0usize;
+        self.remove_entry_at_inner(name, 0, &mut visited)
+    }
+
+    fn remove_entry_at_inner(&self, name: &OsStr, depth: usize, visited: &mut usize) -> Result<()> {
+        if depth > MAX_REMOVE_DEPTH {
+            bail!(
+                "refusing to remove guest directory tree: too deep (max depth {MAX_REMOVE_DEPTH})"
+            );
+        }
+        *visited += 1;
+        if *visited > MAX_REMOVE_ENTRIES {
+            bail!(
+                "refusing to remove guest directory tree: too many entries (max {MAX_REMOVE_ENTRIES})"
+            );
+        }
         match self.kind_at(name)? {
             None => Ok(()),
             Some(EntryKind::Dir) => {
+                // A guest can leave a mode 0000 directory behind; as the owner
+                // of the share we can restore access before opening it.
+                let _ = self.chmod_entry_at(name, 0o700);
                 let child = self.open_dir_at(name)?;
                 for entry in child.entries()? {
-                    child.remove_entry_at(&entry)?;
+                    child.remove_entry_at_inner(&entry, depth + 1, visited)?;
                 }
                 drop(child);
                 self.rmdir_at(name)
@@ -224,7 +253,11 @@ impl DirFd {
     /// traversing it.
     pub(crate) fn ensure_real_dir_at(&self, name: &OsStr) -> Result<Self> {
         match self.kind_at(name)? {
-            Some(EntryKind::Dir) => {}
+            Some(EntryKind::Dir) => {
+                // Repair a mode-0000 directory before `open_dir_at` needs to
+                // traverse it; ignore errors and let the open report them.
+                let _ = self.chmod_entry_at(name, 0o700);
+            }
             Some(_) => self.unlink_at(name)?,
             None => {}
         }
@@ -284,6 +317,9 @@ pub(crate) fn temporary_name() -> String {
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!(".hegn-sync-{}-{seq}", std::process::id())
 }
+
+const MAX_REMOVE_DEPTH: usize = 32;
+const MAX_REMOVE_ENTRIES: usize = 4096;
 
 fn c_name(name: &OsStr) -> Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| anyhow::anyhow!("file name contains a NUL byte"))
@@ -497,6 +533,36 @@ pub(super) fn copy_open_source_to_file(
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn remove_entry_at_rejects_deep_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut nested = dir.path().join("root");
+        fs::create_dir(&nested).unwrap();
+        for level in 0..40 {
+            nested = nested.join(format!("level-{level}"));
+            fs::create_dir(&nested).unwrap();
+        }
+        let root = DirFd::open_root(dir.path()).unwrap();
+        let err = root.remove_entry_at(OsStr::new("root")).unwrap_err();
+        assert!(format!("{err:#}").contains("too deep"), "{err:#}");
+        assert!(dir.path().join("root").is_dir());
+    }
+
+    #[test]
+    fn remove_entry_at_removes_mode_0000_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("file"), b"guest").unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let root = DirFd::open_root(dir.path()).unwrap();
+        root.remove_entry_at(OsStr::new("outer")).unwrap();
+        assert!(!dir.path().join("outer").exists());
+    }
 
     #[test]
     fn write_private_creates_0600_files_and_refuses_symlinks() {
