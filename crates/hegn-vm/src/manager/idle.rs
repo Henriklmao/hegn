@@ -81,7 +81,17 @@ pub fn has_ssh_session(tcp4: &str, tcp6: &str, guest_ip: Ipv4Addr) -> bool {
     established_peers(tcp4)
         .into_iter()
         .chain(established_peers(tcp6))
-        .any(|peer| peer.address == guest && peer.port == SSH_PORT)
+        .any(|peer| peer_matches_guest(peer.address, guest) && peer.port == SSH_PORT)
+}
+
+fn peer_matches_guest(peer: IpAddr, guest: IpAddr) -> bool {
+    peer == guest
+        || match peer {
+            IpAddr::V6(address) => address
+                .to_ipv4_mapped()
+                .is_some_and(|mapped| IpAddr::V4(mapped) == guest),
+            IpAddr::V4(_) => false,
+        }
 }
 
 fn parse_peer(field: &str) -> Option<TcpPeer> {
@@ -599,6 +609,20 @@ mod tests {
         );
         assert!(has_ssh_session(&raw, "", Ipv4Addr::new(10, 214, 0, 2)));
         assert!(!has_ssh_session(&raw, "", Ipv4Addr::new(10, 214, 0, 3)));
+    }
+
+    #[test]
+    fn ssh_detects_ipv4_mapped_ipv6_peers() {
+        let raw = format!(
+            "{TCP_HEADER}\n\
+             0: 00000000000000000000000001000000:C350 0000000000000000FFFF00000200D60A:0016 01 00000000:00000000 00:00000000 00000000 0 0 1 1"
+        );
+        assert_eq!(
+            established_peers(&raw)[0].address,
+            IpAddr::V6("::ffff:10.214.0.2".parse().unwrap())
+        );
+        assert!(has_ssh_session("", &raw, Ipv4Addr::new(10, 214, 0, 2)));
+        assert!(!has_ssh_session("", &raw, Ipv4Addr::new(10, 214, 0, 3)));
     }
 
     #[test]
