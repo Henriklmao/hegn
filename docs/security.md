@@ -82,6 +82,60 @@ The scanner is a fail-closed guardrail, not a full shell interpreter:
 
 ---
 
+## Automatic updates and the guest helper
+
+Guest updates run through a root-owned helper inside the guest, driven by the
+host over the profile share:
+
+- **Static helper script.** Cloud-init installs `/usr/local/sbin/hegn-update`
+  (`0700`, root) and `hegn-update.service` (`0644`, root). The script is
+  generated from the deterministic `UpdatePlan` and contains only validated
+  plan values: the harness enum/package, profile `update` commands validated by
+  the profile schema, and the plan id. Runtime request ids, selections, package
+  names and versions are never interpolated into the script.
+- **Enum/id-only control requests.** The control directory
+  `/run/hegn/profile/control` (`0700`) is writable by guest root so the helper
+  can answer. Host requests contain only a protocol version, a random 32-hex
+  request id, an operation enum (`check`, `apply`, `sync`, `thaw`), category
+  enums (`harness`, `packages`, `toolchains`), package scope (`security`,
+  `all`) and an `allow_major` boolean. They never contain package names or shell
+  fragments. Unknown fields or invalid values are rejected.
+- **No command execution from the channel.** A compromised guest root can
+  choose between the fixed operations/categories and can tamper with files in
+  its own share, but the host never treats request/result content as commands.
+  The helper runs a fixed script with fixed apt/harness/toolchain steps;
+  package names come from guest `apt` output or tables, not from host request
+  text.
+- **Bounded, symlink-safe result handling.** The host accesses the control
+  directory and files with `DirFd` traversal and `O_NOFOLLOW`. It refuses
+  symlinks and non-regular files, bounds `result.json` at 64 KiB (helper
+  metadata at 4 KiB), deserializes strictly with unknown fields rejected,
+  ignores stale ids/versions, checks the expected request id, and removes
+  request/result only after a matching fresh answer. Malformed or oversized
+  results are surfaced as errors, not silently parsed.
+- **Guest text is display-only.** Guest messages and `hegn-update:` serial
+  progress lines are length-limited and control-character filtered before
+  display. They are never executed on the host.
+- **Backup before changes, fail closed.** With the default `backup = "reflink"`
+  the host freezes/syncs the guest briefly, takes a reflink (`FICLONE`) copy of
+  the rootfs, then thaws it before applying. If reflink is unavailable (for
+  example on ext4), the apply aborts before any change with a message naming
+  `backup = "none"` as the explicit opt-out; there is no silent full-copy
+  fallback.
+- **Apt scope.** Guest-kernel packages (`linux-image-*`, `linux-headers-*`,
+  `linux-generic*`, `linux-modules-*`, `linux-firmware`, `grub*`, `shim*`) are
+  excluded from apt updates because the kernel comes from the host. No
+  `autoremove` is run, so user-installed tools are not removed. Automatic
+  security mode upgrades only security packages and non-major harness patches.
+- **Major upgrades are never automatic.** Major harness upgrades require an
+  explicit `--major`, `allow_major = true`, or modal opt-in. `prime-agent` is
+  manual-only and never auto-applied.
+- **`network = "off"`.** Checks do not leave the guest; the stored state records
+  `network is off` and no guest updates/fingerprint (status shows the reason).
+  There is no retry storm.
+
+---
+
 ## Input that bypasses the guardrails
 
 - **SSH sessions & `--serial`:** `hegn attach`, `hegn open`, herdr/tmux tabs, and `--serial` send
@@ -98,10 +152,18 @@ The scanner is a fail-closed guardrail, not a full shell interpreter:
 - **Profiles & skills:** Harness profiles apply as root in the guest, so package names, env vars,
   file modes, and guest target paths are validated on the host. Skills are **copied** into a
   per-VM private share (`/run/hegn/profile`) — host skill dirs are never mounted. `skills sync-back`
-  copies regular files only and skips symlinks.
+  copies regular files only and skips symlinks. Profile `update` commands are validated static
+  one-line shell commands; the control subdirectory is `0700`.
+- **Update state & backups:** `<vm>/updates.json` and `<vm>/base-image.json` are private (`0600`),
+  bounded, symlink-safe reads, and atomic writes. Pre-update backups live in a `0700` directory as
+  `0600` regular files; restore refuses anything outside the VM's backup directory.
+- **Host tools:** `hegn update check` runs read-only local version/package queries without root,
+  network sync or installation; the cached report is `0600` in `state_dir/host-tools.json`.
 - **VM images:** Downloaded over HTTPS only (no embedded credentials, no HTTPS→HTTP downgrade) and
   atomically installed only after matching the pinned SHA-256 (`--allow-unverified` required for
-  unhashed images).
+  unhashed images). `hegn images update` only rewrites pins matching a compiled-in or historical
+  default, leaves customized values untouched, backs up `config.toml` as `0600`, and writes the new
+  config atomically.
 - **Guest rootfs:** Writable and persistent across sessions for that VM.
 
 ---
@@ -111,6 +173,10 @@ The scanner is a fail-closed guardrail, not a full shell interpreter:
 - The network guard restricts destination ports/IPs; it does **not** inspect HTTPS payloads.
 - Automatic checkpoints restore RAM/CPU only, not disk contents.
 - Changing VM membership requires `hegn vm apply` (restarts the VM and stops running agents).
+- Update checks and automatic security applies never boot a stopped VM; a guest without the current
+  update helper must be restarted once (`hegn vm apply`) after upgrading hegn.
+- Custom toolchains without `update` commands are not automatically updatable; `prime-agent` stays
+  manual-only.
 - No per-project isolation inside a single VM.
 
 Developer invariants and threat notes:
