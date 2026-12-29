@@ -579,6 +579,26 @@ pub enum ActionId {
     QuitLeave,
     /// Quit prompt: toggle "Remember for this VM".
     ToggleRemember,
+    /// Check the selected VM for guest updates.
+    CheckUpdates,
+    /// Open the apply-updates modal for the selected VM.
+    ApplyUpdates,
+    /// Show the persisted update status modal.
+    UpdateStatus,
+    /// Move the update modal cursor up one row.
+    UpdateModalUp,
+    /// Move the update modal cursor down one row.
+    UpdateModalDown,
+    /// Toggle the update modal row under the cursor.
+    UpdateModalToggle,
+    /// Toggle the "allow major updates" row.
+    UpdateModalToggleMajor,
+    /// Apply the selected updates from the update modal.
+    UpdateModalApply,
+    /// Close the update modal, mark the fingerprint prompted and resume attach.
+    UpdateModalClose,
+    /// Re-run the update check from the update modal.
+    UpdateModalRetry,
 }
 
 /// One entry in the action palette. `shortcut` is documentation only; the
@@ -670,6 +690,21 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
         label: "Refresh projects and VMs",
         action: ActionId::Refresh,
         shortcut: Some("r"),
+    },
+    PaletteAction {
+        label: "Check for updates",
+        action: ActionId::CheckUpdates,
+        shortcut: Some("u"),
+    },
+    PaletteAction {
+        label: "Apply updates…",
+        action: ActionId::ApplyUpdates,
+        shortcut: None,
+    },
+    PaletteAction {
+        label: "Update status",
+        action: ActionId::UpdateStatus,
+        shortcut: None,
     },
     PaletteAction {
         label: "New snapshot",
