@@ -107,6 +107,97 @@ Notes:
 - `vm delete` and `vm rebuild` ask for confirmation in a terminal. `--yes` skips
   the prompt. With `--json`, pass `--yes`.
 
+## Updates
+
+| Command | What it does |
+| --- | --- |
+| `hegn update status [--vm VM]` | Show local update policy, last check, pending updates, last apply, backups, base-image freshness and cached host-tool updates. Never uses the network or boots a VM. |
+| `hegn update check [--vm VM \| --all]` | Ask running VMs for available guest updates and refresh the local host-tool cache. |
+| `hegn update apply [--vm VM] [--category harness,packages,toolchains] [--security-only] [--major] [--dry-run] [--yes]` | Apply selected guest updates to running VMs. |
+| `hegn update rollback VM [--yes]` | Restore the newest pre-update backup of a VM. `VM` can be a VM name, project name or project path. |
+
+All four accept `--json`. Examples:
+
+```bash
+hegn update status --vm dev --json
+hegn update check --all
+hegn update apply --vm dev --category harness,packages --dry-run
+hegn update apply --vm dev --security-only --yes
+hegn update apply --vm dev --major
+hegn update rollback dev --yes --json
+```
+
+Flags:
+
+| Command | Flags |
+| --- | --- |
+| `status` | `--vm VM` (only this VM) |
+| `check` | `--vm VM` (only this VM; must be running), `--all` (the default; conflicts with `--vm`) |
+| `apply` | `--vm VM`, `--category LIST` (repeatable and comma-separated: `harness`, `packages`, `toolchains`; default all), `--security-only` (limit apt upgrades to security packages and skip manual-only harness installers), `--major` (allow major-version harness upgrades), `--dry-run` (show the plan, change nothing), `--yes` (skip confirmation) |
+| `rollback` | `--yes` (skip confirmation) |
+
+Behavior:
+
+- **`status`** reads only local state (`<vms_dir>/<vm>/updates.json`, backups and
+  `<vm>/base-image.json`). Without `--vm` it prints every VM; an unknown VM is an
+  error. Base-image status is `current`, `outdated` (with "rebuild recommended"),
+  or `unknown` for VMs without provenance. Host tools come from the cached
+  read-only report; `status` never runs package-manager probes itself.
+- **`check`** refreshes the local host-tool report and asks each running VM over
+  the guest helper. Without `--vm`/`--all` it checks every running VM and skips
+  stopped ones with a stderr note; `--vm` fails if that VM is stopped. It never
+  boots a stopped VM. With `--vm`, helper or protocol errors fail the command;
+  without it, individual failures are reported, other VMs continue, and the
+  command exits `1` if any check failed. A missing or stale helper reports
+  `helper_ready: false` with a restart/`hegn vm apply <vm>` hint. With
+  `network = "off"`, the result records reason `network is off` and no guest
+  updates without contacting the guest.
+- **`apply`** requires running VMs; without `--vm` it applies to every running VM
+  and skips stopped ones. With `--vm`, a stopped VM is an error. An interactive
+  terminal without `--yes` asks once per VM; with `--json` or no terminal,
+  non-dry-run applies require `--yes`. `--dry-run` plans from the stored state
+  (running a check first if the VM was never checked), takes no update lock,
+  creates no backup and does not advance `update_epoch`. A real apply takes
+  `run/update.lock`, freezes/syncs the guest and creates a reflink backup when
+  `backup = "reflink"`, runs categories in the order harness → packages →
+  toolchains, records the result and increments `update_epoch`. If the guest
+  fails and the host restores the backup, the VM is restarted and the command
+  exits `1`; a successful guest harness rollback also leaves the result
+  `rolled_back` and exits `1`.
+- **`rollback`** restores the newest backup under `<vm>/backups/`. A running VM
+  is stopped without a snapshot, restored and restarted; a stopped VM restores
+  the rootfs immediately and applies it on the next start. The backup is kept
+  and `update_epoch` is incremented. Without a backup the command fails.
+- `open`, `attach`, `launch` and `vm shell` print one stderr hint line when
+  stored state has pending guest updates and the effective mode is not `"off"`:
+  `hegn: 3 update(s) available (2 security, 1 harness patch(es)) – hegn update apply <vm>`.
+  It is skipped with `--json` and when stderr is not a TTY. It does not check
+  online or boot a VM.
+
+### Update JSON output
+
+`status --vm VM` prints one object; without `--vm` it prints an array (`[]` when
+there are no VMs). `check` always prints an array. `apply` prints one object
+when there is one outcome, otherwise an array (`[]` when no running VMs). The
+fields are:
+
+| Key | Meaning |
+| --- | --- |
+| `vm`, `running` | VM name and whether it is running (`status` only). |
+| `policy` | Effective policy: `mode`, `check_interval_hours`, `prompt_on_attach`, `backup`, `backup_keep`, `allow_major`. |
+| `state` | Persisted update state: `version`, `checked_at`, `source` (`start`, `idle`, `manual`), `entries`, `fingerprint`, `prompted_fingerprint`, `last_apply`, `update_epoch`, `reason`, `auto_blocked_fingerprint`. |
+| `entries.harness` | Array of `{name, current, available, major, manual_only}`. |
+| `entries.packages` | `{security, regular, names}`. |
+| `entries.toolchains` | Array of `{slug, available, current, latest}`. |
+| `entries.base_image` | `{status, outdated, rebuild_recommended, note}`. |
+| `entries.host_tools` | Array of `{name, installed, available, package, manager}`. |
+| `last_apply` | `null` or `{at, selection, result, backup}`; `result` is `ok`, `failed` or `rolled_back`. |
+| `backups` | `status` only: `[{path, created_at, size_bytes}]`, newest first. |
+| `base_image` | `status` only: `{status, note}`. |
+| `host_tools` | Cached/refreshed host report or `null` (`version`, `checked_at`, `package_manager`, `tools`). |
+| `helper_ready`, `message` | `check` only: whether the guest helper matched the current plan and any reason/hint. |
+| `dry_run`, `planned`, `ok`, `rolled_back`, `backup`, `messages` | `apply`/`rollback` result; `planned` is the category list, `backup` is a path or `null`. |
+
 ## Sessions
 
 | Command | What it does |
@@ -240,6 +331,7 @@ use `--dry-run` first.
 | `hegn images status` | Show image paths, presence and sizes. |
 | `hegn images download` | Download missing kernel and rootfs images. Checksums are pinned. |
 | `hegn images verify` | Hash the installed images and compare them with the pinned SHA-256. |
+| `hegn images update` | Advance old default image pins in `config.toml` to the compiled-in pins and download missing images. |
 
 `images download` flags:
 
@@ -249,6 +341,48 @@ use `--dry-run` first.
 | `--allow-unverified` | Download even when no SHA-256 is configured. Unsafe. |
 
 `images verify` exits `1` if an image is missing or does not match its hash.
+
+#### `images update`
+
+```bash
+hegn images update --check          # print the plan; write and download nothing
+hegn images update --yes            # update outdated pins, then download/verify images
+hegn images update --yes --no-download
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `--check` | Print the planned pin changes as a table or JSON and exit without writing `config.toml` or creating directories. |
+| `--no-download` | Rewrite outdated pins but skip downloading missing images. |
+| `--yes` | Apply without the interactive confirmation. Required with `--json` or without a TTY when the config would change. |
+
+Each configured kernel/rootfs pair is classified against the compiled-in pin and
+`PIN_HISTORY` (superseded defaults appended by `scripts/update_vm_images.py`):
+
+- `current`: already matches the compiled-in pin; unchanged.
+- `outdated`: matches a superseded historical pin; advanced to the current URL,
+  SHA-256, rootfs format and (when the image still lives at the default
+  `<images_dir>/<old-artifact>` path) the new artifact path. A custom configured
+  image path is kept.
+- `customized`: matches neither; reported and **never** rewritten.
+
+When the plan changes anything, hegn first copies `config.toml` to a private
+`config.toml.bak-<YYYYMMDD-HHMMSS>` (`-N` on collision, mode `0600`), then
+rewrites the config atomically (`0600`). Symlinked or non-regular configs are
+refused. Rewriting drops TOML comments, and the command prints a note saying so
+on stderr. A missing config is created without a backup. Afterwards (also when
+the pins were already current) hegn downloads missing assets for the resulting
+config unless `--no-download` is given, checking each new download against its
+pinned SHA-256. Existing files are skipped. It never rebuilds existing VMs;
+after a pin update their `base-image.json` compares as outdated and
+`hegn update status` recommends a manual `hegn vm rebuild`.
+
+`images update --json` prints `changed`, `written`, `backup` (path or `null`),
+`path`, `items` and `assets` (asset statuses, or `null` with `--check` /
+`--no-download`). Each item has `asset`, `state` (`current`, `outdated`,
+`customized`), `current_url`, `current_sha256`, `current_path`, `target_url`,
+`target_sha256`, `target_path` and `target_format`. Asset status entries have
+`name`, `path`, `url`, `sha256`, `exists` and `size_bytes`.
 
 ### Guest network guard
 
@@ -353,7 +487,7 @@ require the explicit flag (`--vm`/`--solo`, `--yes`, `--delete-files` or
 | Code | Meaning |
 | --- | --- |
 | `0` | Success. |
-| `1` | Error. Also `check` blocked a command, `doctor` found a failed required check, or `images verify` found a missing or mismatched image. |
+| `1` | Error. Also `check` blocked a command, `doctor` found a failed required check, `images verify` found a missing or mismatched image, `update check` had a failed non-explicit VM check, `update apply` had a failed or rolled-back outcome, or `update rollback` failed. |
 | `2` | `check` warned about a command. |
 | remote code | `open --command`, `attach --command` and `vm shell` return the remote command's exit code. |
 
