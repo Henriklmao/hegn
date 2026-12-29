@@ -100,6 +100,14 @@ default     = "harness"                     # "harness" | "shell" | command name
 integration = "auto"                        # "auto" | "embedded" | "external" | "tmux" | "herdr"
 auto_start  = true
 
+[updates]
+mode                 = "prompt"             # "off" | "prompt" | "security"
+check_interval_hours = 24                   # 1–720 hours between checks
+prompt_on_attach     = true                 # ask before applying updates on attach
+backup               = "reflink"            # "reflink" | "none"
+backup_keep          = 1                    # 1–5 pre-update backups per VM
+allow_major          = false                # true: allow major guest upgrades
+
 # [[launch.commands]]
 # name        = "review"
 # command     = "opencode"
@@ -122,6 +130,10 @@ auto_start  = true
   checkbox writes the chosen action to that VM's `vm.toml` and never to `config.toml`.
 - `network = "off"` still attaches the SSH control TAP (`hegnc<i>`); only the data NIC, default
   route, and DNS are omitted.
+- **Automatic updates (`[updates]`):** `mode` is `"prompt"` by default (`"off"`, `"prompt"`, or
+  `"security"`). `check_interval_hours` must be between `1` and `720` (default `24`),
+  `backup_keep` between `1` and `5` (default `1`), and `backup` is `"reflink"` or `"none"`.
+  Major guest upgrades stay disabled unless `allow_major = true`.
 - **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →
   `share_tag_prefix`, `guest_mount` → `guest_projects_base`) still parse with a stderr/doctor
   warning; rewrite them to the modern names.

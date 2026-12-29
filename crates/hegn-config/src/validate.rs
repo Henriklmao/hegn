@@ -147,6 +147,7 @@ impl Config {
             }
         }
         self.launch.validate()?;
+        self.updates.validate()?;
         validate_local_endpoints(&self.local_endpoints)?;
         if !self.local_endpoints.is_empty() && self.network != NetworkMode::Guarded {
             bail!("local_endpoints need guarded networking; set network = \"guarded\"");

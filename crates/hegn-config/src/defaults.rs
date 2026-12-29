@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use crate::launch::LaunchConfig;
+use crate::updates::UpdateConfig;
 
 use super::Config;
 use super::types::{BackendKind, Harness, NetworkMode, QuitAction, SecurityMode, VirtiofsSandbox};
@@ -62,6 +63,7 @@ impl Default for Config {
             idle_cpu_percent: 5,
             quit_action: QuitAction::Ask,
             security: SecurityMode::Enforce,
+            updates: UpdateConfig::default(),
         }
     }
 }
