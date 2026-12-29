@@ -445,6 +445,10 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
         tracker.set_policy(policy.timeout, policy.cpu_threshold);
 
         let paths = manager.paths();
+        if super::update_lock::in_progress(&paths) {
+            tracker.reset();
+            continue;
+        }
         let Some(session) = manager.session() else {
             tracker.reset();
             continue;

@@ -210,6 +210,14 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
             Ok(_) => continue,
             Err(_) => return Ok(()),
         }
+        let paths = manager.paths();
+        if super::update_lock::in_progress(&paths) {
+            append_event_log(
+                &paths.event_log,
+                "autosnapshot: skipped while an update is running",
+            );
+            continue;
+        }
         let snapshot_name = suggested_name();
         match runtime.block_on(manager.create_snapshot_tagged(&snapshot_name, Some(AUTOSAVE_NOTE)))
         {
@@ -218,14 +226,14 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
                     SnapshotStore::new(&config.snapshots_dir).prune_autosaves(name, policy.keep)
                 {
                     append_event_log(
-                        &manager.paths().event_log,
+                        &paths.event_log,
                         &format!("autosnapshot: could not prune old checkpoints: {err:#}"),
                     );
                 }
             }
             Err(err) => {
                 append_event_log(
-                    &manager.paths().event_log,
+                    &paths.event_log,
                     &format!("autosnapshot: snapshot failed: {err:#}"),
                 );
                 // A stopped VMM will never recover on its own; leave instead
