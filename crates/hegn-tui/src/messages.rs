@@ -51,6 +51,13 @@ pub(super) enum ScanMessage {
         vm: String,
         note: String,
     },
+    /// `hegn vm apply` failed. When `restarted` is true the VM is already
+    /// running the new config and only the post-boot readiness check failed.
+    VmApplyFailed {
+        vm: String,
+        error: String,
+        restarted: bool,
+    },
     /// `vm` stopped; any first-boot provisioning progress is stale now.
     VmStopped {
         vm: String,
@@ -205,9 +212,14 @@ mod tests {
                 error: "sshd did not start".into(),
                 request: 1,
             },
+            ScanMessage::VmApplyFailed {
+                vm: "rust".into(),
+                error: "harness setup failed".into(),
+                restarted: true,
+            },
             ScanMessage::JobFinished(1),
         ];
-        assert_eq!(messages.len(), 22);
+        assert_eq!(messages.len(), 23);
 
         if let ScanMessage::Started {
             console,
@@ -247,7 +259,8 @@ mod tests {
             matches!(&messages[18], ScanMessage::Error(_)),
             matches!(&messages[19], ScanMessage::SshReady { .. }),
             matches!(&messages[20], ScanMessage::SshFailed { .. }),
-            matches!(&messages[21], ScanMessage::JobFinished(1)),
+            matches!(&messages[21], ScanMessage::VmApplyFailed { .. }),
+            matches!(&messages[22], ScanMessage::JobFinished(1)),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }
