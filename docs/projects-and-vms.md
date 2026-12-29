@@ -43,7 +43,8 @@ In the TUI (`hegn`), everything starts from the **Dashboard** or the **VM screen
   automatically. In the TUI, that first assignment also applies/boots the VM right away.
 - **Applying changes:** Assigning, detaching, changing `primary`, or editing `vm.toml` does not
   affect a running VM until you restart it (`A` or `hegn vm apply <vm>`). `apply` stops running
-  agents and SSH sessions.
+  agents and SSH sessions; an attach started during the restart waits for it and reuses the new
+  boot instead of failing. Re-provisioning on the existing rootfs is idempotent.
 - **Rebuilding rootfs:** Changing `harness` or `extra_packages` does not rewrite an existing rootfs.
   Install tools manually in the guest or run `hegn vm rebuild <vm>` to reset from the base image.
 - **Worktrees inherit VM:** A git worktree always shares its parent's VM and cannot be assigned,
