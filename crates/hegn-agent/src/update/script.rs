@@ -69,6 +69,11 @@ HARNESS_MANAGER={manager}
 HARNESS_PACKAGE={package}
 HARNESS_IGNORE_SCRIPTS={ignore_scripts}
 TOOLCHAIN_COUNT={toolchain_count}
+EXCLUDE_PKG_RE='^linux-(image|headers|generic|modules|firmware|virtual|kvm|signed|hwe|lowlatency|oem|cloud|intel|raspi|aws|gcp|azure|oracle|ibm|riscv|nvidia|starfive|allwinner|tools|base|realtime|gke)(-|$)
+^grub
+^shim
+^initramfs-tools
+^systemd-boot'
 
 "#,
         plan_id = plan.plan_id(),
@@ -326,21 +331,41 @@ PY
 
 "##;
 
-const SCRIPT_HELPERS: &str = r##"classify_apt() {
-  python3 - "$STATE/updates.json" "$STATE/apt-sim.txt" "$STATE/apt-security.txt" "$STATE/apt-all.txt" <<'PY'
+const SCRIPT_HELPERS: &str = r##"hold_excluded_packages() {
+  python3 - "$EXCLUDE_PKG_RE" <<'PY'
+import re, subprocess, sys
+patterns = [re.compile(line) for line in sys.argv[1].splitlines() if line]
+try:
+    out = subprocess.run(
+        ["dpkg-query", "-W", "-f=${Package}\t${Status}\n"],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    ).stdout
+except Exception:
+    out = ""
+held = []
+for line in out.splitlines():
+    if "\t" not in line:
+        continue
+    pkg, status = line.split("\t", 1)
+    if "install ok installed" not in status:
+        continue
+    if any(pattern.match(pkg) for pattern in patterns):
+        held.append(pkg)
+print("\n".join(sorted(set(held))))
+PY
+}
+
+classify_apt() {
+  python3 - "$STATE/updates.json" "$STATE/apt-sim.txt" "$STATE/apt-security.txt" "$STATE/apt-all.txt" "$EXCLUDE_PKG_RE" <<'PY'
 import json, os, re, sys
-updates_path, sim_path, sec_path, all_path = sys.argv[1:5]
+updates_path, sim_path, sec_path, all_path, exclude_re = sys.argv[1:6]
 try:
     lines = open(sim_path, encoding="utf-8", errors="replace").read().splitlines()
 except OSError:
     lines = []
-exclude = (
-    re.compile(r"^linux-(image|headers|generic|modules|firmware|virtual|kvm|signed|hwe|lowlatency|oem|cloud|intel|raspi)"),
-    re.compile(r"^grub"),
-    re.compile(r"^shim"),
-    re.compile(r"^initramfs-tools"),
-    re.compile(r"^systemd-boot"),
-)
+exclude = tuple(re.compile(line) for line in exclude_re.splitlines() if line)
 name_re = re.compile(r"^[a-z0-9][a-z0-9+.:-]*$")
 sec_re = re.compile(r"\([^)]*-security[^)]*\)")
 found = {}
@@ -843,6 +868,22 @@ const SCRIPT_APPLY_PACKAGES: &str = r##"apply_packages_step() {
       return 1
     fi
   fi
+  # Hold installed kernel/boot packages so a transitive dependency cannot
+  # upgrade them; the guest kernel always comes from the host. Best effort:
+  # if apt-mark is unavailable the classify filter still excludes them.
+  local held hold_pkg
+  local hold_pkgs=()
+  held=$(hold_excluded_packages 2>/dev/null || true)
+  while IFS= read -r hold_pkg; do
+    [ -n "$hold_pkg" ] || continue
+    case "$hold_pkg" in
+      *[!a-z0-9+.:_-]*) continue ;;
+    esac
+    hold_pkgs+=("$hold_pkg")
+  done <<< "$held"
+  if [ "${#hold_pkgs[@]}" -gt 0 ]; then
+    apt-mark hold "${hold_pkgs[@]}" >/dev/null 2>&1 || true
+  fi
   if ! apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=300 -s upgrade > "$STATE/apt-sim.txt" 2>/dev/null; then
     APPLY_ERROR="offline"
     return 1
@@ -1132,12 +1173,15 @@ mod tests {
         assert!(script.contains("apt_install"));
         assert!(script.contains("Acquire::ForceIPv4"));
         assert!(script.contains(
-            "^linux-(image|headers|generic|modules|firmware|virtual|kvm|signed|hwe|lowlatency|oem|cloud|intel|raspi)"
+            "^linux-(image|headers|generic|modules|firmware|virtual|kvm|signed|hwe|lowlatency|oem|cloud|intel|raspi|aws|gcp|azure|oracle|ibm|riscv|nvidia|starfive|allwinner|tools|base|realtime|gke)(-|$)"
         ));
         assert!(script.contains("^grub"));
         assert!(script.contains("^shim"));
         assert!(script.contains("^initramfs-tools"));
         assert!(script.contains("^systemd-boot"));
+        assert!(script.contains("hold_excluded_packages"));
+        assert!(script.contains("apt-mark hold"));
+        assert!(script.contains("install ok installed"));
         assert!(script.contains("-security"));
         assert!(!script.contains("\"-security\" in line"));
         assert!(!script.contains("autoremove"));
