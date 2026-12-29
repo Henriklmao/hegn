@@ -59,7 +59,7 @@ mod start;
 mod status;
 mod stop;
 pub mod suspended;
-#[allow(dead_code)]
+pub mod update;
 mod update_lock;
 pub mod update_state;
 mod util;
@@ -73,6 +73,10 @@ pub use process::{process_alive, process_matches};
 pub use session::{SessionRecord, VmReport};
 pub use stop::StopOptions;
 pub use suspended::{SuspendReason, SuspendedRecord};
+pub use update::{
+    APPLY_TIMEOUT, ApplyOptions, ApplyOutcome, CHECK_TIMEOUT, HelperState, POLL_INTERVAL,
+    SERIAL_PROGRESS_PREFIX, SYNC_TIMEOUT, UpdateCheckOutcome, UpdateStatus,
+};
 
 /// Whether `vm` currently has a live Cloud Hypervisor process.
 ///

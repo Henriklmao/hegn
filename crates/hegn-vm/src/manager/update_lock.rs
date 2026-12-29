@@ -56,6 +56,8 @@ pub(crate) fn try_acquire(paths: &VmPaths) -> Result<Option<UpdateLockGuard>> {
 ///
 /// A missing or unopenable lock file is reported as not in progress so idle
 /// workers are not blocked forever by a stale path.
+// Called by the idle/autosave workers in the follow-up integration wave.
+#[allow(dead_code)]
 pub(crate) fn in_progress(paths: &VmPaths) -> bool {
     let Ok(file) = OpenOptions::new()
         .read(true)
