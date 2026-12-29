@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 
 use super::protocol::{
     HelperReady, MAX_HELPER_BYTES, MAX_RESULT_BYTES, UPDATE_PROTOCOL_VERSION, UpdateRequest,
-    UpdateResult,
+    UpdateResult, is_valid_request_id,
 };
 use crate::profile::fs::{DirFd, EntryKind, temporary_name};
 
@@ -60,11 +60,31 @@ pub fn ensure_control_dir(bundle_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Remove a single control file without ever recursing into a guest-planted
+/// directory tree. Regular files and symlinks are unlinked; any directory or
+/// special file is a protocol violation and reported as an error.
+fn remove_control_file(control: &DirFd, name: &OsStr) -> Result<()> {
+    match control.kind_at(name)? {
+        None => Ok(()),
+        Some(EntryKind::File | EntryKind::Symlink) => control.unlink_at(name),
+        Some(EntryKind::Dir | EntryKind::Other) => {
+            bail!("unexpected directory in update control: {name:?}")
+        }
+    }
+}
+
+fn is_valid_plan_id(plan_id: &str) -> bool {
+    plan_id.len() == 64
+        && plan_id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Atomically write `request.json` and clear any previous result.
 pub fn write_request(bundle_dir: &Path, request: &UpdateRequest) -> Result<()> {
     request.validate()?;
     let control = open_control_rw(bundle_dir)?;
-    control.remove_entry_at(OsStr::new(RESULT_FILE))?;
+    remove_control_file(&control, OsStr::new(RESULT_FILE))?;
     let raw = serde_json::to_vec(request).context("failed to serialize update request")?;
     let tmp = temporary_name();
     let tmp_name = OsStr::new(&tmp);
@@ -73,11 +93,10 @@ pub fn write_request(bundle_dir: &Path, request: &UpdateRequest) -> Result<()> {
         file.write_all(&raw)
             .context("failed to write update request")?;
         file.sync_all().context("failed to sync update request")?;
-        if matches!(
-            control.kind_at(OsStr::new(REQUEST_FILE))?,
-            Some(EntryKind::Dir)
-        ) {
-            control.remove_entry_at(OsStr::new(REQUEST_FILE))?;
+        if let Some(EntryKind::Dir | EntryKind::Other) =
+            control.kind_at(OsStr::new(REQUEST_FILE))?
+        {
+            remove_control_file(&control, OsStr::new(REQUEST_FILE))?;
         }
         control.rename_at(tmp_name, OsStr::new(REQUEST_FILE))?;
         Ok(())
@@ -116,6 +135,9 @@ fn read_file_bounded(file: &mut fs::File, max: usize, too_large: &str) -> Result
 /// is an error so the host can surface it instead of silently ignoring it.
 /// Only a fresh, matching result cleans up `request.json` and `result.json`.
 pub fn read_result(bundle_dir: &Path, expected_id: &str) -> Result<Option<UpdateResult>> {
+    if !is_valid_request_id(expected_id) {
+        bail!("invalid expected update request id");
+    }
     let Some(control) = open_control_read(bundle_dir)? else {
         return Ok(None);
     };
@@ -130,11 +152,12 @@ pub fn read_result(bundle_dir: &Path, expected_id: &str) -> Result<Option<Update
         Err(_) => return Ok(None),
     };
     let raw = read_file_bounded(&mut file, MAX_RESULT_BYTES, "update result is too large")?;
-    let result: UpdateResult = serde_json::from_slice(&raw)
+    let mut result: UpdateResult = serde_json::from_slice(&raw)
         .with_context(|| format!("failed to parse update result in {}", bundle_dir.display()))?;
     if result.version != UPDATE_PROTOCOL_VERSION || result.id != expected_id {
         return Ok(None);
     }
+    result.sanitize();
     let _ = control.unlink_at(OsStr::new(REQUEST_FILE));
     let _ = control.unlink_at(OsStr::new(RESULT_FILE));
     let _ = control.sync();
@@ -164,7 +187,7 @@ pub fn read_helper(bundle_dir: &Path) -> Result<Option<HelperReady>> {
     let Ok(helper) = serde_json::from_slice::<HelperReady>(&raw) else {
         return Ok(None);
     };
-    if helper.version != UPDATE_PROTOCOL_VERSION {
+    if helper.version != UPDATE_PROTOCOL_VERSION || !is_valid_plan_id(&helper.plan_id) {
         return Ok(None);
     }
     Ok(Some(helper))
@@ -175,8 +198,8 @@ pub fn clear(bundle_dir: &Path) -> Result<()> {
     let Some(control) = open_control_read(bundle_dir)? else {
         return Ok(());
     };
-    control.remove_entry_at(OsStr::new(REQUEST_FILE))?;
-    control.remove_entry_at(OsStr::new(RESULT_FILE))?;
+    remove_control_file(&control, OsStr::new(REQUEST_FILE))?;
+    remove_control_file(&control, OsStr::new(RESULT_FILE))?;
     let _ = control.sync();
     Ok(())
 }
@@ -253,7 +276,72 @@ mod tests {
         assert!(!bundle.join("control/result.json").exists());
 
         // A missing control directory and missing result are both None.
-        assert!(read_result(&bundle.join("missing"), "x").unwrap().is_none());
+        assert!(
+            read_result(&bundle.join("missing"), &request.id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(read_result(&bundle, "not-a-request-id").is_err());
+    }
+
+    #[test]
+    fn ensure_control_dir_repairs_a_restricted_existing_directory() {
+        let (_dir, bundle) = bundle();
+        ensure_control_dir(&bundle).unwrap();
+        let control = bundle.join("control");
+        fs::set_permissions(&control, fs::Permissions::from_mode(0o000)).unwrap();
+        ensure_control_dir(&bundle).unwrap();
+        let metadata = fs::symlink_metadata(&control).unwrap();
+        assert!(metadata.is_dir());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+    }
+
+    #[test]
+    fn unexpected_directories_in_control_are_rejected_without_recursion() {
+        let (_dir, bundle) = bundle();
+        ensure_control_dir(&bundle).unwrap();
+        let control = bundle.join("control");
+        fs::create_dir(control.join("result.json")).unwrap();
+        fs::create_dir(control.join("result.json/child")).unwrap();
+        let request = request(UpdateOp::Check);
+        let err = write_request(&bundle, &request).unwrap_err().to_string();
+        assert!(
+            err.contains("unexpected directory in update control"),
+            "{err}"
+        );
+        assert!(control.join("result.json/child").is_dir());
+        fs::remove_dir_all(control.join("result.json")).unwrap();
+
+        fs::create_dir(control.join("request.json")).unwrap();
+        let err = clear(&bundle).unwrap_err().to_string();
+        assert!(
+            err.contains("unexpected directory in update control"),
+            "{err}"
+        );
+        assert!(control.join("request.json").is_dir());
+    }
+
+    #[test]
+    fn read_result_sanitizes_guest_strings() {
+        let (_dir, bundle) = bundle();
+        ensure_control_dir(&bundle).unwrap();
+        let id = "0123456789abcdef0123456789abcdef";
+        let result = UpdateResult {
+            id: id.into(),
+            op: UpdateOp::Check,
+            ok: true,
+            error: Some("\x1b[31mfailed\x07\u{2028}".into()),
+            messages: vec!["\x1b]0;title\x07hello".into()],
+            ..UpdateResult::default()
+        };
+        fs::write(
+            bundle.join("control/result.json"),
+            serde_json::to_vec(&result).unwrap(),
+        )
+        .unwrap();
+        let got = read_result(&bundle, id).unwrap().unwrap();
+        assert_eq!(got.error.as_deref(), Some("[31mfailed"));
+        assert_eq!(got.messages, vec!["]0;titlehello"]);
     }
 
     #[test]
@@ -326,14 +414,32 @@ mod tests {
         ensure_control_dir(&bundle).unwrap();
         let helper = HelperReady {
             version: UPDATE_PROTOCOL_VERSION,
-            plan_id: "abc123".into(),
+            plan_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         };
         fs::write(
             bundle.join("control/helper.json"),
             serde_json::to_vec(&helper).unwrap(),
         )
         .unwrap();
-        assert_eq!(read_helper(&bundle).unwrap(), Some(helper));
+        assert_eq!(read_helper(&bundle).unwrap(), Some(helper.clone()));
+
+        for bad_plan in ["abc123", "plan-a", &helper.plan_id.to_uppercase()] {
+            let bad = HelperReady {
+                version: UPDATE_PROTOCOL_VERSION,
+                plan_id: bad_plan.into(),
+            };
+            fs::write(
+                bundle.join("control/helper.json"),
+                serde_json::to_vec(&bad).unwrap(),
+            )
+            .unwrap();
+            assert!(read_helper(&bundle).unwrap().is_none(), "{bad_plan:?}");
+        }
+        fs::write(
+            bundle.join("control/helper.json"),
+            serde_json::to_vec(&helper).unwrap(),
+        )
+        .unwrap();
 
         fs::write(bundle.join("control/helper.json"), b"{broken").unwrap();
         assert!(read_helper(&bundle).unwrap().is_none());
