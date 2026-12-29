@@ -243,6 +243,20 @@ fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<S
                 app.refresh_guest_paths();
                 app.toast(note, ToastLevel::Info);
             }
+            ScanMessage::VmApplyFailed {
+                vm,
+                error,
+                restarted,
+            } => {
+                if restarted {
+                    // The VM already runs the new config; only the post-boot
+                    // readiness check (for example harness provisioning) failed.
+                    app.pending_apply.remove(&vm);
+                }
+                app.refresh_vms();
+                app.refresh_guest_paths();
+                app.toast(format!("VM operation failed: {error}"), ToastLevel::Error);
+            }
             ScanMessage::VmStopped { vm, note } => {
                 if app.attached_vm.as_deref() == Some(vm.as_str()) {
                     app.detach_console();
@@ -589,6 +603,60 @@ mod tests {
             (
                 "VM rust restarted with the current config",
                 ToastLevel::Info
+            )
+        );
+    }
+
+    #[test]
+    fn drain_scan_clears_pending_apply_after_a_restarted_vm_fails_readiness() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.pending_apply.insert("rust".into());
+
+        tx.send(ScanMessage::VmApplyFailed {
+            vm: "rust".into(),
+            error: "VM 'rust' is running, but the harness setup failed".into(),
+            restarted: true,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+
+        assert!(
+            !app.apply_pending("rust"),
+            "the restarted VM already runs the new config"
+        );
+        assert_eq!(
+            toast(&app),
+            (
+                "VM operation failed: VM 'rust' is running, but the harness setup failed",
+                ToastLevel::Error
+            )
+        );
+    }
+
+    #[test]
+    fn drain_scan_keeps_pending_apply_when_the_restart_failed() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        app.pending_apply.insert("rust".into());
+
+        tx.send(ScanMessage::VmApplyFailed {
+            vm: "rust".into(),
+            error: "failed to start the VM".into(),
+            restarted: false,
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+
+        assert!(
+            app.apply_pending("rust"),
+            "a VM that never restarted still needs apply"
+        );
+        assert_eq!(
+            toast(&app),
+            (
+                "VM operation failed: failed to start the VM",
+                ToastLevel::Error
             )
         );
     }

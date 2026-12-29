@@ -462,6 +462,7 @@ pub(super) fn spawn_apply_vm(
     spawn_lifecycle(config, vm, Lifecycle::Apply, tx, job);
 }
 
+#[derive(Clone, Copy)]
 enum Lifecycle {
     Stop,
     Suspend,
@@ -477,64 +478,87 @@ fn spawn_lifecycle(
 ) {
     let guard = JobGuard::new(job, tx.clone());
     let thread_tx = tx.clone();
-    let pending_stop_vm =
-        matches!(operation, Lifecycle::Stop | Lifecycle::Suspend).then(|| vm.clone());
+    let spawn_vm = vm.clone();
     let spawned = std::thread::Builder::new()
         .name("hegn-vm-lifecycle".into())
         .spawn(move || {
             let _guard = guard;
             let registry = VmRegistry::new(config);
-            let result = match operation {
-                Lifecycle::Stop => registry.stop(&vm),
-                Lifecycle::Suspend => registry.manager_by_name(&vm).and_then(|manager| {
-                    manager.suspend_blocking(hegn_vm::manager::suspended::SuspendReason::Quit)
-                }),
-                Lifecycle::Apply => registry.manager_by_name(&vm).and_then(|manager| {
-                    let plan = ProvisionPlan::for_vm(registry.config(), manager.vm()).ok();
-                    let report = manager.apply()?;
-                    if let (Some(log), Some(plan)) = (report.serial_log.clone(), plan) {
-                        spawn_provision_watch(log, plan, thread_tx.clone());
+            match operation {
+                Lifecycle::Stop | Lifecycle::Suspend => {
+                    let result = match operation {
+                        Lifecycle::Stop => registry.stop(&vm),
+                        _ => registry.manager_by_name(&vm).and_then(|manager| {
+                            manager
+                                .suspend_blocking(hegn_vm::manager::suspended::SuspendReason::Quit)
+                        }),
+                    };
+                    match result {
+                        Ok(()) => {
+                            let note = match operation {
+                                Lifecycle::Stop => format!("VM {vm} stopped"),
+                                _ => format!("VM {vm} suspended"),
+                            };
+                            let _ = thread_tx.send(ScanMessage::VmStopped { vm, note });
+                        }
+                        Err(err) => {
+                            let _ = thread_tx.send(ScanMessage::VmStopFailed {
+                                vm,
+                                error: format!("{err:#}"),
+                            });
+                        }
                     }
-                    Ok(())
-                }),
-            };
-            match result {
-                Ok(()) => {
-                    let note = match operation {
-                        Lifecycle::Stop => format!("VM {vm} stopped"),
-                        Lifecycle::Suspend => format!("VM {vm} suspended"),
-                        Lifecycle::Apply => format!("VM {vm} restarted with the current config"),
-                    };
-                    let message = match operation {
-                        Lifecycle::Stop | Lifecycle::Suspend => ScanMessage::VmStopped { vm, note },
-                        Lifecycle::Apply => ScanMessage::VmApplied { vm, note },
-                    };
-                    let _ = thread_tx.send(message);
                 }
-                Err(err) => {
-                    let message = match operation {
-                        Lifecycle::Stop | Lifecycle::Suspend => ScanMessage::VmStopFailed {
-                            vm,
-                            error: format!("{err:#}"),
-                        },
-                        Lifecycle::Apply => ScanMessage::VmsChanged {
-                            note: format!("VM operation failed: {err:#}"),
-                            level: ToastLevel::Error,
-                        },
+                Lifecycle::Apply => {
+                    let manager = match registry.manager_by_name(&vm) {
+                        Ok(manager) => manager,
+                        Err(err) => {
+                            let _ = thread_tx.send(ScanMessage::VmApplyFailed {
+                                vm,
+                                error: format!("{err:#}"),
+                                restarted: false,
+                            });
+                            return;
+                        }
                     };
-                    let _ = thread_tx.send(message);
+                    let plan = ProvisionPlan::for_vm(registry.config(), manager.vm()).ok();
+                    let before = manager
+                        .session()
+                        .map(|session| (session.started_at, session.vm_pid));
+                    match manager.apply() {
+                        Ok(report) => {
+                            if let (Some(log), Some(plan)) = (report.serial_log.clone(), plan) {
+                                spawn_provision_watch(log, plan, thread_tx.clone());
+                            }
+                            let note = format!("VM {vm} restarted with the current config");
+                            let _ = thread_tx.send(ScanMessage::VmApplied { vm, note });
+                        }
+                        Err(err) => {
+                            let current = manager
+                                .session()
+                                .map(|session| (session.started_at, session.vm_pid));
+                            let restarted =
+                                manager.is_running() && current.is_some() && current != before;
+                            let _ = thread_tx.send(ScanMessage::VmApplyFailed {
+                                vm,
+                                error: format!("{err:#}"),
+                                restarted,
+                            });
+                        }
+                    }
                 }
             }
         });
     if let Err(err) = spawned {
-        let message = match pending_stop_vm {
-            Some(vm) => ScanMessage::VmStopFailed {
-                vm,
+        let message = match operation {
+            Lifecycle::Stop | Lifecycle::Suspend => ScanMessage::VmStopFailed {
+                vm: spawn_vm,
                 error: format!("could not start the VM thread: {err}"),
             },
-            None => ScanMessage::VmsChanged {
-                note: format!("could not start the VM thread: {err}"),
-                level: ToastLevel::Error,
+            Lifecycle::Apply => ScanMessage::VmApplyFailed {
+                vm: spawn_vm,
+                error: format!("could not start the VM thread: {err}"),
+                restarted: false,
             },
         };
         let _ = tx.send(message);
