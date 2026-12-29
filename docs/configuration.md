@@ -20,7 +20,7 @@ Project membership and read-only flags live separately in `~/.local/state/hegn/p
 
 Edit settings interactively without touching TOML:
 
-- **Global settings:** `,` (pages: **General**, **Profiles**, **Local LLM**)
+- **Global settings:** `,` (pages: **General**, **Profiles**, **Local LLM**, **Updates**)
 - **VM settings (`vm.toml`):** `e` from the VM section or VM screen
 - **Project settings (`hegn.toml` + read-only flag):** `P`
 - Or open any of them via `Space` (action palette).
@@ -31,7 +31,7 @@ Edit settings interactively without touching TOML:
 | `←`/`→`, `h`/`l`, `Space` | Cycle choice, step number, or toggle switch |
 | `Enter` | Toggle, edit text value, or open profile template in `$EDITOR` |
 | `Home`/`End`, `PgUp`/`PgDn` | Jump / page through rows |
-| `[` / `]` or `1`–`3` | Switch pages (General / Profiles / Local LLM) |
+| `[` / `]` or `1`–`4` | Switch pages (General / Profiles / Local LLM / Updates) |
 | `s` / `Ctrl-S` | Validate and save |
 | `r` | Reload from disk (discard unsaved edits) |
 | `e` | Open raw TOML in `$EDITOR` (requires no unsaved draft) |
@@ -42,7 +42,8 @@ Edit settings interactively without touching TOML:
 > Press `e` inside the editor (or `hegn vm config <name> --edit`) if you want to keep comments.
 
 On the **Profiles** page, pressing `Enter` on a `(missing)` harness creates a `0600` template and
-opens it in `$EDITOR`.
+opens it in `$EDITOR`. The **Updates** page (`4`) edits the global `[updates]` policy; the VM
+editor shows the same update fields as optional overrides with an explicit **inherit** value.
 
 ---
 
@@ -130,10 +131,30 @@ allow_major          = false                # true: allow major guest upgrades
   checkbox writes the chosen action to that VM's `vm.toml` and never to `config.toml`.
 - `network = "off"` still attaches the SSH control TAP (`hegnc<i>`); only the data NIC, default
   route, and DNS are omitted.
-- **Automatic updates (`[updates]`):** `mode` is `"prompt"` by default (`"off"`, `"prompt"`, or
-  `"security"`). `check_interval_hours` must be between `1` and `720` (default `24`),
-  `backup_keep` between `1` and `5` (default `1`), and `backup` is `"reflink"` or `"none"`.
-  Major guest upgrades stay disabled unless `allow_major = true`.
+- **Automatic updates (`[updates]`):** controls the guest update helper. `mode` is `"prompt"` by
+  default:
+  - `"off"` disables automatic checks, the per-VM `hegn __updatewatch` worker and TUI attach
+    prompts. Manual `hegn update` commands still work.
+  - `"prompt"` checks automatically and prompts before applying (TUI update modal on attach,
+    stderr hint on CLI attach, confirmation for `hegn update apply`).
+  - `"security"` additionally applies eligible security package updates and non-major harness
+    patch updates automatically, but only while the VM is idle. It never applies toolchains or
+    major upgrades.
+
+  `check_interval_hours` (default `24`, range `1..=720`) is the minimum interval between
+  automatic checks. `prompt_on_attach` (default `true`) gates the TUI update modal when attaching;
+  the CLI attach hint is controlled by `mode` alone. `allow_major` (default `false`) permits
+  manual harness major upgrades without passing `--major`; major upgrades are never automatic.
+
+  `backup` is `"reflink"` (default) or `"none"`. The default takes a reflink (`FICLONE`) copy of
+  the rootfs before every applied update, briefly freezing the guest via the helper. It requires a
+  reflink-capable filesystem (for example btrfs or XFS); there is **no full-copy fallback**. If
+  reflink fails, the apply aborts before changing anything and names `backup = "none"` as the
+  explicit opt-out. Backups live in `<vms_dir>/<vm>/backups/`, are pruned to `backup_keep` after a
+  successful apply (default `1`, range `1..=5`), and the newest one is restored by
+  `hegn update rollback <vm>`. `hegn vm rebuild` removes backups, update state and base-image
+  provenance; `hegn vm delete` removes backups even when it keeps the VM directory for workspaces.
+  See [Projects, VMs and workspaces](projects-and-vms.md#on-disk-layout).
 - **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →
   `share_tag_prefix`, `guest_mount` → `guest_projects_base`) still parse with a stderr/doctor
   warning; rewrite them to the modern names.
@@ -182,9 +203,11 @@ created_at             = "2026-11-24T10:00:00Z"
   `idle_cpu_percent` (`1..=99`), and `quit_action` are copied from `config.toml` at creation and
   can be overridden per VM. Older `vm.toml` files without these keys keep loading with the defaults
   (`false`, `900`, `5`, `"ask"`).
-- **Automatic updates:** an optional `[updates]` table overrides the global `mode` (`"off"`,
-  `"prompt"`, `"security"`) and `check_interval_hours` (`1..=720`) for this VM; omitted keys
-  inherit the global `[updates]` policy. Older `vm.toml` files without it keep loading unchanged.
+- **Automatic updates:** an optional `[updates]` table overrides only the global `mode` (`"off"`,
+  `"prompt"`, `"security"`) and `check_interval_hours` (`1..=720`, or `0` in the TUI to mean
+  `inherit`). Omitted keys inherit the global `[updates]` policy; `prompt_on_attach`, `backup`,
+  `backup_keep` and `allow_major` stay global-only. Unknown keys are rejected, and older
+  `vm.toml` files without the table keep loading unchanged.
 
 ### Toolchain configs (`profiles`)
 
