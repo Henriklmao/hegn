@@ -1812,4 +1812,35 @@ mod tests {
             ActionId::ProjectConfig | ActionId::GlobalConfig | ActionId::Doctor
         )));
     }
+
+    #[test]
+    fn palette_lists_update_actions() {
+        for (action, label, shortcut) in [
+            (ActionId::CheckUpdates, "Check for updates", Some("u")),
+            (ActionId::ApplyUpdates, "Apply updates…", None),
+            (ActionId::UpdateStatus, "Update status", None),
+        ] {
+            assert!(
+                PALETTE_ACTIONS.iter().any(|entry| entry.action == action
+                    && entry.label == label
+                    && entry.shortcut == shortcut),
+                "missing palette entry for {action:?}"
+            );
+        }
+        assert!(
+            filter_palette("for updates")
+                .iter()
+                .any(|entry| entry.action == ActionId::CheckUpdates)
+        );
+        assert!(
+            filter_palette("apply updates")
+                .iter()
+                .any(|entry| entry.action == ActionId::ApplyUpdates)
+        );
+        assert!(
+            filter_palette("update status")
+                .iter()
+                .any(|entry| entry.action == ActionId::UpdateStatus)
+        );
+    }
 }
