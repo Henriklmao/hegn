@@ -223,12 +223,16 @@ fn normalize_selection(selection: &[UpdateCategory]) -> Vec<UpdateCategory> {
         .collect()
 }
 
+fn effective_allow_major(options: &ApplyOptions, effective: &EffectiveUpdates) -> bool {
+    options.allow_major || (effective.allow_major && options.package_scope == PackageScope::All)
+}
+
 fn planned_categories(
     entries: &UpdateEntries,
     options: &ApplyOptions,
     effective: &EffectiveUpdates,
 ) -> Vec<UpdateCategory> {
-    let allow_major = options.allow_major || effective.allow_major;
+    let allow_major = effective_allow_major(options, effective);
     let selection = normalize_selection(&options.selection);
     let mut planned = Vec::new();
     if selection.contains(&UpdateCategory::Harness)
@@ -717,7 +721,7 @@ impl VmManager {
             ),
         }
 
-        let allow_major = options.allow_major || effective.allow_major;
+        let allow_major = effective_allow_major(&options, &effective);
         let selection = normalize_selection(&options.selection);
         let mut state = update_state::load(&self.config, &self.vm)?;
         let rootfs = self.vm.rootfs_path(&self.config);
@@ -1413,6 +1417,47 @@ mod tests {
             planned_categories(&entries, &ApplyOptions::default(), &effective)
                 .contains(&UpdateCategory::Packages)
         );
+    }
+
+    #[test]
+    fn security_scope_never_inherits_the_global_allow_major_policy() {
+        let mut config = Config::default();
+        config.updates.allow_major = true;
+        let effective = config.updates.resolve(None);
+        let mut entries = sample_entries();
+        entries.harness = vec![HarnessUpdate {
+            name: "claude".into(),
+            current: "1.0.0".into(),
+            available: "2.0.0".into(),
+            major: true,
+            manual_only: false,
+        }];
+
+        let security = ApplyOptions {
+            package_scope: PackageScope::Security,
+            ..ApplyOptions::default()
+        };
+        assert!(!effective_allow_major(&security, &effective));
+        let planned = planned_categories(&entries, &security, &effective);
+        assert!(!planned.contains(&UpdateCategory::Harness));
+
+        let explicit_major = ApplyOptions {
+            package_scope: PackageScope::Security,
+            allow_major: true,
+            ..ApplyOptions::default()
+        };
+        assert!(effective_allow_major(&explicit_major, &effective));
+        assert!(
+            planned_categories(&entries, &explicit_major, &effective)
+                .contains(&UpdateCategory::Harness)
+        );
+
+        let all = ApplyOptions {
+            package_scope: PackageScope::All,
+            ..ApplyOptions::default()
+        };
+        assert!(effective_allow_major(&all, &effective));
+        assert!(planned_categories(&entries, &all, &effective).contains(&UpdateCategory::Harness));
     }
 
     #[test]

@@ -223,13 +223,31 @@ fn should_auto_apply(
     mode == UpdateMode::Security && idle_ready && !blocked && security_auto_eligible(entries)
 }
 
-fn auto_apply_options() -> ApplyOptions {
+/// Selection for an unattended security apply: only categories that actually
+/// carry security-relevant work, never toolchains, never major updates.
+fn auto_apply_options(entries: &UpdateEntries) -> ApplyOptions {
+    let mut selection = Vec::new();
+    if entries.harness.iter().any(|harness| {
+        !harness.available.is_empty()
+            && !harness.manual_only
+            && is_patch_update(&harness.current, &harness.available)
+    }) {
+        selection.push(UpdateCategory::Harness);
+    }
+    if entries.security_package_count() > 0 {
+        selection.push(UpdateCategory::Packages);
+    }
     ApplyOptions {
-        selection: vec![UpdateCategory::Harness, UpdateCategory::Packages],
+        selection,
         package_scope: PackageScope::Security,
         allow_major: false,
         dry_run: false,
     }
+}
+
+/// Is `retry_after` still in the future at `now`?
+fn retry_pending(retry_after: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    retry_after.is_some_and(|at| now < at)
 }
 
 /// Loop until the VM is deleted, stopped or automatic updates are disabled.
@@ -239,6 +257,7 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
     let mut meter = CpuMeter::new();
     let mut idle_since: Option<Instant> = None;
     let mut retry_after: Option<DateTime<Utc>> = None;
+    let mut apply_retry_after: Option<DateTime<Utc>> = None;
     let mut failures: u32 = 0;
     let mut logged_missing_ip = false;
     let mut logged_probe_error = false;
@@ -417,6 +436,10 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
             false
         };
         let blocked = auto_blocked(&state);
+        if retry_pending(apply_retry_after, Utc::now()) {
+            idle_since = None;
+            continue;
+        }
         if !should_auto_apply(&state.entries, effective.mode, idle_ready, blocked) {
             continue;
         }
@@ -425,7 +448,7 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
             continue;
         }
 
-        match manager.update_apply(auto_apply_options()) {
+        match manager.update_apply(auto_apply_options(&state.entries)) {
             Ok(outcome) => {
                 for message in &outcome.messages {
                     append_event_log(
@@ -449,6 +472,7 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
         idle_since = None;
         meter = CpuMeter::new();
         retry_after = Some(Utc::now() + AUTO_APPLY_BACKOFF);
+        apply_retry_after = Some(Utc::now() + AUTO_APPLY_BACKOFF);
         failures = 0;
     }
 }
@@ -637,5 +661,78 @@ mod tests {
 
         entries.packages.security = 0;
         assert!(!security_auto_eligible(&entries));
+    }
+
+    #[test]
+    fn auto_apply_options_only_selects_categories_with_security_work() {
+        let mut entries = UpdateEntries::default();
+        let options = auto_apply_options(&entries);
+        assert!(options.selection.is_empty());
+        assert_eq!(options.package_scope, PackageScope::Security);
+        assert!(!options.allow_major);
+        assert!(!options.dry_run);
+
+        entries.packages.security = 2;
+        let options = auto_apply_options(&entries);
+        assert_eq!(options.selection, vec![UpdateCategory::Packages]);
+
+        entries.harness = vec![
+            HarnessUpdate {
+                name: "opencode".into(),
+                current: "1.0.0".into(),
+                available: "1.0.1".into(),
+                major: false,
+                manual_only: false,
+            },
+            HarnessUpdate {
+                name: "claude".into(),
+                current: "1.0.0".into(),
+                available: "1.1.0".into(),
+                major: false,
+                manual_only: false,
+            },
+            HarnessUpdate {
+                name: "prime-agent".into(),
+                current: "1".into(),
+                available: "installer".into(),
+                major: false,
+                manual_only: true,
+            },
+        ];
+        entries.toolchains = vec![hegn_agent::update::ToolchainUpdate {
+            slug: "rust".into(),
+            available: true,
+            current: Some("1.0.0".into()),
+            latest: Some("1.0.1".into()),
+        }];
+        let options = auto_apply_options(&entries);
+        assert_eq!(
+            options.selection,
+            vec![UpdateCategory::Harness, UpdateCategory::Packages]
+        );
+        assert!(!options.selection.contains(&UpdateCategory::Toolchains));
+
+        entries.packages.security = 0;
+        let options = auto_apply_options(&entries);
+        assert_eq!(options.selection, vec![UpdateCategory::Harness]);
+
+        entries.harness[0].available = "1.1.0".into();
+        let options = auto_apply_options(&entries);
+        assert!(options.selection.is_empty());
+    }
+
+    #[test]
+    fn apply_retry_backoff_blocks_until_the_deadline_passes() {
+        let now = Utc::now();
+        assert!(!retry_pending(None, now));
+        assert!(retry_pending(Some(now + chrono::Duration::seconds(1)), now));
+        assert!(!retry_pending(Some(now), now));
+        assert!(!retry_pending(
+            Some(now - chrono::Duration::seconds(1)),
+            now
+        ));
+        let backoff = now + chrono::Duration::from_std(AUTO_APPLY_BACKOFF).unwrap();
+        assert!(retry_pending(Some(backoff), now));
+        assert!(!retry_pending(Some(backoff), backoff));
     }
 }
