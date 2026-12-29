@@ -9,6 +9,7 @@
 
 mod assets;
 mod download;
+pub mod provenance;
 pub mod rootfs;
 mod verify;
 
@@ -19,4 +20,5 @@ pub const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub use assets::*;
 pub use download::*;
 pub use hegn_config::pins::is_sha256;
+pub use provenance::{BaseImageFreshness, BaseImageProvenance};
 pub use verify::*;
