@@ -202,14 +202,58 @@ impl DirFd {
         Ok(())
     }
 
-    pub(crate) fn chmod_entry_at(&self, name: &OsStr, mode: u32) -> Result<()> {
+    /// Change the mode of a real directory below this descriptor without ever
+    /// following a symlink.
+    ///
+    /// `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` pins the inode and
+    /// `fchmod` changes the mode on the descriptor itself, so a guest cannot
+    /// race a symlink replacement into the operation. A mode-`0000` directory
+    /// cannot be opened for reading; for that case resolve the name once with
+    /// `fchmodat2(AT_SYMLINK_NOFOLLOW)` and fail closed when the kernel does
+    /// not support it instead of falling back to a symlink-following chmod.
+    pub(crate) fn chmod_dir_at(&self, name: &OsStr, mode: u32) -> Result<()> {
         let c_name = c_name(name)?;
-        let rc = unsafe { libc::fchmodat(self.fd.as_raw_fd(), c_name.as_ptr(), mode, 0) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("failed to change permissions of {name:?}"));
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let rc = unsafe { libc::fchmod(owned.as_raw_fd(), mode) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("failed to change permissions of {name:?}"));
+            }
+            return Ok(());
         }
-        Ok(())
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EACCES) {
+            return Err(err).with_context(|| format!("failed to open directory {name:?}"));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fchmodat2,
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    mode,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOSYS) {
+                return Err(err)
+                    .with_context(|| format!("failed to change permissions of {name:?}"));
+            }
+        }
+        bail!("refusing to change permissions of unreadable directory {name:?} without fchmodat2")
     }
 
     /// Recursively remove `name` below this directory descriptor without ever
@@ -236,7 +280,7 @@ impl DirFd {
             Some(EntryKind::Dir) => {
                 // A guest can leave a mode 0000 directory behind; as the owner
                 // of the share we can restore access before opening it.
-                let _ = self.chmod_entry_at(name, 0o700);
+                let _ = self.chmod_dir_at(name, 0o700);
                 let child = self.open_dir_at(name)?;
                 for entry in child.entries()? {
                     child.remove_entry_at_inner(&entry, depth + 1, visited)?;
@@ -256,7 +300,7 @@ impl DirFd {
             Some(EntryKind::Dir) => {
                 // Repair a mode-0000 directory before `open_dir_at` needs to
                 // traverse it; ignore errors and let the open report them.
-                let _ = self.chmod_entry_at(name, 0o700);
+                let _ = self.chmod_dir_at(name, 0o700);
             }
             Some(_) => self.unlink_at(name)?,
             None => {}
@@ -562,6 +606,28 @@ mod tests {
         let root = DirFd::open_root(dir.path()).unwrap();
         root.remove_entry_at(OsStr::new("outer")).unwrap();
         assert!(!dir.path().join("outer").exists());
+    }
+
+    #[test]
+    fn chmod_dir_at_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"host").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let root = DirFd::open_root(dir.path()).unwrap();
+        assert!(root.chmod_dir_at(OsStr::new("link"), 0o700).is_err());
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "chmod must never follow a guest-planted symlink"
+        );
+        assert!(
+            root.chmod_dir_at(OsStr::new("missing"), 0o700).is_err(),
+            "missing entries report an error"
+        );
     }
 
     #[test]
