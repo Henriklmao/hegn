@@ -1201,4 +1201,62 @@ mod tests {
             ("updates applied to demo: updated 1 item", ToastLevel::Info)
         );
     }
+
+    #[test]
+    fn drain_scan_update_check_error_keeps_the_modal_open_with_the_error() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let mut modal = update_modal("demo");
+        modal.checking = true;
+        modal.loaded = false;
+        app.modal = Some(Modal::Updates(modal));
+
+        tx.send(ScanMessage::UpdateCheckFinished {
+            vm: "demo".into(),
+            result: Err("helper timeout".into()),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty());
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected the update modal to stay open");
+        };
+        assert!(!modal.checking);
+        assert!(modal.loaded);
+        assert_eq!(modal.error.as_deref(), Some("helper timeout"));
+        assert_eq!(
+            toast(&app),
+            ("update check failed: helper timeout", ToastLevel::Error)
+        );
+    }
+
+    #[test]
+    fn drain_scan_update_apply_error_keeps_the_modal_open_with_the_error() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let mut modal = update_modal("demo");
+        modal.busy = true;
+        app.modal = Some(Modal::Updates(modal));
+        app.update_busy.insert("demo".into());
+
+        tx.send(ScanMessage::UpdateApplyFinished {
+            vm: "demo".into(),
+            result: Err("rollback failed".into()),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty());
+        assert!(!app.update_busy.contains("demo"));
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected the update modal to stay open");
+        };
+        assert!(!modal.busy);
+        assert_eq!(modal.error.as_deref(), Some("rollback failed"));
+        assert_eq!(
+            toast(&app),
+            ("update apply failed: rollback failed", ToastLevel::Error)
+        );
+    }
 }
