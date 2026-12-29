@@ -6,12 +6,19 @@
 //! record is [`PinState::Outdated`] and can be advanced to the current pin; any
 //! other URL/SHA-256 pair is a user customization that hegn never rewrites.
 
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+use anyhow::{Context, Result, bail};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
 
 use hegn_config::pins::PinRecord;
 use hegn_config::{Config, RootfsFormat};
+use hegn_shared::fs::create_private_dir_if_missing;
 
 const KERNEL_ASSET: &str = "kernel";
 const ROOTFS_ASSET: &str = "rootfs";
@@ -258,6 +265,178 @@ pub fn plan(config: &Config) -> ImageUpdatePlan {
         hegn_config::pins::PIN_HISTORY,
         &default_images_dir(),
     )
+}
+
+fn config_parent(config_path: &Path) -> &Path {
+    config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+fn write_backup(config_path: &Path, original: &[u8], stamp: &str) -> Result<PathBuf> {
+    let parent = config_parent(config_path);
+    let file_name = config_path
+        .file_name()
+        .with_context(|| format!("config path {} has no file name", config_path.display()))?;
+    let mut counter: u32 = 0;
+    loop {
+        let mut name = OsString::from(file_name);
+        if counter == 0 {
+            name.push(format!(".bak-{stamp}"));
+        } else {
+            name.push(format!(".bak-{stamp}-{counter}"));
+        }
+        let candidate = parent.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&candidate)
+        {
+            Ok(mut file) => {
+                let result = (|| -> Result<()> {
+                    file.set_permissions(fs::Permissions::from_mode(0o600))
+                        .with_context(|| {
+                            format!("failed to secure backup {}", candidate.display())
+                        })?;
+                    file.write_all(original).with_context(|| {
+                        format!("failed to write backup {}", candidate.display())
+                    })?;
+                    file.sync_all().with_context(|| {
+                        format!("failed to sync backup {}", candidate.display())
+                    })?;
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(error);
+                }
+                return Ok(candidate);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                counter = counter
+                    .checked_add(1)
+                    .context("too many config backup files")?;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to create backup {}", candidate.display()));
+            }
+        }
+    }
+}
+
+/// Persist an image update plan to `config_path`.
+///
+/// Returns without touching the filesystem when the plan changes no pins.
+/// Otherwise an existing config is copied to a private timestamped backup and
+/// the updated config is written atomically through a private sibling temporary
+/// file. Symlinked config paths are refused.
+///
+/// # Errors
+///
+/// Returns an error if `config_path` is a symlink or not a regular file, if a
+/// backup cannot be created, or if the updated configuration cannot be
+/// serialized or written.
+pub fn write_plan(plan: &ImageUpdatePlan, config_path: &Path) -> Result<ConfigWriteOutcome> {
+    if !plan.changed {
+        return Ok(ConfigWriteOutcome {
+            path: config_path.to_path_buf(),
+            written: false,
+            backup: None,
+            config: plan.updated_config.clone(),
+        });
+    }
+
+    let original = match fs::symlink_metadata(config_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("refusing symlinked config {}", config_path.display());
+        }
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            bail!("config {} is not a regular file", config_path.display());
+        }
+        Ok(_) => {
+            let mut file = OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                .open(config_path)
+                .with_context(|| format!("failed to open config {}", config_path.display()))?;
+            let opened = file
+                .metadata()
+                .with_context(|| format!("failed to inspect config {}", config_path.display()))?;
+            if !opened.file_type().is_file() {
+                bail!("config {} is not a regular file", config_path.display());
+            }
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)
+                .with_context(|| format!("failed to read config {}", config_path.display()))?;
+            Some(bytes)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("failed to inspect config {}", config_path.display()));
+        }
+    };
+
+    let serialized = toml::to_string_pretty(&plan.updated_config)
+        .context("failed to serialize updated config")?;
+
+    let parent = config_parent(config_path);
+    create_private_dir_if_missing(parent)
+        .with_context(|| format!("failed to create {}", parent.display()))?;
+
+    let backup = match original.as_deref() {
+        Some(bytes) => {
+            let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
+            Some(write_backup(config_path, bytes, &stamp)?)
+        }
+        None => None,
+    };
+
+    let file_name = config_path
+        .file_name()
+        .with_context(|| format!("config path {} has no file name", config_path.display()))?;
+    let mut temp_name = OsString::from(".");
+    temp_name.push(file_name);
+    temp_name.push(format!(".hegn-update.{}.tmp", std::process::id()));
+    let temporary = parent.join(temp_name);
+
+    let result = (|| -> Result<()> {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)
+            .with_context(|| format!("failed to create {}", temporary.display()))?;
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("failed to secure {}", temporary.display()))?;
+        file.write_all(serialized.as_bytes())
+            .with_context(|| format!("failed to write {}", temporary.display()))?;
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", temporary.display()))?;
+        fs::rename(&temporary, config_path)
+            .with_context(|| format!("failed to replace {}", config_path.display()))?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    if let Ok(directory) = File::open(parent) {
+        // Best-effort directory fsync makes the rename durable where supported.
+        let _ = directory.sync_all();
+    }
+
+    Ok(ConfigWriteOutcome {
+        path: config_path.to_path_buf(),
+        written: true,
+        backup,
+        config: plan.updated_config.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -533,5 +712,184 @@ mod tests {
             let parsed: PinState = serde_json::from_str(wire).unwrap();
             assert_eq!(parsed, state);
         }
+    }
+
+    fn current_plan(images_dir: &Path) -> ImageUpdatePlan {
+        let history = [historical_record()];
+        let (config, current) = current_config(images_dir);
+        plan_with(&config, &current, &history, images_dir)
+    }
+
+    fn outdated_plan(images_dir: &Path) -> ImageUpdatePlan {
+        let current = current_record();
+        let history = [historical_record()];
+        let config = outdated_config(images_dir, &history);
+        plan_with(&config, &current, &history, images_dir)
+    }
+
+    #[test]
+    fn write_plan_leaves_unchanged_config_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let images_dir = dir.path().join("images");
+        let plan = current_plan(&images_dir);
+        let config_path = dir.path().join("hegn/config.toml");
+
+        let outcome = write_plan(&plan, &config_path).unwrap();
+        assert!(!outcome.written);
+        assert_eq!(outcome.backup, None);
+        assert_eq!(outcome.path, config_path);
+        assert_eq!(outcome.config, plan.updated_config);
+        assert!(!config_path.exists());
+        assert!(!config_path.parent().unwrap().exists());
+
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, b"original bytes").unwrap();
+        let outcome = write_plan(&plan, &config_path).unwrap();
+        assert!(!outcome.written);
+        assert_eq!(outcome.backup, None);
+        assert_eq!(fs::read(&config_path).unwrap(), b"original bytes");
+        assert_eq!(
+            fs::read_dir(config_path.parent().unwrap()).unwrap().count(),
+            1
+        );
+    }
+
+    #[test]
+    fn write_plan_backs_up_existing_config_and_writes_updated_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let images_dir = dir.path().join("images");
+        let plan = outdated_plan(&images_dir);
+        let config_path = dir.path().join("hegn/config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        let original = b"# old config\nkernel_url = \"old\"\n";
+        fs::write(&config_path, original).unwrap();
+
+        let outcome = write_plan(&plan, &config_path).unwrap();
+
+        assert!(outcome.written);
+        assert_eq!(outcome.path, config_path);
+        assert_eq!(outcome.config, plan.updated_config);
+        let backup = outcome.backup.expect("backup path");
+        let backup_name = backup.file_name().unwrap().to_string_lossy();
+        assert!(backup_name.starts_with("config.toml.bak-"), "{backup_name}");
+        assert_eq!(backup.parent(), config_path.parent());
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        assert_eq!(
+            fs::metadata(&backup).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let written = fs::read_to_string(&config_path).unwrap();
+        let parsed: Config = toml::from_str(&written).unwrap();
+        assert_eq!(parsed, plan.updated_config);
+        let current = current_record();
+        assert_eq!(parsed.kernel_url, current.kernel_url);
+        assert_eq!(parsed.kernel_sha256, current.kernel_sha256);
+        assert_eq!(parsed.rootfs_url, current.rootfs_url);
+        assert_eq!(parsed.rootfs_sha256, current.rootfs_sha256);
+        assert_eq!(parsed.rootfs_format, RootfsFormat::Qcow2);
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let leftovers: Vec<_> = fs::read_dir(config_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("hegn-update"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    fn write_plan_creates_missing_config_without_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let images_dir = dir.path().join("images");
+        let plan = outdated_plan(&images_dir);
+        let config_path = dir.path().join("fresh/hegn/config.toml");
+
+        let outcome = write_plan(&plan, &config_path).unwrap();
+
+        assert!(outcome.written);
+        assert_eq!(outcome.backup, None);
+        assert_eq!(outcome.path, config_path);
+        let parsed: Config = toml::from_str(&fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(parsed, plan.updated_config);
+        assert_eq!(
+            fs::metadata(config_path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::metadata(&config_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn write_plan_refuses_symlinked_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let images_dir = dir.path().join("images");
+        let plan = outdated_plan(&images_dir);
+        let target = dir.path().join("real-config.toml");
+        fs::write(&target, b"target original").unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &config_path).unwrap();
+
+        let error = write_plan(&plan, &config_path).unwrap_err();
+
+        assert!(
+            format!("{error:#}").contains("refusing symlinked config"),
+            "{error:#}"
+        );
+        assert_eq!(fs::read(&target).unwrap(), b"target original");
+        assert!(
+            fs::symlink_metadata(&config_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let backups: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".bak-"))
+            .collect();
+        assert!(backups.is_empty(), "{backups:?}");
+
+        let dangling_target = dir.path().join("missing.toml");
+        let dangling = dir.path().join("dangling.toml");
+        std::os::unix::fs::symlink(&dangling_target, &dangling).unwrap();
+        let error = write_plan(&plan, &dangling).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("refusing symlinked config"),
+            "{error:#}"
+        );
+        assert!(!dangling_target.exists());
+    }
+
+    #[test]
+    fn backup_names_append_a_counter_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let stamp = "20261229-120000";
+
+        let first = write_backup(&config_path, b"first", stamp).unwrap();
+        let second = write_backup(&config_path, b"second", stamp).unwrap();
+
+        assert_eq!(first, dir.path().join("config.toml.bak-20261229-120000"));
+        assert_eq!(second, dir.path().join("config.toml.bak-20261229-120000-1"));
+        assert_eq!(fs::read(&first).unwrap(), b"first");
+        assert_eq!(fs::read(&second).unwrap(), b"second");
+        assert_eq!(
+            fs::metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            fs::metadata(&second).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
     }
 }
