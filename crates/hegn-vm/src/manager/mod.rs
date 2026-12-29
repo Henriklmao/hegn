@@ -58,6 +58,9 @@ mod start;
 mod status;
 mod stop;
 pub mod suspended;
+#[allow(dead_code)]
+mod update_lock;
+pub mod update_state;
 mod util;
 
 pub use core::VmManager;

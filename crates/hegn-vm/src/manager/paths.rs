@@ -30,6 +30,8 @@ pub struct VmPaths {
     pub autosave_pid: PathBuf,
     /// Detached idle-suspend worker.
     pub idle_pid: PathBuf,
+    /// Detached automatic update worker.
+    pub updatewatch_pid: PathBuf,
     pub session: PathBuf,
     /// Membership manifest written at boot (`membership.json`).
     pub membership: PathBuf,
@@ -41,10 +43,14 @@ pub struct VmPaths {
     pub autosave_log: PathBuf,
     /// Idle-suspend worker stderr, for diagnosing a failed suspend.
     pub idle_log: PathBuf,
+    /// Automatic update worker stderr, for diagnosing a failed check.
+    pub updatewatch_log: PathBuf,
     /// hegn lifecycle/start errors, kept in the run directory for post-mortems.
     pub event_log: PathBuf,
     /// Exclusive lock serializing VM lifecycle operations.
     pub lock: PathBuf,
+    /// Exclusive lock serializing host update operations.
+    pub update_lock: PathBuf,
     /// Generated NoCloud seed disk.
     pub cloud_init: PathBuf,
 }
@@ -70,14 +76,17 @@ impl VmPaths {
             profile_virtiofs_pid: run_dir.join("profile-virtiofs.pid"),
             autosave_pid: run_dir.join("autosave.pid"),
             idle_pid: run_dir.join("idle.pid"),
+            updatewatch_pid: run_dir.join("updatewatch.pid"),
             session: run_dir.join("session.json"),
             membership: run_dir.join("membership.json"),
             log: run_dir.join("cloud-hypervisor.log"),
             relay_log: run_dir.join("console-relay.log"),
             autosave_log: run_dir.join("autosave.log"),
             idle_log: run_dir.join("idle.log"),
+            updatewatch_log: run_dir.join("updatewatch.log"),
             event_log: run_dir.join("hegn.log"),
             lock: run_dir.join("hegn.lock"),
+            update_lock: run_dir.join("update.lock"),
             cloud_init: run_dir.join("cloud-init.img"),
             run_dir,
         }
@@ -241,14 +250,17 @@ mod tests {
             &paths.profile_virtiofs_pid,
             &paths.autosave_pid,
             &paths.idle_pid,
+            &paths.updatewatch_pid,
             &paths.session,
             &paths.membership,
             &paths.log,
             &paths.relay_log,
             &paths.autosave_log,
             &paths.idle_log,
+            &paths.updatewatch_log,
             &paths.event_log,
             &paths.lock,
+            &paths.update_lock,
             &paths.cloud_init,
         ];
         for path in runtime {
