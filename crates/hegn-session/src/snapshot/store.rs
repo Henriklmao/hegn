@@ -369,6 +369,7 @@ mod tests {
             ssh_public_key_hash: Some("0".repeat(64)),
             profile_share: false,
             primary: Some("demo".into()),
+            update_epoch: 0,
         }
     }
 
