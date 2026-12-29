@@ -92,6 +92,21 @@ pub(super) enum ScanMessage {
     ProvisionFailed(String),
     /// A tracked background worker finished (or failed to start).
     JobFinished(u64),
+    /// A manual update check for `vm` finished (or failed to start).
+    UpdateCheckFinished {
+        vm: String,
+        result: Result<hegn_vm::manager::update::UpdateCheckOutcome, String>,
+    },
+    /// An update apply run for `vm` finished (or failed to start).
+    UpdateApplyFinished {
+        vm: String,
+        result: Result<hegn_vm::manager::update::ApplyOutcome, String>,
+    },
+    /// Live progress line from a running update check or apply.
+    UpdateProgress {
+        vm: String,
+        line: String,
+    },
     Error(String),
 }
 
@@ -218,8 +233,20 @@ mod tests {
                 restarted: true,
             },
             ScanMessage::JobFinished(1),
+            ScanMessage::UpdateCheckFinished {
+                vm: "rust".into(),
+                result: Err("update check worker stopped unexpectedly".into()),
+            },
+            ScanMessage::UpdateApplyFinished {
+                vm: "rust".into(),
+                result: Err("update apply worker stopped unexpectedly".into()),
+            },
+            ScanMessage::UpdateProgress {
+                vm: "rust".into(),
+                line: "hegn-update: checking packages".into(),
+            },
         ];
-        assert_eq!(messages.len(), 23);
+        assert_eq!(messages.len(), 26);
 
         if let ScanMessage::Started {
             console,
@@ -261,6 +288,9 @@ mod tests {
             matches!(&messages[20], ScanMessage::SshFailed { .. }),
             matches!(&messages[21], ScanMessage::VmApplyFailed { .. }),
             matches!(&messages[22], ScanMessage::JobFinished(1)),
+            matches!(&messages[23], ScanMessage::UpdateCheckFinished { .. }),
+            matches!(&messages[24], ScanMessage::UpdateApplyFinished { .. }),
+            matches!(&messages[25], ScanMessage::UpdateProgress { .. }),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }
