@@ -509,7 +509,7 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
 }
 
 /// Read the established SSH sessions to `guest_ip` from the host TCP tables.
-fn ssh_activity(guest_ip: Ipv4Addr) -> std::io::Result<bool> {
+pub(super) fn ssh_activity(guest_ip: Ipv4Addr) -> std::io::Result<bool> {
     let tcp4 = read_to_string_bounded(Path::new("/proc/net/tcp"), 1024 * 1024)?;
     // IPv6 is optional: an unreadable table cannot hide a control-TAP IPv4
     // connection, so only the IPv4 failure is fatal.
@@ -517,7 +517,7 @@ fn ssh_activity(guest_ip: Ipv4Addr) -> std::io::Result<bool> {
     Ok(has_ssh_session(&tcp4, &tcp6, guest_ip))
 }
 
-fn sample_cpu(pid: u32, meter: &mut CpuMeter, now: Instant) -> Option<f64> {
+pub(super) fn sample_cpu(pid: u32, meter: &mut CpuMeter, now: Instant) -> Option<f64> {
     if pid == 0 {
         return None;
     }
