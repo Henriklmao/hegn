@@ -47,9 +47,9 @@ In the TUI (`hegn`), everything starts from the **Dashboard** or the **VM screen
   boot instead of failing. Re-provisioning on the existing rootfs is idempotent.
 - **Rebuilding rootfs:** Changing `harness` or `extra_packages` does not rewrite an existing rootfs.
   Install tools manually in the guest or run `hegn vm rebuild <vm>` to reset from the base image.
-  Rebuild also deletes `<vm>/backups/`, `<vm>/updates.json` and `<vm>/base-image.json` so the new
-  guest starts with a fresh update and provenance baseline (directories at those state paths are
-  refused, never deleted).
+  Rebuild removes the private rootfs and also deletes `<vm>/backups/`, `<vm>/updates.json` and
+  `<vm>/base-image.json` so the new guest starts with a fresh update and provenance baseline
+  (directories at those state paths are refused, never deleted).
 - **Worktrees inherit VM:** A git worktree always shares its parent's VM and cannot be assigned,
   detached, or set as `primary` on its own.
 

@@ -131,8 +131,8 @@ host over the profile share:
   explicit `--major`, `allow_major = true`, or modal opt-in. `prime-agent` is
   manual-only and never auto-applied.
 - **`network = "off"`.** Checks do not leave the guest; the stored state records
-  `network is off` and no guest updates/fingerprint (status shows the reason).
-  There is no retry storm.
+  `network is off` (offline/unknown) with no guest updates or fingerprint, and
+  status shows the reason. There is no retry storm.
 
 ---
 
