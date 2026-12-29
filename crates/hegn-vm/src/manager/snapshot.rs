@@ -29,6 +29,7 @@ use crate::hypervisor::{CloudHypervisorClient, SnapshotConfig};
 use crate::virtiofs::VirtiofsProcess;
 use hegn_agent::profile::{self, PROFILE_SHARE_TAG, ProfilePlan};
 use hegn_agent::provision::ProvisionPlan;
+use hegn_agent::update::UpdatePlan;
 use hegn_cloud_init as cloud_init;
 use hegn_config::vm::VmConfig;
 use hegn_config::{Config, Harness, VIRTIOFSD_FALLBACKS};
@@ -900,6 +901,7 @@ pub(super) async fn restore_snapshot_locked(
         );
     }
     let provision = ProvisionPlan::for_vm(config, vm)?;
+    let update = UpdatePlan::for_vm(config, vm)?;
     if config.network == hegn_config::NetworkMode::Off
         && config.cloud_init
         && vm.harness != Harness::Shell
@@ -1035,6 +1037,7 @@ pub(super) async fn restore_snapshot_locked(
             &mounts,
             primary_guest,
             &provision,
+            &update,
             profile_plan.share.as_ref(),
             Some(&network_lease),
             &config.local_endpoints,
@@ -1048,6 +1051,7 @@ pub(super) async fn restore_snapshot_locked(
             primary_guest,
             &instance_id,
             &provision,
+            &update,
             profile_plan.share.as_ref(),
             Some(&network_lease),
             &config.local_endpoints,
