@@ -1,0 +1,292 @@
+//! Guest update modal: selectable categories, progress and apply status.
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthStr;
+
+use hegn_tui_app::app::{ActionId, App, UpdateModalState};
+
+use super::super::ModalHits;
+use super::super::text::truncate;
+use super::super::theme::{ACCENT, CYAN, GREEN, MUTED, RED, TEXT, YELLOW, spinner};
+use super::super::widgets::{Chrome, Hint, chrome, hint_line};
+
+fn footer_rows(hints: &[Hint<'_>], width: u16) -> u16 {
+    let needed: usize = hints
+        .iter()
+        .map(|hint| format!(" <{}> {} ", hint.key, hint.label).width() + 1)
+        .sum();
+    if needed > width as usize { 2 } else { 1 }
+}
+
+pub(crate) fn render_updates(
+    frame: &mut Frame,
+    app: &App,
+    state: &UpdateModalState,
+    area: Rect,
+) -> ModalHits {
+    let title = format!("Updates · {}", state.vm);
+    let inner = chrome(frame, area, &Chrome::new(&title, 76, 66));
+    if inner.width < 16 || inner.height < 3 {
+        return ModalHits::default();
+    }
+    let hints = [
+        Hint::new("↑", "up", ActionId::UpdateModalUp, "—"),
+        Hint::new("↓", "down", ActionId::UpdateModalDown, "—"),
+        Hint::new("Space", "toggle", ActionId::UpdateModalToggle, "—"),
+        Hint::new("m", "major", ActionId::UpdateModalToggleMajor, "—"),
+        Hint::new(
+            "a",
+            "apply",
+            ActionId::UpdateModalApply,
+            "hegn update apply",
+        ),
+        Hint::new("Esc", "close", ActionId::UpdateModalClose, "—"),
+    ];
+    let rows = footer_rows(&hints, inner.width);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(rows)])
+        .split(inner);
+    let body = chunks[0];
+    let width = body.width as usize;
+    let mut lines: Vec<Line<'static>> = Vec::new();
+
+    if state.checking {
+        lines.push(Line::from(vec![
+            Span::styled(" ", Style::default()),
+            Span::styled(
+                format!("{} checking for updates…", spinner(app.tick())),
+                Style::default().fg(CYAN).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+    } else if !state.loaded {
+        lines.push(Line::from(Span::styled(
+            " no update status loaded yet",
+            Style::default().fg(MUTED),
+        )));
+    }
+
+    if state.loaded {
+        for row in 0..UpdateModalState::ROWS {
+            let selected = row == state.cursor;
+            let marker = if selected { ">" } else { " " };
+            let checkbox = if state.row_selected(row) {
+                "[x]"
+            } else {
+                "[ ]"
+            };
+            let row_style = if selected {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(TEXT)
+            };
+            let marker_style = if selected {
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(MUTED)
+            };
+            let check_style = if state.row_selected(row) {
+                if selected {
+                    row_style
+                } else {
+                    Style::default().fg(GREEN).add_modifier(Modifier::BOLD)
+                }
+            } else if selected {
+                row_style
+            } else {
+                Style::default().fg(MUTED)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {marker} "), marker_style),
+                Span::styled(checkbox.to_string(), check_style),
+                Span::styled(" ", Style::default()),
+                Span::styled(state.row_label(row), row_style),
+            ]));
+            let detail = state.row_detail(row);
+            if !detail.is_empty() {
+                let indent = "     ";
+                let max = width.saturating_sub(indent.len()).max(1);
+                lines.push(Line::from(vec![
+                    Span::styled(indent, Style::default().fg(MUTED)),
+                    Span::styled(
+                        truncate(&detail, max),
+                        Style::default().fg(if selected { CYAN } else { MUTED }),
+                    ),
+                ]));
+            }
+        }
+    }
+
+    if state.busy {
+        lines.push(Line::from(Span::styled(
+            format!(" {} applying updates…", spinner(app.tick())),
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+        )));
+    }
+    if let Some(note) = &state.note {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", truncate(note, width.saturating_sub(1))),
+            Style::default().fg(YELLOW),
+        )));
+    }
+    if let Some(progress) = &state.progress {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", truncate(progress, width.saturating_sub(1))),
+            Style::default().fg(MUTED),
+        )));
+    }
+    if let Some(error) = &state.error {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", truncate(error, width.saturating_sub(1))),
+            Style::default().fg(RED).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    frame.render_widget(Paragraph::new(lines), body);
+    let footer = hint_line(frame, app, chunks[1], &hints);
+    ModalHits {
+        footer,
+        ..ModalHits::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::*;
+    use hegn_agent::update::{
+        HarnessUpdate, PackageSummary, ToolchainUpdate, UpdateEntries, UpdateState,
+    };
+    use hegn_tui_app::app::Modal;
+
+    fn entries() -> UpdateEntries {
+        UpdateEntries {
+            harness: vec![HarnessUpdate {
+                name: "opencode".into(),
+                current: "1.0.0".into(),
+                available: "1.0.1".into(),
+                major: false,
+                manual_only: false,
+            }],
+            packages: PackageSummary {
+                security: 1,
+                regular: 2,
+                names: vec!["curl".into(), "bash".into(), "openssl".into()],
+            },
+            toolchains: vec![ToolchainUpdate {
+                slug: "rust".into(),
+                available: true,
+                current: Some("1.80.0".into()),
+                latest: Some("1.81.0".into()),
+            }],
+            ..UpdateEntries::default()
+        }
+    }
+
+    fn state() -> UpdateState {
+        UpdateState {
+            entries: entries(),
+            checked_at: Some(chrono::Utc::now()),
+            ..UpdateState::default()
+        }
+    }
+
+    #[test]
+    fn update_modal_renders_rows_checks_and_cursor() {
+        let (_dir, mut app) = app();
+        let mut modal = UpdateModalState::from_state("demo", &state(), false);
+        modal.cursor = 1;
+        modal.include_packages = false;
+        app.modal = Some(Modal::Updates(modal));
+        let (text, hits) = render_sized(&app, 110, 36);
+
+        assert!(text.contains("Updates · demo"), "{text}");
+        assert!(text.contains("Harness (1)"), "{text}");
+        assert!(text.contains("Packages (1 security / 2 regular)"), "{text}");
+        assert!(text.contains("Toolchains (1)"), "{text}");
+        assert!(text.contains("Allow major updates: off"), "{text}");
+        assert!(text.contains("opencode 1.0.0 → 1.0.1"), "{text}");
+        assert!(
+            text.contains("> [ ]"),
+            "cursor marks the packages row:\n{text}"
+        );
+        assert!(
+            text.contains("[x]"),
+            "selected rows show a checked box:\n{text}"
+        );
+        assert!(
+            text.contains("major-version upgrades require explicit opt-in"),
+            "{text}"
+        );
+        for action in [
+            ActionId::UpdateModalUp,
+            ActionId::UpdateModalDown,
+            ActionId::UpdateModalToggle,
+            ActionId::UpdateModalToggleMajor,
+            ActionId::UpdateModalApply,
+            ActionId::UpdateModalClose,
+        ] {
+            assert!(
+                hits.footer.iter().any(|hit| hit.action == action),
+                "missing footer action {action:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn update_modal_renders_checking_and_unloaded_states() {
+        let (_dir, mut app) = app();
+        let mut modal = UpdateModalState::from_state("demo", &state(), false);
+        modal.checking = true;
+        modal.loaded = false;
+        app.modal = Some(Modal::Updates(modal));
+        let (text, _) = render_sized(&app, 100, 30);
+        assert!(text.contains("checking for updates…"), "{text}");
+        assert!(!text.contains("no update status loaded yet"), "{text}");
+
+        let mut modal = UpdateModalState::from_state("demo", &UpdateState::default(), false);
+        modal.loaded = false;
+        app.modal = Some(Modal::Updates(modal));
+        let (text, _) = render_sized(&app, 100, 30);
+        assert!(text.contains("no update status loaded yet"), "{text}");
+    }
+
+    #[test]
+    fn update_modal_renders_busy_note_progress_and_error() {
+        let (_dir, mut app) = app();
+        let mut modal = UpdateModalState::from_state("demo", &state(), false);
+        modal.busy = true;
+        modal.note = Some("helper not installed".into());
+        modal.progress = Some("hegn-update: installing packages".into());
+        modal.error = Some("update failed: disk full".into());
+        app.modal = Some(Modal::Updates(modal));
+        let (text, _) = render_sized(&app, 100, 34);
+        assert!(text.contains("applying updates…"), "{text}");
+        assert!(text.contains("helper not installed"), "{text}");
+        assert!(text.contains("hegn-update: installing packages"), "{text}");
+        assert!(text.contains("update failed: disk full"), "{text}");
+    }
+
+    #[test]
+    fn update_modal_clips_long_details_and_survives_tiny_areas() {
+        let (_dir, mut app) = app();
+        let mut state = state();
+        state.entries.packages.names = vec!["x".repeat(200)];
+        let modal = UpdateModalState::from_state("demo", &state, false);
+        app.modal = Some(Modal::Updates(modal));
+
+        let (text, _) = render_sized(&app, 80, 30);
+        assert!(
+            !text.contains(&"x".repeat(120)),
+            "long details must be ellipsized:\n{text}"
+        );
+
+        for (width, height) in [(40, 12), (24, 8), (16, 6)] {
+            let _ = render_sized(&app, width, height);
+        }
+    }
+}
