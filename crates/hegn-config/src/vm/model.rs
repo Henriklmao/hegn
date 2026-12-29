@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{Config, Harness, QuitAction, SecurityMode};
+use crate::{Config, Harness, QuitAction, SecurityMode, VmUpdates};
 
 pub const VM_CONFIG_FILE: &str = "vm.toml";
 pub const CONFIG_VERSION: u32 = 2;
@@ -90,6 +90,9 @@ pub struct VmConfig {
     /// `None` means `hegn` under credential hardening, otherwise `root`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_user: Option<SshUser>,
+    /// Optional per-VM overrides for the global update policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updates: Option<VmUpdates>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -116,6 +119,7 @@ impl Default for VmConfig {
             quit_action: QuitAction::Ask,
             network_index: None,
             ssh_user: None,
+            updates: None,
             created_at: Utc::now(),
         }
     }
@@ -155,6 +159,7 @@ impl VmConfig {
             idle_timeout_secs: config.idle_timeout_secs,
             idle_cpu_percent: config.idle_cpu_percent,
             quit_action: config.quit_action,
+            updates: None,
             ..Self::default()
         }
     }
@@ -264,6 +269,9 @@ impl VmConfig {
                 crate::TAP_POOL
             );
         }
+        if let Some(updates) = &self.updates {
+            updates.validate()?;
+        }
         Ok(())
     }
 }
@@ -296,6 +304,7 @@ pub fn validate_name(name: &str) -> Result<()> {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use crate::{UpdateConfig, UpdateMode};
 
     fn valid() -> VmConfig {
         VmConfig {
@@ -334,6 +343,7 @@ mod tests {
         assert_eq!(vm.quit_action, QuitAction::Suspend);
         assert!(vm.primary.is_none());
         assert!(vm.rootfs_image.is_none());
+        assert!(vm.updates.is_none());
         assert!(vm.validate().is_ok());
     }
 
@@ -549,6 +559,99 @@ mod tests {
         let err = toml::from_str::<VmConfig>("name = \"rust\"\nsurprise = true\n")
             .unwrap_err()
             .to_string();
+        assert!(err.contains("unknown field"), "{err}");
+    }
+
+    #[test]
+    fn old_vm_configs_without_updates_parse_without_overrides() {
+        let old: VmConfig = toml::from_str("version = 2\nname = \"rust\"\n").unwrap();
+        assert!(old.updates.is_none());
+        assert!(old.validate().is_ok());
+    }
+
+    #[test]
+    fn vm_update_overrides_inherit_and_override_global_values() {
+        let vm: VmConfig = toml::from_str(
+            "version = 2\nname = \"rust\"\n[updates]\nmode = \"security\"\ncheck_interval_hours = 6\n",
+        )
+        .unwrap();
+        assert_eq!(
+            vm.updates,
+            Some(VmUpdates {
+                mode: Some(UpdateMode::Security),
+                check_interval_hours: Some(6),
+            })
+        );
+        assert!(vm.validate().is_ok());
+
+        let config = Config {
+            updates: UpdateConfig {
+                backup_keep: 3,
+                allow_major: true,
+                ..UpdateConfig::default()
+            },
+            ..Config::default()
+        };
+        let effective = config.updates.resolve(vm.updates.as_ref());
+        assert_eq!(effective.mode, UpdateMode::Security);
+        assert_eq!(effective.check_interval_hours, 6);
+        assert_eq!(effective.backup_keep, 3, "unset fields inherit global");
+        assert!(effective.allow_major, "unset fields inherit global");
+        assert!(effective.prompt_on_attach);
+        assert_eq!(effective.backup, crate::BackupMode::Reflink);
+
+        let partial: VmConfig =
+            toml::from_str("version = 2\nname = \"rust\"\n[updates]\nmode = \"off\"\n").unwrap();
+        let effective = config.updates.resolve(partial.updates.as_ref());
+        assert_eq!(effective.mode, UpdateMode::Off);
+        assert_eq!(
+            effective.check_interval_hours,
+            config.updates.check_interval_hours
+        );
+    }
+
+    #[test]
+    fn vm_updates_serialize_compactly_and_roundtrip() {
+        let plain = toml::to_string(&valid()).unwrap();
+        assert!(!plain.contains("updates"), "{plain}");
+
+        let mut vm = valid();
+        vm.updates = Some(VmUpdates {
+            mode: Some(UpdateMode::Security),
+            check_interval_hours: None,
+        });
+        let raw = toml::to_string_pretty(&vm).unwrap();
+        assert!(raw.contains("[updates]"), "{raw}");
+        assert!(raw.contains("mode = \"security\""), "{raw}");
+        assert!(!raw.contains("check_interval_hours"), "{raw}");
+        let parsed: VmConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.updates, vm.updates);
+    }
+
+    #[test]
+    fn invalid_vm_update_overrides_are_rejected() {
+        for hours in [0, 721] {
+            let mut vm = valid();
+            vm.updates = Some(VmUpdates {
+                mode: None,
+                check_interval_hours: Some(hours),
+            });
+            let err = vm.validate().unwrap_err().to_string();
+            assert!(err.contains("check_interval_hours"), "{err}");
+        }
+
+        let mut vm = valid();
+        vm.updates = Some(VmUpdates {
+            mode: Some(UpdateMode::Off),
+            check_interval_hours: Some(720),
+        });
+        vm.validate().unwrap();
+
+        let err = toml::from_str::<VmConfig>(
+            "version = 2\nname = \"rust\"\n[updates]\nsurprise = true\n",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("unknown field"), "{err}");
     }
 }
