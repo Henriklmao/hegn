@@ -93,6 +93,13 @@ impl VmManager {
         if session.vm_pid == 0 {
             return;
         }
+        if super::update_lock::in_progress(paths) {
+            append_event_log(
+                &paths.event_log,
+                "checkpoint before stop skipped while an update is in progress",
+            );
+            return;
+        }
         // A deliberate pause must never be turned into a resume by stopping.
         // A missing or dead API socket is different: attempt the checkpoint so
         // the failure is visible in the log.
@@ -431,5 +438,50 @@ mod tests {
             );
             assert!(!paths.virtiofs_pid(index).exists());
         }
+    }
+
+    #[test]
+    fn checkpoint_before_stop_is_skipped_while_an_update_holds_the_lock() {
+        use chrono::Utc;
+
+        use crate::manager::{SessionRecord, update_lock};
+        use hegn_config::Harness;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+        let pid = std::process::id();
+        let record = SessionRecord {
+            project: dir.path().join("project"),
+            workspace: dir.path().join("project"),
+            vm: "demo".into(),
+            harness: Harness::Shell,
+            started_at: Utc::now(),
+            vm_pid: pid,
+            vm_binary: None,
+            relay_pid: 0,
+            virtiofs_pids: Vec::new(),
+            profile_virtiofs_pid: 0,
+            boot_args: String::new(),
+            serial_log: None,
+            membership: Vec::new(),
+            guest_ip: None,
+            ssh_user: None,
+        };
+        std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
+        std::fs::write(&paths.vm_pid, pid.to_string()).unwrap();
+
+        let update_guard = update_lock::acquire(&paths).unwrap();
+        manager
+            .stop_with_options(StopOptions { snapshot: true })
+            .unwrap();
+        drop(update_guard);
+
+        let log = std::fs::read_to_string(&paths.event_log).unwrap();
+        assert!(
+            log.contains("checkpoint before stop skipped while an update is in progress"),
+            "{log}"
+        );
     }
 }

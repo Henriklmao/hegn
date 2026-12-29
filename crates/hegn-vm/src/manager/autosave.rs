@@ -211,13 +211,25 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
             Err(_) => return Ok(()),
         }
         let paths = manager.paths();
-        if super::update_lock::in_progress(&paths) {
-            append_event_log(
-                &paths.event_log,
-                "autosnapshot: skipped while an update is running",
-            );
-            continue;
-        }
+        // Hold a shared update-lock for the full snapshot and prune so an
+        // update cannot start between this check and the snapshot itself.
+        let _update_guard = match super::update_lock::acquire_shared(&paths) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                append_event_log(
+                    &paths.event_log,
+                    "autosnapshot: skipped while an update is running",
+                );
+                continue;
+            }
+            Err(err) => {
+                append_event_log(
+                    &paths.event_log,
+                    &format!("autosnapshot: skipped, cannot lock updates: {err:#}"),
+                );
+                continue;
+            }
+        };
         let snapshot_name = suggested_name();
         match runtime.block_on(manager.create_snapshot_tagged(&snapshot_name, Some(AUTOSAVE_NOTE)))
         {

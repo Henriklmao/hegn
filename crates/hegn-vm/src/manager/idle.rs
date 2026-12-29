@@ -488,6 +488,23 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
             continue;
         };
 
+        // Re-acquire the update lock as a guard for the suspend itself so an
+        // update cannot start between the probe above and suspending the VM.
+        let _update_guard = match super::update_lock::acquire_shared(&paths) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                tracker.reset();
+                continue;
+            }
+            Err(err) => {
+                append_event_log(
+                    &paths.event_log,
+                    &format!("idle: suspend skipped, cannot lock updates: {err:#}"),
+                );
+                tracker.reset();
+                continue;
+            }
+        };
         let seconds = idle.as_secs();
         append_event_log(
             &paths.event_log,
