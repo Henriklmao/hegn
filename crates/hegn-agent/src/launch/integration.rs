@@ -380,6 +380,13 @@ fn run_herdr_pane(program: &Path, pane: &str, command: &str) -> Result<()> {
     Ok(())
 }
 
+/// Clear the visible screen and scrollback before replacing the pane shell.
+///
+/// The readiness probes and the attach line are typed into the fresh host
+/// shell by herdr and echoed by its line editor. Clearing right before `exec`
+/// removes that bootstrap noise so the pane only shows the guest session.
+const CLEAR_PANE_DISPLAY: &str = r"printf '\033[2J\033[3J\033[H'";
+
 /// Queue the command only after the new tab's shell accepts input.
 ///
 /// `herdr pane run` acknowledges admission even when the pane's shell is still
@@ -405,7 +412,7 @@ fn dispatch_herdr_command(program: &Path, pane: &str, command: &str) -> Result<(
     let _ = std::fs::remove_file(&markers.ready);
 
     let started_quoted = shell_quote_cross_shell(&markers.started.display().to_string());
-    let wrapped = format!("printf '' > {started_quoted}; exec {command}");
+    let wrapped = format!("printf '' > {started_quoted}; {CLEAR_PANE_DISPLAY}; exec {command}");
     run_herdr_pane(program, pane, &wrapped)?;
     if !wait_for_marker(&markers.started, Duration::from_secs(2)) {
         bail!("herdr pane '{pane}' did not execute the attach command");
@@ -676,6 +683,18 @@ mod tests {
         assert!(
             calls.contains("; exec touch '"),
             "the command must replace the pane shell, not return to it: {calls}"
+        );
+        let start_call = calls
+            .lines()
+            .find(|line| line.contains("exec touch '"))
+            .expect("start command must be logged");
+        assert!(
+            start_call.contains(CLEAR_PANE_DISPLAY),
+            "the echoed bootstrap lines must be cleared before attach: {start_call}"
+        );
+        assert!(
+            start_call.find(CLEAR_PANE_DISPLAY) < start_call.find("exec touch '"),
+            "clearing must happen before exec: {start_call}"
         );
         assert!(!calls.contains("tab close"), "{calls}");
     }
