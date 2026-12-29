@@ -4,15 +4,17 @@
 //! [`crate::app`] and the pure renderer in `hegn-tui-ui`. They carry
 //! no behaviour beyond small pure helpers on the forms and health line.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 
+use super::updates::UpdateModalState;
 use crate::form::{ConfigField, ConfigPage};
 pub use crate::form::{ConfigForm, ConfigKind};
 use hegn_agent::launch::{Integration, LaunchSpec};
+use hegn_agent::update::UpdateState;
 use hegn_config::{Config, Harness};
 use hegn_diagnostics::doctor::DoctorReport;
 use hegn_project::ForkMode;
@@ -273,6 +275,17 @@ pub enum Effect {
     /// Install CLI shell completions into the user's shell directory.
     InstallCompletions(hegn_completions::CompletionShell),
     RefreshVms,
+    /// Ask the runtime worker to check `vm` for guest updates.
+    CheckUpdates {
+        vm: String,
+    },
+    /// Ask the runtime worker to apply the selected updates to `vm`.
+    ApplyUpdates {
+        vm: String,
+        selection: Vec<hegn_agent::update::UpdateCategory>,
+        package_scope: hegn_agent::update::PackageScope,
+        allow_major: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +334,25 @@ pub struct PendingAttach {
     pub project: Option<PathBuf>,
     /// Generation of the worker that produced this result.
     pub request: u64,
+}
+
+/// Which attach entry point was held back by the update gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAttachKind {
+    /// Embedded serial attach (`attach_vm` → `Effect::AttachVm`).
+    Attach,
+    /// Start/attach of a project VM (`start_project_vm` → `Effect::StartVm`).
+    Start,
+    /// External SSH attach (`request_ssh_attach` → `Effect::AttachSsh`).
+    Ssh,
+}
+
+/// Attach request waiting for the update modal to close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUpdateAttach {
+    pub vm: String,
+    pub project: Option<PathBuf>,
+    pub kind: PendingAttachKind,
 }
 
 /// The SSH attach request currently in flight.
@@ -547,6 +579,26 @@ pub enum ActionId {
     QuitLeave,
     /// Quit prompt: toggle "Remember for this VM".
     ToggleRemember,
+    /// Check the selected VM for guest updates.
+    CheckUpdates,
+    /// Open the apply-updates modal for the selected VM.
+    ApplyUpdates,
+    /// Show the persisted update status modal.
+    UpdateStatus,
+    /// Move the update modal cursor up one row.
+    UpdateModalUp,
+    /// Move the update modal cursor down one row.
+    UpdateModalDown,
+    /// Toggle the update modal row under the cursor.
+    UpdateModalToggle,
+    /// Toggle the "allow major updates" row.
+    UpdateModalToggleMajor,
+    /// Apply the selected updates from the update modal.
+    UpdateModalApply,
+    /// Close the update modal, mark the fingerprint prompted and resume attach.
+    UpdateModalClose,
+    /// Re-run the update check from the update modal.
+    UpdateModalRetry,
 }
 
 /// One entry in the action palette. `shortcut` is documentation only; the
@@ -638,6 +690,21 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
         label: "Refresh projects and VMs",
         action: ActionId::Refresh,
         shortcut: Some("r"),
+    },
+    PaletteAction {
+        label: "Check for updates",
+        action: ActionId::CheckUpdates,
+        shortcut: Some("u"),
+    },
+    PaletteAction {
+        label: "Apply updates…",
+        action: ActionId::ApplyUpdates,
+        shortcut: None,
+    },
+    PaletteAction {
+        label: "Update status",
+        action: ActionId::UpdateStatus,
+        shortcut: None,
     },
     PaletteAction {
         label: "New snapshot",
@@ -1417,6 +1484,7 @@ pub enum Modal {
     DeleteProject(DeleteProjectModal),
     ProjectConfig(ProjectConfigForm),
     Help(HelpState),
+    Updates(UpdateModalState),
     Error {
         title: String,
         message: String,
@@ -1496,6 +1564,12 @@ pub struct App {
     ///
     /// This is a TUI-session hint only and is never persisted.
     pub pending_apply: BTreeSet<String>,
+    /// Last persisted guest update state per VM, refreshed with the VM list.
+    pub update_states: BTreeMap<String, UpdateState>,
+    /// VMs with an update apply in flight (`↻` badge).
+    pub update_busy: BTreeSet<String>,
+    /// Attach held back while the update modal is open; resumed on close.
+    pub pending_update_attach: Option<PendingUpdateAttach>,
     /// In-flight VM image download, rendered as a progress notification.
     pub download: Option<hegn_images::DownloadProgress>,
     /// First-boot harness provisioning, rendered above the download/toast.
@@ -1737,5 +1811,36 @@ mod tests {
             entry.action,
             ActionId::ProjectConfig | ActionId::GlobalConfig | ActionId::Doctor
         )));
+    }
+
+    #[test]
+    fn palette_lists_update_actions() {
+        for (action, label, shortcut) in [
+            (ActionId::CheckUpdates, "Check for updates", Some("u")),
+            (ActionId::ApplyUpdates, "Apply updates…", None),
+            (ActionId::UpdateStatus, "Update status", None),
+        ] {
+            assert!(
+                PALETTE_ACTIONS.iter().any(|entry| entry.action == action
+                    && entry.label == label
+                    && entry.shortcut == shortcut),
+                "missing palette entry for {action:?}"
+            );
+        }
+        assert!(
+            filter_palette("for updates")
+                .iter()
+                .any(|entry| entry.action == ActionId::CheckUpdates)
+        );
+        assert!(
+            filter_palette("apply updates")
+                .iter()
+                .any(|entry| entry.action == ActionId::ApplyUpdates)
+        );
+        assert!(
+            filter_palette("update status")
+                .iter()
+                .any(|entry| entry.action == ActionId::UpdateStatus)
+        );
     }
 }

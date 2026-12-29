@@ -3,8 +3,8 @@
 //! The user-data is a single YAML cloud-config that creates the `hegn` account,
 //! mounts every exported project at its own guest path below
 //! `guest_projects_base` (no `/workspace` symlink), installs the provisioner,
-//! health check and serial autologin units, and optionally exports local
-//! endpoints and applies the harness profile on every boot.
+//! update helper, health check and serial autologin units, and optionally
+//! exports local endpoints and applies the harness profile on every boot.
 //!
 //! hegn owns one marked block in the guest `/etc/fstab`
 //! (`# >>> hegn mounts` … `# <<< hegn mounts`). `hegn-mounts.service` runs on
@@ -26,6 +26,7 @@
 
 use hegn_agent::profile::{PROFILE_GUEST_MOUNT, PROFILE_SHARE_TAG, ProfileShare, apply_script};
 use hegn_agent::provision::ProvisionPlan;
+use hegn_agent::update::UpdatePlan;
 use hegn_config::vm::SshUser;
 use hegn_shared::text::shell_quote;
 
@@ -36,10 +37,12 @@ pub(super) fn meta_data(instance_id: &str, vm: &str) -> String {
 }
 
 #[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn user_data(
     mounts: &[MountSpec],
     primary_guest: &str,
     provision: &ProvisionPlan,
+    update: &UpdatePlan,
     profile: Option<&ProfileShare>,
     endpoints: Option<&str>,
     credential_hardening: bool,
@@ -49,6 +52,7 @@ pub(super) fn user_data(
         mounts,
         primary_guest,
         provision,
+        update,
         profile,
         endpoints,
         credential_hardening,
@@ -66,6 +70,7 @@ pub(super) fn user_data_with_id(
     mounts: &[MountSpec],
     primary_guest: &str,
     provision: &ProvisionPlan,
+    update: &UpdatePlan,
     profile: Option<&ProfileShare>,
     endpoints: Option<&str>,
     credential_hardening: bool,
@@ -139,6 +144,8 @@ pub(super) fn user_data_with_id(
     );
     let issue = format!("hegn · {project} · {workspace}\nVM {vm} · harness {harness}\n");
     let script = indent(&provision.script_with_id(provision_id), 6);
+    let update_script = indent(&update.script(), 6);
+    let update_unit = indent(&update.systemd_unit(), 6);
     let endpoint_file = match endpoints {
         Some(content) => format!(
             "  - path: /etc/profile.d/hegn-endpoints.sh\n\
@@ -302,6 +309,16 @@ write_files:
 
       [Install]
       WantedBy=multi-user.target
+  - path: /usr/local/sbin/hegn-update
+    permissions: '0700'
+    owner: root:root
+    content: |
+{update_script}
+  - path: /etc/systemd/system/hegn-update.service
+    permissions: '0644'
+    owner: root:root
+    content: |
+{update_unit}
   - path: /usr/local/sbin/hegn-health
     permissions: '0700'
     content: |
@@ -420,6 +437,7 @@ runcmd:
   - systemctl enable hegn-mounts.service || true
   - /usr/local/sbin/hegn-mounts
   - systemctl enable --now hegn-provision.service || true
+  - systemctl enable --now hegn-update.service || true
   - systemctl enable hegn-health.service || true
   - systemctl start --no-block hegn-health.service || true
   - systemctl enable --now hegn-maintenance.service || true
@@ -681,6 +699,26 @@ mod tests {
         ProvisionPlan::new(Harness::Shell, &[]).unwrap()
     }
 
+    fn update_plan(harness: Harness) -> UpdatePlan {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_config = hegn_config::Config {
+            profiles_dir: dir.path().join("profiles"),
+            vms_dir: dir.path().join("vms"),
+            projects_root: dir.path().join("projects"),
+            ..hegn_config::Config::default()
+        };
+        std::fs::create_dir_all(&temp_config.profiles_dir).unwrap();
+        UpdatePlan::for_vm(
+            &temp_config,
+            &hegn_config::vm::VmConfig {
+                name: "demo".into(),
+                harness,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
     fn identity() -> SeedIdentity<'static> {
         SeedIdentity {
             vm: "demo",
@@ -715,11 +753,10 @@ mod tests {
 
     #[test]
     fn meta_data_is_a_single_instance_block() {
-        let meta = meta_data("hegn-demo-v16-0123456789ab", "demo");
-        assert_eq!(
-            meta,
-            "instance-id: hegn-demo-v16-0123456789ab\nlocal-hostname: demo\n"
-        );
+        let version = crate::seed::SEED_VERSION;
+        let id = format!("hegn-demo-v{version}-0123456789ab");
+        let meta = meta_data(&id, "demo");
+        assert_eq!(meta, format!("instance-id: {id}\nlocal-hostname: demo\n"));
         assert_eq!(meta.lines().count(), 2);
     }
 
@@ -729,6 +766,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -773,6 +811,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -796,11 +835,75 @@ mod tests {
     }
 
     #[test]
+    fn update_helper_and_unit_are_written_and_enabled() {
+        let update = update_plan(Harness::Codex);
+        let data = user_data(
+            &mounts(),
+            "/projects/parser",
+            &plan(),
+            &update,
+            None,
+            None,
+            false,
+            &identity(),
+        );
+        assert!(
+            data.contains(
+                "  - path: /usr/local/sbin/hegn-update\n    permissions: '0700'\n    owner: root:root\n    content: |\n"
+            ),
+            "{data}"
+        );
+        assert!(
+            data.contains(
+                "  - path: /etc/systemd/system/hegn-update.service\n    permissions: '0644'\n    owner: root:root\n    content: |\n"
+            ),
+            "{data}"
+        );
+        let provision_enable = data
+            .find("  - systemctl enable --now hegn-provision.service || true\n")
+            .expect("the provisioner must be enabled");
+        let update_enable = data
+            .find("  - systemctl enable --now hegn-update.service || true\n")
+            .expect("the update helper must be enabled");
+        assert!(
+            provision_enable < update_enable,
+            "the update helper is enabled after mounts and provisioning: {data}"
+        );
+        let script = update.script();
+        assert!(
+            script.contains(&format!("PLAN_ID='{}'", update.plan_id())),
+            "{script}"
+        );
+        assert!(
+            data.contains(&format!("      PLAN_ID='{}'", update.plan_id())),
+            "{data}"
+        );
+        assert!(data.contains("hegn-update:"), "{data}");
+        for line in script.lines().filter(|line| !line.is_empty()) {
+            assert!(
+                data.contains(&format!("      {line}")),
+                "script line {line:?} escaped the YAML block: {data}"
+            );
+        }
+        for line in update
+            .systemd_unit()
+            .lines()
+            .filter(|line| !line.is_empty())
+        {
+            assert!(
+                data.contains(&format!("      {line}")),
+                "unit line {line:?} escaped the YAML block: {data}"
+            );
+        }
+    }
+
+    #[test]
     fn guest_maintenance_syncs_the_clock_and_reseeds_the_rng() {
         let data = user_data(
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -824,6 +927,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -839,6 +943,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             true,
@@ -857,6 +962,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -893,6 +999,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             Some(&content),
             false,
@@ -922,6 +1029,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             Some(&profile),
             None,
             false,
@@ -955,6 +1063,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -989,6 +1098,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1011,6 +1121,7 @@ mod tests {
             &mounts()[..1],
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1089,6 +1200,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1144,6 +1256,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1173,6 +1286,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1199,6 +1313,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1328,6 +1443,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1367,6 +1483,7 @@ mod tests {
                     &mounts(),
                     primary,
                     &plan(),
+                    &update_plan(Harness::Shell),
                     profile,
                     endpoints,
                     false,
@@ -1402,6 +1519,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             None,
             None,
             false,
@@ -1425,6 +1543,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1471,6 +1590,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             true,
@@ -1511,6 +1631,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1530,6 +1651,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1554,6 +1676,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1575,6 +1698,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,
@@ -1617,6 +1741,7 @@ mod tests {
             &mounts(),
             "/projects/parser",
             &plan(),
+            &update_plan(Harness::Shell),
             None,
             None,
             false,

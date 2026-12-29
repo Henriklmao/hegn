@@ -422,6 +422,7 @@ impl App {
             KeyCode::Enter if self.focus == Focus::Snapshots => self.confirm_restore_snapshot(),
             KeyCode::Enter if self.focus == Focus::Tools => self.attach_active_vm_ssh(),
             KeyCode::Char('s') => self.attach_active_vm_ssh(),
+            KeyCode::Char('u') => self.handle_action(ActionId::CheckUpdates),
             KeyCode::Char('S') => self.stop_selected_vm(),
             KeyCode::Char('A') => self.apply_selected_vm(),
             KeyCode::Char('p') => self.set_selected_primary(),
@@ -1059,6 +1060,45 @@ impl App {
             Modal::Security(prompt) => self.handle_security_key(key, prompt),
             Modal::AddProject(form) => self.handle_add_project_key(key, form),
             Modal::CloneReport(modal) => self.handle_clone_report_key(key, modal),
+            Modal::Updates(mut state) => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.move_cursor(-1);
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.move_cursor(1);
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if !state.busy {
+                        let row = state.cursor;
+                        state.toggle(row);
+                    }
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Char('m') => {
+                    if !state.busy {
+                        state.toggle(UpdateModalState::ROW_MAJOR);
+                    }
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Char('a') => {
+                    self.modal = Some(Modal::Updates(state));
+                    self.handle_action(ActionId::UpdateModalApply)
+                }
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.modal = Some(Modal::Updates(state));
+                    self.handle_action(ActionId::UpdateModalClose)
+                }
+                _ => {
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+            },
         }
     }
 
@@ -2211,5 +2251,129 @@ mod tests {
             Some(Modal::AddProject(form)) if form.path == format!("{}/alpine", root.display())
                 && form.suggestions.is_empty()
         ));
+    }
+
+    #[test]
+    fn vm_screen_u_opens_the_update_check_modal() {
+        let (_dir, mut app) = test_app();
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        hegn_config::vm::VmStore::new(&app.config)
+            .save(&hegn_config::vm::VmConfig {
+                name: "demo".into(),
+                ..hegn_config::vm::VmConfig::default()
+            })
+            .unwrap();
+        let vm = fake_vm(&app, "demo", project);
+        install_vms(&mut app, vec![vm]);
+        app.open_vm_screen("demo".into());
+
+        let effects = app.handle_key(key(KeyCode::Char('u')));
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckUpdates { vm }] if vm == "demo"),
+            "{effects:?}"
+        );
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Updates(modal)) if modal.checking && !modal.loaded
+        ));
+    }
+
+    #[test]
+    fn update_modal_keys_navigate_toggle_and_close() {
+        let (_dir, mut app) = test_app();
+        let vm_cfg = hegn_config::vm::VmConfig {
+            name: "demo".into(),
+            ..hegn_config::vm::VmConfig::default()
+        };
+        hegn_config::vm::VmStore::new(&app.config)
+            .save(&vm_cfg)
+            .unwrap();
+        let state = hegn_agent::update::UpdateState {
+            fingerprint: Some("sha256:keys".into()),
+            checked_at: Some(chrono::Utc::now()),
+            ..hegn_agent::update::UpdateState::default()
+        };
+        hegn_vm::manager::update_state::save(&app.config, &vm_cfg, &state).unwrap();
+        app.refresh_update_states();
+        app.modal = Some(Modal::Updates(UpdateModalState::from_state(
+            "demo", &state, false,
+        )));
+
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Char(' ')));
+        app.handle_key(key(KeyCode::Up));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('m')));
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected update modal");
+        };
+        assert_eq!(modal.cursor, 0);
+        assert!(modal.include_harness);
+        assert!(modal.include_packages);
+        assert!(modal.allow_major);
+
+        let effects = app.handle_key(key(KeyCode::Esc));
+        assert!(effects.is_empty());
+        assert!(app.modal.is_none());
+        let loaded = hegn_vm::manager::update_state::load(&app.config, &vm_cfg).unwrap();
+        assert_eq!(loaded.prompted_fingerprint.as_deref(), Some("sha256:keys"));
+    }
+
+    #[test]
+    fn update_modal_apply_key_emits_effect_and_marks_busy() {
+        let (_dir, mut app) = test_app();
+        let mut modal = UpdateModalState::from_state(
+            "demo",
+            &hegn_agent::update::UpdateState::default(),
+            false,
+        );
+        modal.include_harness = true;
+        app.modal = Some(Modal::Updates(modal));
+
+        let effects = app.handle_key(key(KeyCode::Char('a')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::ApplyUpdates { vm, selection, .. }]
+                    if vm == "demo"
+                        && selection.as_slice() == [hegn_agent::update::UpdateCategory::Harness]
+            ),
+            "{effects:?}"
+        );
+        assert!(app.update_busy.contains("demo"));
+        assert!(matches!(&app.modal, Some(Modal::Updates(modal)) if modal.busy));
+    }
+
+    #[test]
+    fn update_modal_n_key_closes_and_resumes_pending_attach() {
+        let (_dir, mut app) = test_app();
+        let vm_cfg = hegn_config::vm::VmConfig {
+            name: "demo".into(),
+            ..hegn_config::vm::VmConfig::default()
+        };
+        hegn_config::vm::VmStore::new(&app.config)
+            .save(&vm_cfg)
+            .unwrap();
+        let state = hegn_agent::update::UpdateState {
+            fingerprint: Some("sha256:n".into()),
+            ..hegn_agent::update::UpdateState::default()
+        };
+        app.modal = Some(Modal::Updates(UpdateModalState::from_state(
+            "demo", &state, false,
+        )));
+        app.pending_update_attach = Some(PendingUpdateAttach {
+            vm: "demo".into(),
+            project: None,
+            kind: PendingAttachKind::Attach,
+        });
+
+        let effects = app.handle_key(key(KeyCode::Char('n')));
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::AttachVm { vm }] if vm == "demo"
+        ));
+        assert!(app.modal.is_none());
+        assert!(app.pending_update_attach.is_none());
     }
 }

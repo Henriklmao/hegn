@@ -81,7 +81,17 @@ pub fn has_ssh_session(tcp4: &str, tcp6: &str, guest_ip: Ipv4Addr) -> bool {
     established_peers(tcp4)
         .into_iter()
         .chain(established_peers(tcp6))
-        .any(|peer| peer.address == guest && peer.port == SSH_PORT)
+        .any(|peer| peer_matches_guest(peer.address, guest) && peer.port == SSH_PORT)
+}
+
+fn peer_matches_guest(peer: IpAddr, guest: IpAddr) -> bool {
+    peer == guest
+        || match peer {
+            IpAddr::V6(address) => address
+                .to_ipv4_mapped()
+                .is_some_and(|mapped| IpAddr::V4(mapped) == guest),
+            IpAddr::V4(_) => false,
+        }
 }
 
 fn parse_peer(field: &str) -> Option<TcpPeer> {
@@ -445,6 +455,10 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
         tracker.set_policy(policy.timeout, policy.cpu_threshold);
 
         let paths = manager.paths();
+        if super::update_lock::in_progress(&paths) {
+            tracker.reset();
+            continue;
+        }
         let Some(session) = manager.session() else {
             tracker.reset();
             continue;
@@ -484,6 +498,23 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
             continue;
         };
 
+        // Re-acquire the update lock as a guard for the suspend itself so an
+        // update cannot start between the probe above and suspending the VM.
+        let _update_guard = match super::update_lock::acquire_shared(&paths) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                tracker.reset();
+                continue;
+            }
+            Err(err) => {
+                append_event_log(
+                    &paths.event_log,
+                    &format!("idle: suspend skipped, cannot lock updates: {err:#}"),
+                );
+                tracker.reset();
+                continue;
+            }
+        };
         let seconds = idle.as_secs();
         append_event_log(
             &paths.event_log,
@@ -509,7 +540,7 @@ fn run_worker(config: &Config, name: &str) -> Result<()> {
 }
 
 /// Read the established SSH sessions to `guest_ip` from the host TCP tables.
-fn ssh_activity(guest_ip: Ipv4Addr) -> std::io::Result<bool> {
+pub(super) fn ssh_activity(guest_ip: Ipv4Addr) -> std::io::Result<bool> {
     let tcp4 = read_to_string_bounded(Path::new("/proc/net/tcp"), 1024 * 1024)?;
     // IPv6 is optional: an unreadable table cannot hide a control-TAP IPv4
     // connection, so only the IPv4 failure is fatal.
@@ -517,7 +548,7 @@ fn ssh_activity(guest_ip: Ipv4Addr) -> std::io::Result<bool> {
     Ok(has_ssh_session(&tcp4, &tcp6, guest_ip))
 }
 
-fn sample_cpu(pid: u32, meter: &mut CpuMeter, now: Instant) -> Option<f64> {
+pub(super) fn sample_cpu(pid: u32, meter: &mut CpuMeter, now: Instant) -> Option<f64> {
     if pid == 0 {
         return None;
     }
@@ -578,6 +609,20 @@ mod tests {
         );
         assert!(has_ssh_session(&raw, "", Ipv4Addr::new(10, 214, 0, 2)));
         assert!(!has_ssh_session(&raw, "", Ipv4Addr::new(10, 214, 0, 3)));
+    }
+
+    #[test]
+    fn ssh_detects_ipv4_mapped_ipv6_peers() {
+        let raw = format!(
+            "{TCP_HEADER}\n\
+             0: 00000000000000000000000001000000:C350 0000000000000000FFFF00000200D60A:0016 01 00000000:00000000 00:00000000 00000000 0 0 1 1"
+        );
+        assert_eq!(
+            established_peers(&raw)[0].address,
+            IpAddr::V6("::ffff:10.214.0.2".parse().unwrap())
+        );
+        assert!(has_ssh_session("", &raw, Ipv4Addr::new(10, 214, 0, 2)));
+        assert!(!has_ssh_session("", &raw, Ipv4Addr::new(10, 214, 0, 3)));
     }
 
     #[test]

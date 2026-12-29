@@ -1,6 +1,6 @@
 //! VM shutdown: terminate the VMM, relay, every member virtiofsd, the profile
-//! daemon, the autosave worker and the idle-suspend worker, release runtime
-//! state and the guarded network reservation.
+//! daemon, the autosave worker, the idle-suspend worker and the automatic update
+//! worker, release runtime state and the guarded network reservation.
 //!
 //! Termination only happens after `process_matches` confirms that the recorded
 //! PID still belongs to the expected executable. Workspaces are never removed.
@@ -18,6 +18,7 @@ use super::cleanup::{cleanup_files, indexed_pids};
 use super::paths::VmPaths;
 use super::process::{
     hegn_binary, read_pid, terminate, terminate_autosave, terminate_idle, terminate_relay,
+    terminate_updatewatch,
 };
 use super::util::append_event_log;
 
@@ -92,6 +93,13 @@ impl VmManager {
         if session.vm_pid == 0 {
             return;
         }
+        if super::update_lock::in_progress(paths) {
+            append_event_log(
+                &paths.event_log,
+                "checkpoint before stop skipped while an update is in progress",
+            );
+            return;
+        }
         // A deliberate pause must never be turned into a resume by stopping.
         // A missing or dead API socket is different: attempt the checkpoint so
         // the failure is visible in the log.
@@ -149,6 +157,7 @@ impl VmManager {
             .or_else(|| read_pid(&paths.profile_virtiofs_pid));
         let autosave_pid = read_pid(&paths.autosave_pid);
         let idle_pid = read_pid(&paths.idle_pid);
+        let updatewatch_pid = read_pid(&paths.updatewatch_pid);
 
         // Members are recorded in both the session and the run directory. The
         // union covers a crash between spawning a daemon and writing the
@@ -171,6 +180,7 @@ impl VmManager {
             && profile_virtiofs_pid.is_none()
             && autosave_pid.is_none()
             && idle_pid.is_none()
+            && updatewatch_pid.is_none()
         {
             bail!("no VM session found in {}", paths.run_dir.display());
         }
@@ -196,6 +206,11 @@ impl VmManager {
             // `terminate_idle` refuses our own pid: the worker itself reaches
             // this path through `suspend`.
             terminate_idle(pid, &hegn);
+        }
+        if let Some(pid) = updatewatch_pid {
+            // `terminate_updatewatch` refuses our own pid: a rollback reaches
+            // this path from inside the update worker.
+            terminate_updatewatch(pid, &hegn);
         }
         cleanup_files(paths);
         network::release(&self.config, &self.vm.name);
@@ -423,5 +438,50 @@ mod tests {
             );
             assert!(!paths.virtiofs_pid(index).exists());
         }
+    }
+
+    #[test]
+    fn checkpoint_before_stop_is_skipped_while_an_update_holds_the_lock() {
+        use chrono::Utc;
+
+        use crate::manager::{SessionRecord, update_lock};
+        use hegn_config::Harness;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+        let pid = std::process::id();
+        let record = SessionRecord {
+            project: dir.path().join("project"),
+            workspace: dir.path().join("project"),
+            vm: "demo".into(),
+            harness: Harness::Shell,
+            started_at: Utc::now(),
+            vm_pid: pid,
+            vm_binary: None,
+            relay_pid: 0,
+            virtiofs_pids: Vec::new(),
+            profile_virtiofs_pid: 0,
+            boot_args: String::new(),
+            serial_log: None,
+            membership: Vec::new(),
+            guest_ip: None,
+            ssh_user: None,
+        };
+        std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
+        std::fs::write(&paths.vm_pid, pid.to_string()).unwrap();
+
+        let update_guard = update_lock::acquire(&paths).unwrap();
+        manager
+            .stop_with_options(StopOptions { snapshot: true })
+            .unwrap();
+        drop(update_guard);
+
+        let log = std::fs::read_to_string(&paths.event_log).unwrap();
+        assert!(
+            log.contains("checkpoint before stop skipped while an update is in progress"),
+            "{log}"
+        );
     }
 }

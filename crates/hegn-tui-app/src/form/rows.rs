@@ -19,6 +19,7 @@ pub enum ConfigPage {
     General,
     Profiles,
     LocalLlm,
+    Updates,
 }
 
 impl ConfigPage {
@@ -27,6 +28,7 @@ impl ConfigPage {
             Self::General => "General",
             Self::Profiles => "Profiles",
             Self::LocalLlm => "Local LLM",
+            Self::Updates => "Updates",
         }
     }
 }
@@ -76,6 +78,13 @@ pub enum ConfigField {
     ExtraPackages,
     /// Host-loopback LLM endpoints exposed through the guarded network.
     LocalEndpoints,
+    /// Automatic guest update policy.
+    UpdateMode,
+    UpdateInterval,
+    UpdatePromptOnAttach,
+    UpdateBackup,
+    UpdateBackupKeep,
+    UpdateAllowMajor,
     /// A harness profile template (`profiles/<harness>.toml`).
     Profile(Harness),
     // VM-only, read-only context.
@@ -142,6 +151,12 @@ impl ConfigField {
             Self::ProfilesDir => "Profiles dir",
             Self::ExtraPackages => "Extra packages",
             Self::LocalEndpoints => "Endpoints (name=port)",
+            Self::UpdateMode => "Update mode",
+            Self::UpdateInterval => "Update interval (h)",
+            Self::UpdatePromptOnAttach => "Update prompt on attach",
+            Self::UpdateBackup => "Update backup",
+            Self::UpdateBackupKeep => "Backups kept",
+            Self::UpdateAllowMajor => "Allow major updates",
             Self::Profile(harness) => harness.label(),
             Self::Project => "Project",
             Self::Workspace => "Workspace",
@@ -158,7 +173,19 @@ impl ConfigField {
             | Self::Security
             | Self::SshUser
             | Self::Backend
-            | Self::QuitAction => FieldKind::Choice,
+            | Self::QuitAction
+            | Self::UpdateMode
+            | Self::UpdateBackup => FieldKind::Choice,
+            Self::UpdateInterval => FieldKind::Integer {
+                min: 0,
+                max: 720,
+                step: 1,
+            },
+            Self::UpdateBackupKeep => FieldKind::Integer {
+                min: 1,
+                max: 5,
+                step: 1,
+            },
             Self::Vcpus => FieldKind::Integer {
                 min: 1,
                 max: 32,
@@ -205,7 +232,9 @@ impl ConfigField {
             | Self::ReadOnlyWorkspace
             | Self::PeriodicSnapshots
             | Self::SuspendOnIdle
-            | Self::AutoResume => FieldKind::Bool,
+            | Self::AutoResume
+            | Self::UpdatePromptOnAttach
+            | Self::UpdateAllowMajor => FieldKind::Bool,
             Self::Profile(_) => FieldKind::Action,
             Self::Project | Self::Workspace | Self::RootfsPath | Self::NetworkIndex => {
                 FieldKind::Locked
@@ -311,6 +340,18 @@ const PROFILE_ROWS: &[ConfigRow] = &[
     ConfigRow::Note("CLI: hegn profile show <harness> · hegn skills sync-back <vm>"),
 ];
 
+const UPDATES_ROWS: &[ConfigRow] = &[
+    ConfigRow::Group("Automatic updates"),
+    ConfigRow::Field(ConfigField::UpdateMode),
+    ConfigRow::Field(ConfigField::UpdateInterval),
+    ConfigRow::Field(ConfigField::UpdatePromptOnAttach),
+    ConfigRow::Group("Pre-update backups"),
+    ConfigRow::Field(ConfigField::UpdateBackup),
+    ConfigRow::Field(ConfigField::UpdateBackupKeep),
+    ConfigRow::Group("Upgrades"),
+    ConfigRow::Field(ConfigField::UpdateAllowMajor),
+];
+
 const VM_ROWS: &[ConfigRow] = &[
     ConfigRow::Group("Runtime"),
     ConfigRow::Field(ConfigField::Harness),
@@ -328,6 +369,10 @@ const VM_ROWS: &[ConfigRow] = &[
     ConfigRow::Field(ConfigField::IdleTimeout),
     ConfigRow::Field(ConfigField::IdleCpu),
     ConfigRow::Field(ConfigField::QuitAction),
+    ConfigRow::Group("Updates"),
+    ConfigRow::Note("unset values inherit the global update policy"),
+    ConfigRow::Field(ConfigField::UpdateMode),
+    ConfigRow::Field(ConfigField::UpdateInterval),
     ConfigRow::Group("VM (read-only)"),
     ConfigRow::Field(ConfigField::Project),
     ConfigRow::Field(ConfigField::Workspace),
@@ -347,6 +392,7 @@ pub fn pages(kind: ConfigKind) -> &'static [ConfigPage] {
             ConfigPage::General,
             ConfigPage::Profiles,
             ConfigPage::LocalLlm,
+            ConfigPage::Updates,
         ],
         ConfigKind::Vm => &[ConfigPage::General],
     }
@@ -357,6 +403,7 @@ pub fn rows_for(kind: ConfigKind, page: ConfigPage) -> &'static [ConfigRow] {
         (ConfigKind::Global, ConfigPage::General) => GENERAL_ROWS,
         (ConfigKind::Global, ConfigPage::Profiles) => PROFILE_ROWS,
         (ConfigKind::Global, ConfigPage::LocalLlm) => LOCAL_LLM_ROWS,
+        (ConfigKind::Global, ConfigPage::Updates) => UPDATES_ROWS,
         (ConfigKind::Vm, _) => VM_ROWS,
     }
 }

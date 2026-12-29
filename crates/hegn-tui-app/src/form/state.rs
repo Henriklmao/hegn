@@ -10,7 +10,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use hegn_config::vm::{SshUser, VM_CONFIG_FILE, VmConfig};
 use hegn_config::{
-    BackendKind, Config, Harness, NetworkMode, QuitAction, RootfsFormat, SecurityMode,
+    BackendKind, BackupMode, Config, Harness, NetworkMode, QuitAction, RootfsFormat, SecurityMode,
+    UpdateMode, VmUpdates,
 };
 use hegn_shared::math::cycle_value;
 
@@ -236,6 +237,12 @@ impl ConfigForm {
                 ConfigField::ProfilesDir => config.profiles_dir.display().to_string(),
                 ConfigField::ExtraPackages => list_value(&config.extra_packages),
                 ConfigField::LocalEndpoints => endpoints_value(&config.local_endpoints),
+                ConfigField::UpdateMode => config.updates.mode.label().to_string(),
+                ConfigField::UpdateInterval => config.updates.check_interval_hours.to_string(),
+                ConfigField::UpdatePromptOnAttach => on_off(config.updates.prompt_on_attach),
+                ConfigField::UpdateBackup => config.updates.backup.as_str().to_string(),
+                ConfigField::UpdateBackupKeep => config.updates.backup_keep.to_string(),
+                ConfigField::UpdateAllowMajor => on_off(config.updates.allow_major),
                 ConfigField::Profile(harness) => self.profile_value(harness),
                 _ => "—".to_string(),
             },
@@ -263,6 +270,12 @@ impl ConfigForm {
                     Some(index) => format!("TAP {index}"),
                     None => "assigned on first start".to_string(),
                 },
+                ConfigField::UpdateMode => vm_update_mode(vm)
+                    .map(|mode| mode.label().to_string())
+                    .unwrap_or_else(|| "inherit".to_string()),
+                ConfigField::UpdateInterval => vm_update_hours(vm)
+                    .map(|hours| hours.to_string())
+                    .unwrap_or_else(|| "inherit".to_string()),
                 ConfigField::Profile(harness) => self.profile_value(harness),
                 _ => "—".to_string(),
             },
@@ -553,6 +566,14 @@ impl ConfigForm {
                         cycle_value(&QuitAction::ALL, &config.quit_action, dir.into())
                     };
                 }
+                ConfigField::UpdateMode => {
+                    config.updates.mode =
+                        cycle_value(&UpdateMode::ALL, &config.updates.mode, dir.into());
+                }
+                ConfigField::UpdateBackup => {
+                    config.updates.backup =
+                        cycle_value(&BackupMode::ALL, &config.updates.backup, dir.into());
+                }
                 _ => {}
             },
             Draft::Vm(vm) => match field {
@@ -575,6 +596,16 @@ impl ConfigForm {
                         cycle_value(&QuitAction::ALL, &vm.quit_action, dir.into())
                     };
                 }
+                ConfigField::UpdateMode => {
+                    const MODES: [Option<UpdateMode>; 4] = [
+                        None,
+                        Some(UpdateMode::Off),
+                        Some(UpdateMode::Prompt),
+                        Some(UpdateMode::Security),
+                    ];
+                    let next = cycle_value(&MODES, &vm_update_mode(vm), dir.into());
+                    set_vm_update_mode(vm, next);
+                }
                 _ => {}
             },
         }
@@ -584,6 +615,10 @@ impl ConfigForm {
     fn step(&mut self, field: ConfigField, dir: i8) -> anyhow::Result<()> {
         let FieldKind::Integer { min, max, step } = field.kind() else {
             return Ok(());
+        };
+        let min = match (&self.draft, field) {
+            (Draft::Global(_), ConfigField::UpdateInterval) => min.max(1),
+            _ => min,
         };
         let current = match (&self.draft, field) {
             (Draft::Global(config), ConfigField::Vcpus) => i64::from(config.vcpus),
@@ -598,10 +633,19 @@ impl ConfigForm {
             (Draft::Global(config), ConfigField::SnapshotKeep) => i64::from(config.snapshot_keep),
             (Draft::Global(config), ConfigField::IdleTimeout) => config.idle_timeout_secs as i64,
             (Draft::Global(config), ConfigField::IdleCpu) => i64::from(config.idle_cpu_percent),
+            (Draft::Global(config), ConfigField::UpdateInterval) => {
+                i64::from(config.updates.check_interval_hours)
+            }
+            (Draft::Global(config), ConfigField::UpdateBackupKeep) => {
+                i64::from(config.updates.backup_keep)
+            }
             (Draft::Vm(vm), ConfigField::Vcpus) => i64::from(vm.vcpus),
             (Draft::Vm(vm), ConfigField::Memory) => i64::from(vm.memory_mib),
             (Draft::Vm(vm), ConfigField::IdleTimeout) => vm.idle_timeout_secs as i64,
             (Draft::Vm(vm), ConfigField::IdleCpu) => i64::from(vm.idle_cpu_percent),
+            (Draft::Vm(vm), ConfigField::UpdateInterval) => {
+                i64::from(vm_update_hours(vm).unwrap_or(0))
+            }
             _ => return Ok(()),
         };
         let next = (current + i64::from(dir.signum()) * step).clamp(min, max);
@@ -626,10 +670,20 @@ impl ConfigForm {
                 config.idle_timeout_secs = value as u64
             }
             (Draft::Global(config), ConfigField::IdleCpu) => config.idle_cpu_percent = value as u8,
+            (Draft::Global(config), ConfigField::UpdateInterval) => {
+                config.updates.check_interval_hours = value as u32
+            }
+            (Draft::Global(config), ConfigField::UpdateBackupKeep) => {
+                config.updates.backup_keep = value as u32
+            }
             (Draft::Vm(vm), ConfigField::Vcpus) => vm.vcpus = value as u8,
             (Draft::Vm(vm), ConfigField::Memory) => vm.memory_mib = value as u32,
             (Draft::Vm(vm), ConfigField::IdleTimeout) => vm.idle_timeout_secs = value as u64,
             (Draft::Vm(vm), ConfigField::IdleCpu) => vm.idle_cpu_percent = value as u8,
+            (Draft::Vm(vm), ConfigField::UpdateInterval) => {
+                let hours = (value > 0).then_some(value as u32);
+                set_vm_update_hours(vm, hours);
+            }
             _ => anyhow::bail!("{} is not a number", field.label()),
         }
         Ok(())
@@ -645,6 +699,10 @@ impl ConfigForm {
             (Draft::Global(config), ConfigField::PeriodicSnapshots) => config.periodic_snapshots,
             (Draft::Global(config), ConfigField::AutoResume) => config.auto_resume,
             (Draft::Global(config), ConfigField::SuspendOnIdle) => config.suspend_on_idle,
+            (Draft::Global(config), ConfigField::UpdatePromptOnAttach) => {
+                config.updates.prompt_on_attach
+            }
+            (Draft::Global(config), ConfigField::UpdateAllowMajor) => config.updates.allow_major,
             (Draft::Vm(vm), ConfigField::SuspendOnIdle) => vm.suspend_on_idle,
             _ => false,
         }
@@ -662,6 +720,12 @@ impl ConfigForm {
             }
             (Draft::Global(config), ConfigField::AutoResume) => config.auto_resume = value,
             (Draft::Global(config), ConfigField::SuspendOnIdle) => config.suspend_on_idle = value,
+            (Draft::Global(config), ConfigField::UpdatePromptOnAttach) => {
+                config.updates.prompt_on_attach = value
+            }
+            (Draft::Global(config), ConfigField::UpdateAllowMajor) => {
+                config.updates.allow_major = value
+            }
             (Draft::Vm(vm), ConfigField::SuspendOnIdle) => vm.suspend_on_idle = value,
             _ => anyhow::bail!("{} is not a toggle", field.label()),
         }
@@ -669,10 +733,41 @@ impl ConfigForm {
     }
 }
 
+pub(super) fn vm_update_mode(vm: &VmConfig) -> Option<UpdateMode> {
+    vm.updates.as_ref().and_then(|updates| updates.mode)
+}
+
+pub(super) fn vm_update_hours(vm: &VmConfig) -> Option<u32> {
+    vm.updates
+        .as_ref()
+        .and_then(|updates| updates.check_interval_hours)
+}
+
+fn set_vm_update_mode(vm: &mut VmConfig, mode: Option<UpdateMode>) {
+    let hours = vm_update_hours(vm);
+    set_vm_updates(vm, mode, hours);
+}
+
+pub(super) fn set_vm_update_hours(vm: &mut VmConfig, hours: Option<u32>) {
+    let mode = vm_update_mode(vm);
+    set_vm_updates(vm, mode, hours);
+}
+
+fn set_vm_updates(vm: &mut VmConfig, mode: Option<UpdateMode>, hours: Option<u32>) {
+    vm.updates = if mode.is_none() && hours.is_none() {
+        None
+    } else {
+        Some(VmUpdates {
+            mode,
+            check_interval_hours: hours,
+        })
+    };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::form::test_support::{global_config, key, select};
+    use crate::form::test_support::{global_config, key, select, select_on_page};
     use hegn_config::vm::VmConfig;
 
     #[test]
@@ -871,6 +966,10 @@ mod tests {
         assert_eq!(form.page(), ConfigPage::LocalLlm);
         assert_eq!(form.selected_field(), Some(ConfigField::LocalEndpoints));
 
+        assert_eq!(form.handle_key(key(KeyCode::Char('4'))), FormOutcome::Stay);
+        assert_eq!(form.page(), ConfigPage::Updates);
+        assert_eq!(form.selected_field(), Some(ConfigField::UpdateMode));
+
         assert_eq!(form.handle_key(key(KeyCode::Char('1'))), FormOutcome::Stay);
         assert_eq!(form.page(), ConfigPage::General);
     }
@@ -927,5 +1026,139 @@ mod tests {
         form.adjust(1);
         assert_eq!(form.handle_key(key(KeyCode::Char('e'))), FormOutcome::Stay);
         assert!(form.error.is_some());
+    }
+
+    #[test]
+    fn updates_page_is_reachable_and_edits_the_global_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut form =
+            ConfigForm::global(global_config(dir.path()), dir.path().join("config.toml"));
+        assert!(form.select_page_number(4));
+        assert_eq!(form.page(), ConfigPage::Updates);
+        assert_eq!(form.selected_field(), Some(ConfigField::UpdateMode));
+        assert_eq!(form.value(ConfigField::UpdateMode), "Prompt");
+        assert_eq!(form.value(ConfigField::UpdateInterval), "24");
+        assert_eq!(form.value(ConfigField::UpdatePromptOnAttach), "on");
+        assert_eq!(form.value(ConfigField::UpdateBackup), "reflink");
+        assert_eq!(form.value(ConfigField::UpdateBackupKeep), "1");
+        assert_eq!(form.value(ConfigField::UpdateAllowMajor), "off");
+
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "Security only");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "Off");
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "Security only");
+
+        select_on_page(&mut form, ConfigPage::Updates, ConfigField::UpdateInterval);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "25");
+        select_on_page(
+            &mut form,
+            ConfigPage::Updates,
+            ConfigField::UpdatePromptOnAttach,
+        );
+        form.activate();
+        assert_eq!(form.value(ConfigField::UpdatePromptOnAttach), "off");
+        select_on_page(&mut form, ConfigPage::Updates, ConfigField::UpdateBackup);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateBackup), "none");
+        select_on_page(
+            &mut form,
+            ConfigPage::Updates,
+            ConfigField::UpdateBackupKeep,
+        );
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateBackupKeep), "2");
+        select_on_page(
+            &mut form,
+            ConfigPage::Updates,
+            ConfigField::UpdateAllowMajor,
+        );
+        form.activate();
+        assert_eq!(form.value(ConfigField::UpdateAllowMajor), "on");
+    }
+
+    #[test]
+    fn global_update_steps_respect_policy_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = global_config(dir.path());
+        config.updates.check_interval_hours = 1;
+        config.updates.backup_keep = 5;
+        let mut form = ConfigForm::global(config, dir.path().join("config.toml"));
+        form.select_page_number(4);
+        select_on_page(&mut form, ConfigPage::Updates, ConfigField::UpdateInterval);
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "1");
+        select_on_page(
+            &mut form,
+            ConfigPage::Updates,
+            ConfigField::UpdateBackupKeep,
+        );
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateBackupKeep), "5");
+
+        let mut config = global_config(dir.path());
+        config.updates.check_interval_hours = 720;
+        let mut form = ConfigForm::global(config, dir.path().join("config.toml"));
+        form.select_page_number(4);
+        select_on_page(&mut form, ConfigPage::Updates, ConfigField::UpdateInterval);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "720");
+    }
+
+    #[test]
+    fn vm_update_overrides_cycle_and_inherit() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = global_config(dir.path());
+        let vm = VmConfig::from_config(&config, "demo", None);
+        let mut form = ConfigForm::vm(vm, config);
+
+        assert_eq!(form.value(ConfigField::UpdateMode), "inherit");
+        assert_eq!(form.value(ConfigField::UpdateInterval), "inherit");
+
+        select(&mut form, ConfigField::UpdateMode);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "Off");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "Prompt");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "Security only");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "inherit");
+        assert!(
+            !form.dirty(),
+            "cycling back to inherit removes the override"
+        );
+
+        select(&mut form, ConfigField::UpdateInterval);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "1");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "2");
+        form.adjust(-1);
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "inherit");
+        assert!(!form.dirty(), "zero hours removes the interval override");
+    }
+
+    #[test]
+    fn vm_update_overrides_show_existing_values_and_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = global_config(dir.path());
+        let mut vm = VmConfig::from_config(&config, "demo", None);
+        vm.updates = Some(VmUpdates {
+            mode: Some(UpdateMode::Security),
+            check_interval_hours: Some(24),
+        });
+        let mut form = ConfigForm::vm(vm, config);
+
+        assert_eq!(form.value(ConfigField::UpdateMode), "Security only");
+        assert_eq!(form.value(ConfigField::UpdateInterval), "24");
+        select(&mut form, ConfigField::UpdateInterval);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "25");
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::UpdateInterval), "24");
     }
 }

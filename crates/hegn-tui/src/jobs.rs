@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 
 use crate::messages::ScanMessage;
 use hegn_agent::provision::{ProvisionEvent, ProvisionPlan, ProvisionWatcher};
+use hegn_agent::update::{CheckSource, PackageScope, UpdateCategory};
 use hegn_config::vm::{VmConfig, VmStore};
 use hegn_config::{Config, Harness};
 use hegn_project as project;
@@ -24,6 +25,7 @@ use hegn_project::{
 use hegn_project::{ForkMode, WorkspaceService};
 use hegn_session::snapshot::SnapshotMeta;
 use hegn_tui_app::app::ToastLevel;
+use hegn_vm::manager::update::ApplyOptions;
 use hegn_vm::registry::VmRegistry;
 
 /// Sends [`ScanMessage::JobFinished`] when a background worker exits or fails
@@ -279,6 +281,108 @@ pub(super) fn spawn_attach_ssh(
             vm,
             error: format!("could not start the SSH attach thread: {err}"),
             request,
+        });
+    }
+}
+
+/// Check `vm` for guest updates in a worker.
+///
+/// Progress lines are forwarded as [`ScanMessage::UpdateProgress`] and the
+/// outcome (or a start/panic failure) is reported as
+/// [`ScanMessage::UpdateCheckFinished`]. No global busy job is registered: the
+/// update modal owns its spinner.
+pub(super) fn spawn_update_check(config: Config, vm: String, tx: mpsc::Sender<ScanMessage>) {
+    let thread_tx = tx.clone();
+    let thread_vm = vm.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-update-check".into())
+        .spawn(move || {
+            let mut guard = CompletionGuard::new(
+                ScanMessage::UpdateCheckFinished {
+                    vm: thread_vm.clone(),
+                    result: Err("update check worker stopped unexpectedly".into()),
+                },
+                thread_tx.clone(),
+            );
+            let result = (|| -> anyhow::Result<_> {
+                let registry = VmRegistry::new(config);
+                let manager = registry.manager_by_name(&thread_vm)?;
+                let progress_tx = thread_tx.clone();
+                let progress_vm = thread_vm.clone();
+                manager.update_check_with_progress(CheckSource::Manual, &mut |line| {
+                    let _ = progress_tx.send(ScanMessage::UpdateProgress {
+                        vm: progress_vm.clone(),
+                        line: line.to_string(),
+                    });
+                })
+            })()
+            .map_err(|err| format!("{err:#}"));
+            guard.finish(ScanMessage::UpdateCheckFinished {
+                vm: thread_vm,
+                result,
+            });
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::UpdateCheckFinished {
+            vm,
+            result: Err(format!("could not start the update check thread: {err}")),
+        });
+    }
+}
+
+/// Apply selected updates to `vm` in a worker.
+///
+/// Mirrors [`spawn_update_check`]: progress goes out as
+/// [`ScanMessage::UpdateProgress`] and the result as
+/// [`ScanMessage::UpdateApplyFinished`].
+pub(super) fn spawn_update_apply(
+    config: Config,
+    vm: String,
+    selection: Vec<UpdateCategory>,
+    package_scope: PackageScope,
+    allow_major: bool,
+    tx: mpsc::Sender<ScanMessage>,
+) {
+    let thread_tx = tx.clone();
+    let thread_vm = vm.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-update-apply".into())
+        .spawn(move || {
+            let mut guard = CompletionGuard::new(
+                ScanMessage::UpdateApplyFinished {
+                    vm: thread_vm.clone(),
+                    result: Err("update apply worker stopped unexpectedly".into()),
+                },
+                thread_tx.clone(),
+            );
+            let options = ApplyOptions {
+                selection,
+                package_scope,
+                allow_major,
+                dry_run: false,
+            };
+            let result = (|| -> anyhow::Result<_> {
+                let registry = VmRegistry::new(config);
+                let manager = registry.manager_by_name(&thread_vm)?;
+                let progress_tx = thread_tx.clone();
+                let progress_vm = thread_vm.clone();
+                manager.update_apply_with_progress(options, &mut |line| {
+                    let _ = progress_tx.send(ScanMessage::UpdateProgress {
+                        vm: progress_vm.clone(),
+                        line: line.to_string(),
+                    });
+                })
+            })()
+            .map_err(|err| format!("{err:#}"));
+            guard.finish(ScanMessage::UpdateApplyFinished {
+                vm: thread_vm,
+                result,
+            });
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::UpdateApplyFinished {
+            vm,
+            result: Err(format!("could not start the update apply thread: {err}")),
         });
     }
 }
@@ -1406,5 +1510,44 @@ mod tests {
             rx.try_recv().is_err(),
             "the fallback must not follow a reported result"
         );
+    }
+
+    #[test]
+    fn update_check_reports_an_unknown_vm_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (tx, rx) = mpsc::channel();
+        spawn_update_check(config, "missing".into(), tx);
+        let message = rx
+            .recv_timeout(Duration::from_secs(6))
+            .expect("worker did not report a result");
+        let ScanMessage::UpdateCheckFinished { vm, result } = message else {
+            panic!("expected UpdateCheckFinished");
+        };
+        assert_eq!(vm, "missing");
+        assert!(result.is_err(), "unknown VM must fail: {result:?}");
+    }
+
+    #[test]
+    fn update_apply_reports_an_unknown_vm_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (tx, rx) = mpsc::channel();
+        spawn_update_apply(
+            config,
+            "missing".into(),
+            vec![UpdateCategory::Packages],
+            PackageScope::All,
+            false,
+            tx,
+        );
+        let message = rx
+            .recv_timeout(Duration::from_secs(6))
+            .expect("worker did not report a result");
+        let ScanMessage::UpdateApplyFinished { vm, result } = message else {
+            panic!("expected UpdateApplyFinished");
+        };
+        assert_eq!(vm, "missing");
+        assert!(result.is_err(), "unknown VM must fail: {result:?}");
     }
 }

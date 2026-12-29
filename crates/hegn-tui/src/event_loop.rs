@@ -23,7 +23,7 @@ use crate::jobs::spawn_apply_vm;
 use crate::messages::ScanMessage;
 use crate::{App, CompletionInstaller};
 use hegn_diagnostics::doctor::DoctorReport;
-use hegn_tui_app::app::{Effect, ToastLevel};
+use hegn_tui_app::app::{Effect, Modal, ToastLevel};
 use hegn_tui_ui as ui;
 
 const TICK: Duration = Duration::from_millis(50);
@@ -122,8 +122,19 @@ pub(super) fn run_loop(
             }
         }
 
-        let (auto_apply, received_any) = drain_scan_tracking(app, scan_rx);
+        let (auto_apply, effects, received_any) = drain_scan_tracking(app, scan_rx);
         if received_any {
+            dirty = true;
+        }
+        if !effects.is_empty() {
+            handle_effects(
+                terminal,
+                app,
+                effects,
+                scan_tx,
+                runtime,
+                install_completions,
+            )?;
             dirty = true;
         }
         for vm in auto_apply {
@@ -168,8 +179,12 @@ fn drain_scan(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> Vec<String> {
     drain_scan_tracking(app, scan_rx).0
 }
 
-fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<String>, bool) {
+fn drain_scan_tracking(
+    app: &mut App,
+    scan_rx: &Receiver<ScanMessage>,
+) -> (Vec<String>, Vec<Effect>, bool) {
     let mut auto_apply = Vec::new();
+    let mut effects = Vec::new();
     let mut received_any = false;
     loop {
         let msg = match scan_rx.try_recv() {
@@ -315,9 +330,26 @@ fn drain_scan_tracking(app: &mut App, scan_rx: &Receiver<ScanMessage>) -> (Vec<S
             ScanMessage::ProvisionReady => app.provision_ready(),
             ScanMessage::ProvisionFailed(err) => app.provision_failed(err),
             ScanMessage::JobFinished(id) => app.finish_busy(id),
+            ScanMessage::UpdateProgress { vm, line } => {
+                if let Some(Modal::Updates(state)) = app.modal.as_mut()
+                    && state.vm == vm
+                {
+                    let line = line.trim();
+                    if !line.is_empty() {
+                        state.progress = Some(line.to_string());
+                    }
+                }
+            }
+            ScanMessage::UpdateCheckFinished { vm, result } => {
+                effects.extend(app.handle_update_check_finished(&vm, result));
+            }
+            ScanMessage::UpdateApplyFinished { vm, result } => {
+                effects.extend(app.handle_update_apply_finished(&vm, result));
+                app.refresh_update_states();
+            }
         }
     }
-    (auto_apply, received_any)
+    (auto_apply, effects, received_any)
 }
 
 /// Open the doctor on first launch when anything is broken or hegn can prepare
@@ -1014,5 +1046,217 @@ mod tests {
         tx.send(ScanMessage::JobFinished(second)).unwrap();
         drain_scan(&mut app, &rx);
         assert!(app.wait_indicators().is_empty());
+    }
+
+    fn update_modal(vm: &str) -> hegn_tui_app::app::UpdateModalState {
+        hegn_tui_app::app::UpdateModalState::from_state(
+            vm,
+            &hegn_agent::update::UpdateState::default(),
+            false,
+        )
+    }
+
+    #[test]
+    fn drain_scan_update_progress_reaches_the_open_modal() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let mut modal = update_modal("demo");
+        modal.checking = true;
+        modal.loaded = false;
+        app.modal = Some(Modal::Updates(modal));
+
+        tx.send(ScanMessage::UpdateProgress {
+            vm: "demo".into(),
+            line: "  hegn-update: checking packages  ".into(),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty(), "progress never emits effects");
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected the update modal");
+        };
+        assert_eq!(
+            modal.progress.as_deref(),
+            Some("hegn-update: checking packages")
+        );
+
+        // Progress for another VM must not leak into this modal.
+        tx.send(ScanMessage::UpdateProgress {
+            vm: "other".into(),
+            line: "other line".into(),
+        })
+        .unwrap();
+        drain_scan_tracking(&mut app, &rx);
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected the update modal");
+        };
+        assert_eq!(
+            modal.progress.as_deref(),
+            Some("hegn-update: checking packages")
+        );
+    }
+
+    #[test]
+    fn drain_scan_update_progress_without_modal_is_ignored() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ScanMessage::UpdateProgress {
+            vm: "demo".into(),
+            line: "line".into(),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty());
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn drain_scan_update_check_finished_runs_the_handler_and_returns_effects() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let mut modal = update_modal("demo");
+        modal.checking = true;
+        modal.loaded = false;
+        app.modal = Some(Modal::Updates(modal));
+        app.pending_update_attach = Some(hegn_tui_app::app::PendingUpdateAttach {
+            vm: "demo".into(),
+            project: None,
+            kind: hegn_tui_app::app::PendingAttachKind::Attach,
+        });
+        let state = hegn_agent::update::UpdateState {
+            checked_at: Some(chrono::Utc::now()),
+            ..hegn_agent::update::UpdateState::default()
+        };
+
+        tx.send(ScanMessage::UpdateCheckFinished {
+            vm: "demo".into(),
+            result: Ok(hegn_vm::manager::update::UpdateCheckOutcome {
+                state: state.clone(),
+                helper_ready: true,
+                message: None,
+            }),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(
+            matches!(effects.as_slice(), [Effect::AttachVm { vm }] if vm == "demo"),
+            "the handler's effects must reach effect dispatch: {effects:?}"
+        );
+        assert!(app.modal.is_none());
+        assert_eq!(app.update_state_for("demo"), Some(&state));
+    }
+
+    #[test]
+    fn drain_scan_update_apply_finished_refreshes_states() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let vm_cfg = hegn_config::vm::VmConfig {
+            name: "demo".into(),
+            ..hegn_config::vm::VmConfig::default()
+        };
+        hegn_config::vm::VmStore::new(&app.config)
+            .save(&vm_cfg)
+            .unwrap();
+        let state = hegn_agent::update::UpdateState {
+            checked_at: Some(chrono::Utc::now()),
+            ..hegn_agent::update::UpdateState::default()
+        };
+        hegn_vm::manager::update_state::save(&app.config, &vm_cfg, &state).unwrap();
+
+        let mut modal = update_modal("demo");
+        modal.busy = true;
+        app.modal = Some(Modal::Updates(modal));
+        app.update_busy.insert("demo".into());
+
+        tx.send(ScanMessage::UpdateApplyFinished {
+            vm: "demo".into(),
+            result: Ok(hegn_vm::manager::update::ApplyOutcome {
+                vm: "demo".into(),
+                dry_run: false,
+                planned: Vec::new(),
+                last_apply: None,
+                backup: None,
+                messages: vec!["updated 1 item".into()],
+                rolled_back: false,
+                ok: true,
+                state: state.clone(),
+            }),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty());
+        assert!(app.modal.is_none());
+        assert!(!app.update_busy.contains("demo"));
+        assert_eq!(
+            app.update_state_for("demo"),
+            Some(&state),
+            "event loop refreshes persisted update states after an apply"
+        );
+        assert_eq!(
+            toast(&app),
+            ("updates applied to demo: updated 1 item", ToastLevel::Info)
+        );
+    }
+
+    #[test]
+    fn drain_scan_update_check_error_keeps_the_modal_open_with_the_error() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let mut modal = update_modal("demo");
+        modal.checking = true;
+        modal.loaded = false;
+        app.modal = Some(Modal::Updates(modal));
+
+        tx.send(ScanMessage::UpdateCheckFinished {
+            vm: "demo".into(),
+            result: Err("helper timeout".into()),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty());
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected the update modal to stay open");
+        };
+        assert!(!modal.checking);
+        assert!(modal.loaded);
+        assert_eq!(modal.error.as_deref(), Some("helper timeout"));
+        assert_eq!(
+            toast(&app),
+            ("update check failed: helper timeout", ToastLevel::Error)
+        );
+    }
+
+    #[test]
+    fn drain_scan_update_apply_error_keeps_the_modal_open_with_the_error() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        let mut modal = update_modal("demo");
+        modal.busy = true;
+        app.modal = Some(Modal::Updates(modal));
+        app.update_busy.insert("demo".into());
+
+        tx.send(ScanMessage::UpdateApplyFinished {
+            vm: "demo".into(),
+            result: Err("rollback failed".into()),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty());
+        assert!(!app.update_busy.contains("demo"));
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected the update modal to stay open");
+        };
+        assert!(!modal.busy);
+        assert_eq!(modal.error.as_deref(), Some("rollback failed"));
+        assert_eq!(
+            toast(&app),
+            ("update apply failed: rollback failed", ToastLevel::Error)
+        );
     }
 }

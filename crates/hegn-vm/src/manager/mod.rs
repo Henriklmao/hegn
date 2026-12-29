@@ -42,6 +42,7 @@
 
 mod args;
 pub mod autosave;
+pub mod backup;
 mod cleanup;
 mod core;
 pub mod idle;
@@ -58,8 +59,13 @@ mod start;
 mod status;
 mod stop;
 pub mod suspended;
+pub mod update;
+mod update_lock;
+pub mod update_state;
+pub mod update_worker;
 mod util;
 
+pub use backup::BackupInfo;
 pub use core::VmManager;
 pub use membership::{MEMBERSHIP_FILE, MEMBERSHIP_VERSION, MembershipManifest, MembershipMember};
 pub use paths::VmPaths;
@@ -68,6 +74,10 @@ pub use process::{process_alive, process_matches};
 pub use session::{SessionRecord, VmReport};
 pub use stop::StopOptions;
 pub use suspended::{SuspendReason, SuspendedRecord};
+pub use update::{
+    APPLY_TIMEOUT, ApplyOptions, ApplyOutcome, CHECK_TIMEOUT, HelperState, POLL_INTERVAL,
+    SERIAL_PROGRESS_PREFIX, SYNC_TIMEOUT, UpdateCheckOutcome, UpdateStatus,
+};
 
 /// Whether `vm` currently has a live Cloud Hypervisor process.
 ///

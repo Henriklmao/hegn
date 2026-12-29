@@ -20,7 +20,7 @@ Project membership and read-only flags live separately in `~/.local/state/hegn/p
 
 Edit settings interactively without touching TOML:
 
-- **Global settings:** `,` (pages: **General**, **Profiles**, **Local LLM**)
+- **Global settings:** `,` (pages: **General**, **Profiles**, **Local LLM**, **Updates**)
 - **VM settings (`vm.toml`):** `e` from the VM section or VM screen
 - **Project settings (`hegn.toml` + read-only flag):** `P`
 - Or open any of them via `Space` (action palette).
@@ -31,7 +31,7 @@ Edit settings interactively without touching TOML:
 | `←`/`→`, `h`/`l`, `Space` | Cycle choice, step number, or toggle switch |
 | `Enter` | Toggle, edit text value, or open profile template in `$EDITOR` |
 | `Home`/`End`, `PgUp`/`PgDn` | Jump / page through rows |
-| `[` / `]` or `1`–`3` | Switch pages (General / Profiles / Local LLM) |
+| `[` / `]` or `1`–`4` | Switch pages (General / Profiles / Local LLM / Updates) |
 | `s` / `Ctrl-S` | Validate and save |
 | `r` | Reload from disk (discard unsaved edits) |
 | `e` | Open raw TOML in `$EDITOR` (requires no unsaved draft) |
@@ -42,7 +42,8 @@ Edit settings interactively without touching TOML:
 > Press `e` inside the editor (or `hegn vm config <name> --edit`) if you want to keep comments.
 
 On the **Profiles** page, pressing `Enter` on a `(missing)` harness creates a `0600` template and
-opens it in `$EDITOR`.
+opens it in `$EDITOR`. The **Updates** page (`4`) edits the global `[updates]` policy; the VM
+editor shows the same update fields as optional overrides with an explicit **inherit** value.
 
 ---
 
@@ -100,6 +101,14 @@ default     = "harness"                     # "harness" | "shell" | command name
 integration = "auto"                        # "auto" | "embedded" | "external" | "tmux" | "herdr"
 auto_start  = true
 
+[updates]
+mode                 = "prompt"             # "off" | "prompt" | "security"
+check_interval_hours = 24                   # 1–720 hours between checks
+prompt_on_attach     = true                 # ask before applying updates on attach
+backup               = "reflink"            # "reflink" | "none"
+backup_keep          = 1                    # 1–5 pre-update backups per VM
+allow_major          = false                # true: allow major guest upgrades
+
 # [[launch.commands]]
 # name        = "review"
 # command     = "opencode"
@@ -125,6 +134,40 @@ auto_start  = true
 - **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →
   `share_tag_prefix`, `guest_mount` → `guest_projects_base`) still parse with a stderr/doctor
   warning; rewrite them to the modern names.
+
+### Automatic updates
+
+The `[updates]` table controls the guest update helper. All keys are optional; the defaults are
+shown in the example above.
+
+- `mode` (`"prompt"` default):
+  - `"off"` disables automatic checks, the per-VM `hegn __updatewatch` worker and attach
+    prompts/hints. Manual `hegn update` commands still work.
+  - `"prompt"` checks automatically and prompts before applying (TUI update modal on attach,
+    stderr hint on CLI attach, confirmation for `hegn update apply`).
+  - `"security"` additionally applies eligible security package updates and non-major harness
+    patch updates automatically, but only while the VM is idle. It never applies toolchains or
+    major upgrades.
+- `check_interval_hours` (default `24`, range `1..=720`) is the minimum interval between
+  automatic checks.
+- `prompt_on_attach` (default `true`) gates the TUI update modal when attaching; the CLI attach
+  hint is controlled by `mode` alone.
+- `allow_major` (default `false`) permits manual harness major upgrades without passing
+  `--major`; major upgrades are never automatic.
+- `backup` is `"reflink"` (default) or `"none"`. The default takes a reflink (`FICLONE`) copy of
+  the rootfs before every applied update, briefly freezing the guest via the helper. It requires a
+  reflink-capable filesystem (for example btrfs or XFS); there is **no full-copy fallback**. If
+  reflink fails, the apply aborts before changing anything and names `backup = "none"` as the
+  explicit opt-out.
+- `backup_keep` (default `1`, range `1..=5`) is the number of pre-update backups kept per VM;
+  older backups are pruned after a successful apply, and the newest one is restored by
+  `hegn update rollback <vm>`. Backups live in `<vms_dir>/<vm>/backups/`. `hegn vm rebuild` removes
+  backups, update state and base-image provenance; `hegn vm delete` removes backups even when it
+  keeps the VM directory for workspaces.
+
+Guest update state lives in `<vms_dir>/<vm>/updates.json` and base image provenance in
+`<vms_dir>/<vm>/base-image.json`; see
+[Projects, VMs and workspaces](projects-and-vms.md#on-disk-layout).
 
 ---
 
@@ -154,6 +197,9 @@ idle_cpu_percent       = 5                       # 1–99 CPU% counts as idle
 quit_action            = "ask"                   # "ask" | "leave" | "suspend"
 network_index          = 3                       # persistent TAP slot (all network modes)
 ssh_user               = "root"                  # "root" | "hegn" | "ubuntu"
+# [updates]                                      # optional per-VM overrides
+# mode                 = "security"              # "off" | "prompt" | "security"
+# check_interval_hours = 12                      # 1–720
 created_at             = "2026-11-24T10:00:00Z"
 ```
 
@@ -167,6 +213,11 @@ created_at             = "2026-11-24T10:00:00Z"
   `idle_cpu_percent` (`1..=99`), and `quit_action` are copied from `config.toml` at creation and
   can be overridden per VM. Older `vm.toml` files without these keys keep loading with the defaults
   (`false`, `900`, `5`, `"ask"`).
+- **Automatic updates:** an optional `[updates]` table overrides only the global `mode` (`"off"`,
+  `"prompt"`, `"security"`) and `check_interval_hours` (`1..=720`, or `0` in the TUI to mean
+  `inherit`). Omitted keys inherit the global `[updates]` policy; `prompt_on_attach`, `backup`,
+  `backup_keep` and `allow_major` stay global-only. Unknown keys are rejected, and older
+  `vm.toml` files without the table keep loading unchanged.
 
 ### Toolchain configs (`profiles`)
 

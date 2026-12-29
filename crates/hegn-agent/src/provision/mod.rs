@@ -12,6 +12,7 @@
 //! console. The host watches the session log and renders those stages as a
 //! progress bar while the first boot installs the preset.
 
+pub(crate) mod helpers;
 mod presets;
 mod script;
 mod watcher;

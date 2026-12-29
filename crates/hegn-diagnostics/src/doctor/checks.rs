@@ -243,7 +243,48 @@ pub(super) fn host_checks(
         data_root.as_deref(),
         &Config::config_path(),
     ));
+    if let Some(check) = host_tools_check(config) {
+        checks.push(check);
+    }
     checks
+}
+
+/// Cached host tool updates from the last read-only `host_tools` collection.
+///
+/// This only reads the cache; it never probes tools or package managers. A
+/// missing cache or a cached report without updates produces no check, and an
+/// available update is informational and never fails the doctor report.
+fn host_tools_check(config: &Config) -> Option<Check> {
+    let report = crate::host_tools::load_cached(config)?;
+    let updates = report
+        .tools
+        .iter()
+        .filter_map(|tool| {
+            let available = tool.available.as_deref()?;
+            Some(match tool.installed.as_deref() {
+                Some(installed) => format!("{} {installed} -> {available}", tool.name),
+                None => format!("{} -> {available}", tool.name),
+            })
+        })
+        .collect::<Vec<_>>();
+    if updates.is_empty() {
+        return None;
+    }
+    let noun = if updates.len() == 1 {
+        "update"
+    } else {
+        "updates"
+    };
+    Some(Check::new(
+        "host tool updates",
+        false,
+        false,
+        format!(
+            "{} host tool {noun} available: {} (read-only check; no automatic install)",
+            updates.len(),
+            updates.join(", ")
+        ),
+    ))
 }
 
 /// The user unit that checkpoints VMs at host shutdown is optional: a missing
@@ -1169,6 +1210,60 @@ mod tests {
         let no_linger = shutdown_hook_check(true, false);
         assert!(no_linger.ok, "installed is a pass even without linger");
         assert!(no_linger.detail.contains("loginctl enable-linger"));
+    }
+
+    #[test]
+    fn host_tools_check_only_reports_cached_updates_informational() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = isolated_config(dir.path());
+        assert!(host_tools_check(&config).is_none());
+
+        let report = crate::host_tools::HostToolsReport {
+            checked_at: chrono::Utc::now(),
+            package_manager: Some(crate::host_tools::PackageManager::Pacman),
+            tools: vec![
+                crate::host_tools::HostToolStatus {
+                    name: "cloud-hypervisor".into(),
+                    installed: Some("48.0.0".into()),
+                    available: Some("49.0.0".into()),
+                    package: Some("cloud-hypervisor".into()),
+                    manager: Some(crate::host_tools::PackageManager::Pacman),
+                },
+                crate::host_tools::HostToolStatus {
+                    name: "virtiofsd".into(),
+                    installed: Some("1.13.0".into()),
+                    available: None,
+                    package: Some("virtiofsd".into()),
+                    manager: Some(crate::host_tools::PackageManager::Pacman),
+                },
+            ],
+            ..crate::host_tools::HostToolsReport::default()
+        };
+        crate::host_tools::save_cache(&config, &report).unwrap();
+        let check = host_tools_check(&config).expect("cached update check");
+        assert!(!check.ok);
+        assert!(!check.required, "host tool updates never fail the doctor");
+        assert!(check.detail.contains("1 host tool update available"));
+        assert!(check.detail.contains("cloud-hypervisor 48.0.0 -> 49.0.0"));
+        assert!(!check.detail.contains("virtiofsd"));
+        assert!(check.line().starts_with("! "));
+    }
+
+    #[test]
+    fn host_tools_check_is_omitted_when_cached_report_has_no_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = isolated_config(dir.path());
+        let report = crate::host_tools::HostToolsReport {
+            checked_at: chrono::Utc::now(),
+            tools: vec![crate::host_tools::HostToolStatus {
+                name: "hegn".into(),
+                installed: Some("0.1.0".into()),
+                ..Default::default()
+            }],
+            ..crate::host_tools::HostToolsReport::default()
+        };
+        crate::host_tools::save_cache(&config, &report).unwrap();
+        assert!(host_tools_check(&config).is_none());
     }
 
     #[test]

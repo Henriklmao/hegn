@@ -15,6 +15,7 @@ use fatfs::{FileSystem, FormatVolumeOptions, FsOptions};
 
 use hegn_agent::profile::ProfileShare;
 use hegn_agent::provision::ProvisionPlan;
+use hegn_agent::update::UpdatePlan;
 use hegn_config::LocalEndpoint;
 use hegn_config::validate::{safe_mount, safe_token};
 use hegn_config::vm::SshUser;
@@ -34,7 +35,10 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// unmounts stale members and fails loudly on mount errors. Version 16 only
 /// enables the serial getty for a console device that actually exists, so a
 /// missing `/dev/ttyAMA0` on x86 no longer stalls boot for 90 seconds.
-pub const SEED_VERSION: u32 = 16;
+/// Version 17 installs the guest update helper and unit, binds the update plan
+/// into the seed identity and keeps the profile share (and its control channel)
+/// active on every boot.
+pub const SEED_VERSION: u32 = 17;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -132,6 +136,7 @@ pub fn write_seed(
     primary_guest: &str,
     instance_id: &str,
     provision: &ProvisionPlan,
+    update: &UpdatePlan,
     profile: Option<&ProfileShare>,
     network: Option<&NetworkLease>,
     endpoints: &[LocalEndpoint],
@@ -173,6 +178,7 @@ pub fn write_seed(
         mounts,
         primary_guest,
         provision,
+        update,
         profile,
         endpoint_env.as_deref(),
         credential_hardening,
@@ -264,6 +270,7 @@ pub fn instance_id(
     mounts: &[MountSpec],
     primary_guest: &str,
     provision: &ProvisionPlan,
+    update: &UpdatePlan,
     profile: Option<&ProfileShare>,
     network: Option<&NetworkLease>,
     endpoints: &[LocalEndpoint],
@@ -274,6 +281,7 @@ pub fn instance_id(
         mounts,
         primary_guest,
         provision,
+        update,
         profile,
         network,
         endpoints,
@@ -292,6 +300,7 @@ pub fn instance_id_with_generation(
     mounts: &[MountSpec],
     primary_guest: &str,
     provision: &ProvisionPlan,
+    update: &UpdatePlan,
     profile: Option<&ProfileShare>,
     network: Option<&NetworkLease>,
     endpoints: &[LocalEndpoint],
@@ -319,6 +328,9 @@ pub fn instance_id_with_generation(
     }
     hasher.update(provision.harness.label().as_bytes());
     hasher.update(provision.script().as_bytes());
+    hasher.update(update.plan_id().as_bytes());
+    hasher.update(update.script().as_bytes());
+    hasher.update(update.systemd_unit().as_bytes());
     if let Some(profile) = profile {
         hasher.update(profile.manifest_id.as_bytes());
     }
@@ -393,6 +405,26 @@ mod tests {
         ]
     }
 
+    fn update_plan(harness: Harness) -> UpdatePlan {
+        let dir = tempfile::tempdir().unwrap();
+        let temp_config = hegn_config::Config {
+            profiles_dir: dir.path().join("profiles"),
+            vms_dir: dir.path().join("vms"),
+            projects_root: dir.path().join("projects"),
+            ..hegn_config::Config::default()
+        };
+        std::fs::create_dir_all(&temp_config.profiles_dir).unwrap();
+        UpdatePlan::for_vm(
+            &temp_config,
+            &hegn_config::vm::VmConfig {
+                name: "demo".into(),
+                harness,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    }
+
     fn identity() -> SeedIdentity<'static> {
         SeedIdentity {
             vm: "demo",
@@ -438,6 +470,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             Some(&lease()),
             &[],
@@ -518,6 +551,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             Some(&first),
             &[],
@@ -530,6 +564,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
+                &update_plan(Harness::Shell),
                 None,
                 Some(&same),
                 &[],
@@ -543,6 +578,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
+                &update_plan(Harness::Shell),
                 None,
                 Some(&other_slot),
                 &[],
@@ -557,6 +593,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
+                &update_plan(Harness::Shell),
                 None,
                 Some(&guarded),
                 &[],
@@ -578,6 +615,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             None,
             &[],
@@ -618,6 +656,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             None,
             &[],
@@ -659,6 +698,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             Some(&lease()),
             &endpoints,
@@ -700,6 +740,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Opencode),
             Some(&profile),
             None,
             &[],
@@ -735,6 +776,7 @@ mod tests {
             &one,
             "/projects/parser",
             &shell,
+            &update_plan(Harness::Shell),
             None,
             None,
             &[],
@@ -747,6 +789,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &shell,
+                &update_plan(Harness::Shell),
                 None,
                 None,
                 &[],
@@ -760,6 +803,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &opencode,
+                &update_plan(Harness::Opencode),
                 None,
                 None,
                 &[],
@@ -773,6 +817,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &shell,
+                &update_plan(Harness::Shell),
                 None,
                 Some(&lease()),
                 &[],
@@ -786,6 +831,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &shell,
+                &update_plan(Harness::Shell),
                 None,
                 None,
                 &[],
@@ -802,6 +848,7 @@ mod tests {
                 &two,
                 "/projects/parser",
                 &shell,
+                &update_plan(Harness::Shell),
                 None,
                 None,
                 &[],
@@ -824,6 +871,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             Some(&network_lease(0, false)),
             &[],
@@ -856,6 +904,7 @@ mod tests {
                 "/projects/parser",
                 "hegn-demo",
                 &plan,
+                &update_plan(Harness::Shell),
                 None,
                 None,
                 &[],
@@ -885,6 +934,7 @@ mod tests {
                     "/projects/demo",
                     "hegn-demo",
                     &plan,
+                    &update_plan(Harness::Shell),
                     None,
                     None,
                     &[],
@@ -908,6 +958,7 @@ mod tests {
                     bad,
                     "hegn-demo",
                     &plan,
+                    &update_plan(Harness::Shell),
                     None,
                     None,
                     &[],
@@ -932,6 +983,7 @@ mod tests {
                 "/projects/demo",
                 "hegn-demo",
                 &plan,
+                &update_plan(Harness::Shell),
                 None,
                 None,
                 &[],
@@ -947,6 +999,7 @@ mod tests {
                 "/projects/elsewhere",
                 "hegn-demo",
                 &plan,
+                &update_plan(Harness::Shell),
                 None,
                 None,
                 &[],
@@ -970,6 +1023,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             None,
             &[],
@@ -1004,6 +1058,7 @@ mod tests {
                     "/projects/parser",
                     bad,
                     &plan,
+                    &update_plan(Harness::Shell),
                     None,
                     None,
                     &[],
@@ -1025,6 +1080,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             None,
             None,
             &[],
@@ -1036,6 +1092,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             None,
             None,
             &[],
@@ -1047,6 +1104,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             None,
             None,
             &[],
@@ -1062,6 +1120,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
+                &update_plan(Harness::Opencode),
                 None,
                 None,
                 &[],
@@ -1073,6 +1132,96 @@ mod tests {
     }
 
     #[test]
+    fn instance_id_tracks_the_update_plan() {
+        let provision = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let mounts = mounts();
+        let shell = update_plan(Harness::Shell);
+        let codex = update_plan(Harness::Codex);
+        let base = instance_id(
+            &mounts,
+            "/projects/parser",
+            &provision,
+            &shell,
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        );
+        assert_eq!(
+            base,
+            instance_id(
+                &mounts,
+                "/projects/parser",
+                &provision,
+                &shell,
+                None,
+                None,
+                &[],
+                false,
+                &identity(),
+            ),
+            "the same update plan must keep the instance id stable"
+        );
+        assert_ne!(
+            base,
+            instance_id(
+                &mounts,
+                "/projects/parser",
+                &provision,
+                &codex,
+                None,
+                None,
+                &[],
+                false,
+                &identity(),
+            ),
+            "a different harness update plan must re-run cloud-init"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let temp_config = hegn_config::Config {
+            profiles_dir: dir.path().join("profiles"),
+            vms_dir: dir.path().join("vms"),
+            projects_root: dir.path().join("projects"),
+            ..hegn_config::Config::default()
+        };
+        let store = hegn_agent::profile::ProfileStore::new(&temp_config);
+        std::fs::create_dir_all(store.configs_dir()).unwrap();
+        std::fs::write(
+            store.config_path("custom"),
+            b"version = 1\nupdate = [\"echo custom-update\"]\n",
+        )
+        .unwrap();
+        let custom = UpdatePlan::for_vm(
+            &temp_config,
+            &hegn_config::vm::VmConfig {
+                name: "demo".into(),
+                harness: Harness::Shell,
+                profiles: vec!["custom".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(shell.plan_id(), custom.plan_id());
+        assert_ne!(
+            base,
+            instance_id(
+                &mounts,
+                "/projects/parser",
+                &provision,
+                &custom,
+                None,
+                None,
+                &[],
+                false,
+                &identity(),
+            ),
+            "a custom profile update command must change the instance id"
+        );
+    }
+
+    #[test]
     fn instance_id_is_stable_and_tracks_profile_and_endpoints() {
         let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
         let mounts = mounts();
@@ -1080,6 +1229,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             None,
             None,
             &[],
@@ -1092,6 +1242,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
+                &update_plan(Harness::Opencode),
                 None,
                 None,
                 &[],
@@ -1112,6 +1263,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             Some(&profile),
             None,
             &[],
@@ -1125,6 +1277,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             None,
             Some(&lease),
             &[],
@@ -1139,6 +1292,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Opencode),
             None,
             Some(&lease),
             &[endpoint],
@@ -1156,6 +1310,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             None,
             &[],
@@ -1168,6 +1323,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
+                &update_plan(Harness::Shell),
                 None,
                 None,
                 &[],
@@ -1201,6 +1357,7 @@ mod tests {
                     &mounts,
                     "/projects/parser",
                     &plan,
+                    &update_plan(Harness::Shell),
                     None,
                     None,
                     &[],
@@ -1254,6 +1411,7 @@ mod tests {
                     "/projects/parser",
                     "hegn-demo",
                     &plan,
+                    &update_plan(Harness::Shell),
                     None,
                     None,
                     &[],
@@ -1268,20 +1426,24 @@ mod tests {
     }
 
     #[test]
-    fn seed_version_is_sixteen_and_binds_the_instance_id() {
-        assert_eq!(SEED_VERSION, 16);
+    fn seed_version_is_seventeen_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 17);
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
         let id = instance_id(
             &mounts(),
             "/projects/parser",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             None,
             &[],
             false,
             &identity(),
         );
-        assert!(id.starts_with("hegn-demo-v16-"), "{id}");
+        assert!(
+            id.starts_with(&format!("hegn-demo-v{SEED_VERSION}-")),
+            "{id}"
+        );
     }
 
     #[test]
@@ -1295,6 +1457,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
+            &update_plan(Harness::Shell),
             None,
             None,
             &[],

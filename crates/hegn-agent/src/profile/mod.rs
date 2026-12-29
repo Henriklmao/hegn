@@ -21,7 +21,7 @@
 //!     skills/<n>/…      copied skills (guest edits land here)
 //! ```
 
-mod fs;
+pub(crate) mod fs;
 mod model;
 mod store;
 mod sync;
@@ -31,7 +31,7 @@ mod validate;
 pub use model::{
     Profile, ProfileFile, ProfilePlan, ProfileShare, ProfileSkill, SyncBackReport, SyncReport,
 };
-pub use store::{ConfigEntry, ProfileStore, ResolvedProfile};
+pub use store::{ConfigEntry, ProfileStore, ResolvedProfile, bundle_dir};
 pub use sync::{prepare_for_start, sync_skills, sync_skills_back};
 pub use template::apply_script;
 pub use validate::expand_home;
@@ -49,5 +49,9 @@ const FILES_DIR: &str = "files";
 const SKILLS_DIR: &str = "skills";
 const MANIFEST: &str = "manifest";
 const ENV_FILE: &str = "env.sh";
+/// Subdirectory of the exported bundle used for the host/guest update channel.
+pub(crate) const CONTROL_DIR: &str = "control";
 const MAX_ENV_VALUE: usize = 8192;
 const MAX_TARGET_LEN: usize = 512;
+pub(crate) const MAX_UPDATE_COMMAND_LEN: usize = 1024;
+pub(crate) const MAX_UPDATE_COMMANDS: usize = 64;

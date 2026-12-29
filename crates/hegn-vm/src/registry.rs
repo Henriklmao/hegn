@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 
-use crate::manager::{StopOptions, VmManager};
+use crate::manager::{StopOptions, VmManager, backup, update_state};
 use hegn_config::vm::{VmConfig, VmStore};
 use hegn_config::{Config, Harness};
 use hegn_network as network;
@@ -64,6 +64,10 @@ pub struct DeleteOutcome {
 /// The private SSH identity is reset together with the rootfs: the rebuilt
 /// guest no longer knows the old client key, so the next start generates a
 /// fresh keypair and an empty `known_hosts`. Missing identity files are fine.
+///
+/// Update backups, persisted update state and base-image provenance are removed
+/// as well so the rebuilt guest starts with a fresh update and provenance
+/// baseline. Directories at those state paths are refused, never deleted.
 pub fn remove_private_rootfs(config: &Config, vm: &VmConfig) -> Result<Option<PathBuf>> {
     if let Some(image) = &vm.rootfs_image {
         bail!(
@@ -103,18 +107,31 @@ pub fn remove_private_rootfs(config: &Config, vm: &VmConfig) -> Result<Option<Pa
         );
     }
 
-    match fs::symlink_metadata(&dest) {
+    let rootfs_exists = match fs::symlink_metadata(&dest) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             bail!("refusing to delete symlinked rootfs {}", dest.display());
         }
         Ok(metadata) if !metadata.is_file() => {
             bail!("rootfs {} is not a regular file", dest.display());
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
         Err(err) => {
             return Err(err).with_context(|| format!("failed to inspect {}", dest.display()));
         }
+    };
+    // The rebuilt guest starts fresh: drop the update backups and state that
+    // describe the old rootfs before deleting anything else, so a failure here
+    // leaves the rootfs and identity intact for a later retry.
+    backup::remove_all(config, vm)
+        .with_context(|| format!("failed to remove update backups of VM '{}'", vm.name))?;
+    remove_state_file(&update_state::path(config, vm), "update state")?;
+    remove_state_file(
+        &hegn_images::provenance::path(config, vm),
+        "base-image provenance",
+    )?;
+    if !rootfs_exists {
+        return Ok(None);
     }
     // Reset the identity before the rootfs so a failure leaves both intact and
     // a later rebuild can retry instead of keeping a stale key.
@@ -124,6 +141,22 @@ pub fn remove_private_rootfs(config: &Config, vm: &VmConfig) -> Result<Option<Pa
     fs::remove_file(&dest)
         .with_context(|| format!("failed to delete rootfs {}", dest.display()))?;
     Ok(Some(dest))
+}
+
+/// Remove one optional state file, refusing to touch directories.
+fn remove_state_file(path: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+            bail!(
+                "refusing to delete {label} directory {}; expected a regular file",
+                path.display()
+            );
+        }
+        Ok(_) => fs::remove_file(path)
+            .with_context(|| format!("failed to delete {label} {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
 }
 
 /// Multi-VM registry; the global [`Config`] supplies machine-wide settings.
@@ -437,6 +470,10 @@ impl VmRegistry {
         if !dir.exists() {
             bail!("VM '{name}' does not exist");
         }
+        // Backups belong to the old VM even when its directory is kept for the
+        // workspaces, so always remove them before deleting or renaming.
+        backup::remove_all(&self.config, manager.vm())
+            .with_context(|| format!("failed to remove update backups of VM '{name}'"))?;
         if delete_files {
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("failed to delete {}", dir.display()))?;
@@ -764,6 +801,85 @@ mod tests {
         assert!(!identity.dir().exists(), "rebuild resets the SSH identity");
         // A second rebuild has nothing left to delete and stays quiet.
         assert_eq!(remove_private_rootfs(&config, &vm).unwrap(), None);
+    }
+
+    #[test]
+    fn remove_private_rootfs_resets_update_backups_state_and_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let store = VmStore::new(&config);
+        let vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        store.save(&vm).unwrap();
+        let rootfs = vm.rootfs_path(&config);
+        std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        std::fs::write(&rootfs, b"disk").unwrap();
+        let backup_dir = backup::dir(&config, &vm);
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(
+            backup_dir.join("rootfs-20250101T000000Z-aaaaaaaa.qcow2"),
+            b"backup",
+        )
+        .unwrap();
+        update_state::save(&config, &vm, &Default::default()).unwrap();
+        hegn_images::provenance::write(&config, &vm).unwrap();
+        assert!(update_state::path(&config, &vm).is_file());
+        assert!(hegn_images::provenance::path(&config, &vm).is_file());
+
+        let removed = remove_private_rootfs(&config, &vm).unwrap();
+
+        assert_eq!(removed.as_deref(), Some(rootfs.as_path()));
+        assert!(!rootfs.exists());
+        assert!(!backup_dir.exists());
+        assert!(!update_state::path(&config, &vm).exists());
+        assert!(!hegn_images::provenance::path(&config, &vm).exists());
+        assert_eq!(remove_private_rootfs(&config, &vm).unwrap(), None);
+    }
+
+    #[test]
+    fn remove_private_rootfs_refuses_state_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let store = VmStore::new(&config);
+        let vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        store.save(&vm).unwrap();
+        let rootfs = vm.rootfs_path(&config);
+        std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        std::fs::write(&rootfs, b"disk").unwrap();
+        let state_dir = update_state::path(&config, &vm);
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::write(state_dir.join("keep"), b"keep").unwrap();
+
+        let err = remove_private_rootfs(&config, &vm).unwrap_err().to_string();
+
+        assert!(err.contains("refusing to delete"), "{err}");
+        assert!(state_dir.join("keep").is_file());
+        assert!(rootfs.is_file());
+    }
+
+    #[test]
+    fn delete_removes_update_backups_with_and_without_files() {
+        for delete_files in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = config_with_assets(dir.path());
+            let registry = VmRegistry::new(config.clone());
+            let vm = registry
+                .ensure_for_project(&project(dir.path(), "demo"), Harness::Shell)
+                .unwrap();
+            let backup_dir = backup::dir(&config, &vm);
+            std::fs::create_dir_all(&backup_dir).unwrap();
+            std::fs::write(
+                backup_dir.join("rootfs-20250101T000000Z-aaaaaaaa.qcow2"),
+                b"backup",
+            )
+            .unwrap();
+
+            registry.delete("demo", delete_files).unwrap();
+
+            assert!(
+                !backup_dir.exists(),
+                "backups must not survive VM deletion (delete_files={delete_files})"
+            );
+        }
     }
 
     #[test]

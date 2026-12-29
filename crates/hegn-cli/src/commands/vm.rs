@@ -23,6 +23,7 @@ use hegn_shared::text::shell_quote;
 use hegn_vm::manager::{BootPlan, SessionRecord, StopOptions, VmManager, VmPaths};
 use hegn_vm::registry::{VmRegistry, remove_private_rootfs};
 
+use super::update::attach_update_hint;
 use crate::args::VmCommands;
 use crate::output::{print_report, print_vms};
 
@@ -400,6 +401,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
         } => {
             let transport = TransportChoice::from_serial(serial);
             let vm = registry.store().load(&name)?;
+            attach_update_hint(&config, &vm.name, json);
             let registry_file = ProjectRegistry::load(&config.state_dir)?;
             let target = match project {
                 Some(project) => project,
