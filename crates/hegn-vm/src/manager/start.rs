@@ -294,53 +294,70 @@ impl VmManager {
         if auto_resume && let Some(candidates) = auto_resume_candidates(&self.config, &self.vm) {
             match candidates {
                 Ok(candidates) if !candidates.is_empty() => {
-                    let current = super::snapshot::current_boot(
+                    let current = match super::snapshot::current_boot(
                         &self.config,
                         &self.vm,
                         &plan,
                         profile_plan.share.is_some(),
-                    );
-                    let members = super::snapshot::current_membership(&plan);
-                    match super::snapshot::select_auto_resume(candidates, &current, &members) {
-                        super::snapshot::AutoResume::Resume(snapshot) => {
+                    ) {
+                        Ok(current) => Some(current),
+                        Err(err) => {
                             append_event_log(
                                 &paths.event_log,
-                                &format!("auto-resuming from snapshot {}", snapshot.name),
-                            );
-                            match runtime
-                                .block_on(self.restore_snapshot_locked(&snapshot, &profile_plan))
-                            {
-                                Ok(()) => {
-                                    append_event_log(
-                                        &paths.event_log,
-                                        &format!("auto-resume from {} succeeded", snapshot.name),
-                                    );
-                                    self.clear_suspended_marker(&paths);
-                                    return Ok(StartOutcome {
-                                        report: self.status()?,
-                                        resumed: true,
-                                    });
-                                }
-                                Err(err) => append_event_log(
-                                    &paths.event_log,
-                                    &format!(
-                                        "auto-resume from {} failed, cold booting: {err:#}",
-                                        snapshot.name
-                                    ),
+                                &format!(
+                                    "warning: skipping auto-resume, cannot determine current \
+                                     boot inputs: {err:#}"
                                 ),
-                            }
+                            );
+                            None
                         }
-                        super::snapshot::AutoResume::ColdBoot(reasons) => {
-                            for reason in reasons {
+                    };
+                    if let Some(current) = current {
+                        let members = super::snapshot::current_membership(&plan);
+                        match super::snapshot::select_auto_resume(candidates, &current, &members) {
+                            super::snapshot::AutoResume::Resume(snapshot) => {
                                 append_event_log(
                                     &paths.event_log,
-                                    &format!("auto-resume {reason}"),
+                                    &format!("auto-resuming from snapshot {}", snapshot.name),
+                                );
+                                match runtime.block_on(
+                                    self.restore_snapshot_locked(&snapshot, &profile_plan),
+                                ) {
+                                    Ok(()) => {
+                                        append_event_log(
+                                            &paths.event_log,
+                                            &format!(
+                                                "auto-resume from {} succeeded",
+                                                snapshot.name
+                                            ),
+                                        );
+                                        self.clear_suspended_marker(&paths);
+                                        return Ok(StartOutcome {
+                                            report: self.status()?,
+                                            resumed: true,
+                                        });
+                                    }
+                                    Err(err) => append_event_log(
+                                        &paths.event_log,
+                                        &format!(
+                                            "auto-resume from {} failed, cold booting: {err:#}",
+                                            snapshot.name
+                                        ),
+                                    ),
+                                }
+                            }
+                            super::snapshot::AutoResume::ColdBoot(reasons) => {
+                                for reason in reasons {
+                                    append_event_log(
+                                        &paths.event_log,
+                                        &format!("auto-resume {reason}"),
+                                    );
+                                }
+                                append_event_log(
+                                    &paths.event_log,
+                                    "auto-resume found no matching checkpoint; cold booting",
                                 );
                             }
-                            append_event_log(
-                                &paths.event_log,
-                                "auto-resume found no matching checkpoint; cold booting",
-                            );
                         }
                     }
                 }

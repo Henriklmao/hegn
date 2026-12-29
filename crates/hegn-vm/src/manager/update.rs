@@ -344,6 +344,14 @@ fn backup_string(backup: Option<&Path>) -> Option<String> {
     backup.map(|path| path.to_string_lossy().into_owned())
 }
 
+/// Increment and durably persist `update_epoch` before an operation that can
+/// modify the rootfs or restore a backup. A crash after this point must leave a
+/// new epoch behind so pre-update snapshots no longer match.
+fn persist_epoch_bump(config: &Config, vm: &VmConfig, state: &mut UpdateState) -> Result<()> {
+    state.update_epoch = state.update_epoch.saturating_add(1);
+    update_state::save(config, vm, state)
+}
+
 fn record_apply_success(
     state: &mut UpdateState,
     request_selection: &[UpdateCategory],
@@ -352,7 +360,6 @@ fn record_apply_success(
     allow_major: bool,
     backup: Option<&Path>,
 ) {
-    state.update_epoch = state.update_epoch.saturating_add(1);
     let selection = if result.applied.is_empty() {
         request_selection.to_vec()
     } else {
@@ -782,6 +789,9 @@ impl VmManager {
             backup_path = Some(info.path);
         }
 
+        // Persist the new epoch before the guest can modify the rootfs. A
+        // crash while apply is in flight then leaves a bumped epoch behind.
+        persist_epoch_bump(&self.config, &self.vm, &mut state)?;
         let mut request = UpdateRequest::new(UpdateOp::Apply);
         request.selection = selection.clone();
         request.package_scope = options.package_scope;
@@ -836,7 +846,7 @@ impl VmManager {
                 });
             }
             if result.rolled_back {
-                state.update_epoch = state.update_epoch.saturating_add(1);
+                persist_epoch_bump(&self.config, &self.vm, &mut state)?;
                 let applied_selection = if result.applied.is_empty() {
                     selection.clone()
                 } else {
@@ -898,9 +908,9 @@ impl VmManager {
                         self.vm.name
                     )
                 })?;
+            persist_epoch_bump(&self.config, &self.vm, &mut state)?;
             let restore = backup::restore(&self.config, &self.vm, &backup, &rootfs);
             let rolled_back = restore.is_ok();
-            state.update_epoch = state.update_epoch.saturating_add(1);
             let result_state = if rolled_back {
                 StoredApplyOutcome::RolledBack
             } else {
@@ -955,7 +965,6 @@ impl VmManager {
             });
         }
 
-        state.update_epoch = state.update_epoch.saturating_add(1);
         state.last_apply = Some(LastApply {
             at: Utc::now(),
             selection: applied_selection,
@@ -1023,6 +1032,8 @@ impl VmManager {
             ));
         }
 
+        let mut state = update_state::load(&self.config, &self.vm)?;
+        persist_epoch_bump(&self.config, &self.vm, &mut state)?;
         let mut ok = match backup::restore(&self.config, &self.vm, &backup_path, &rootfs) {
             Ok(()) => true,
             Err(error) => {
@@ -1034,8 +1045,6 @@ impl VmManager {
             }
         };
 
-        let mut state = update_state::load(&self.config, &self.vm)?;
-        state.update_epoch = state.update_epoch.saturating_add(1);
         state.last_apply = Some(LastApply {
             at: Utc::now(),
             selection: Vec::new(),
@@ -1625,7 +1634,10 @@ mod tests {
             false,
             Some(&backup),
         );
-        assert_eq!(state.update_epoch, 5);
+        assert_eq!(
+            state.update_epoch, 4,
+            "the epoch is bumped before apply is sent, not again in record_apply_success"
+        );
         let last = state.last_apply.as_ref().unwrap();
         assert_eq!(last.result, StoredApplyOutcome::Ok);
         assert_eq!(last.selection, result.applied);
@@ -1892,5 +1904,19 @@ mod tests {
         );
         assert_eq!(fs::read(&rootfs).unwrap(), b"before-update");
         assert!(backup.path.exists(), "rollback must not delete backups");
+    }
+
+    #[test]
+    fn epoch_bump_helper_increments_and_persists_before_rootfs_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let mut state = UpdateState {
+            update_epoch: 2,
+            ..UpdateState::default()
+        };
+        persist_epoch_bump(manager.config(), manager.vm(), &mut state).unwrap();
+        assert_eq!(state.update_epoch, 3);
+        let stored = update_state::load(manager.config(), manager.vm()).unwrap();
+        assert_eq!(stored.update_epoch, 3);
     }
 }
