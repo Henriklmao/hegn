@@ -35,7 +35,10 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// unmounts stale members and fails loudly on mount errors. Version 16 only
 /// enables the serial getty for a console device that actually exists, so a
 /// missing `/dev/ttyAMA0` on x86 no longer stalls boot for 90 seconds.
-pub const SEED_VERSION: u32 = 16;
+/// Version 17 installs the guest update helper and unit, binds the update plan
+/// into the seed identity and keeps the profile share (and its control channel)
+/// active on every boot.
+pub const SEED_VERSION: u32 = 17;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -297,7 +300,7 @@ pub fn instance_id_with_generation(
     mounts: &[MountSpec],
     primary_guest: &str,
     provision: &ProvisionPlan,
-    _update: &UpdatePlan,
+    update: &UpdatePlan,
     profile: Option<&ProfileShare>,
     network: Option<&NetworkLease>,
     endpoints: &[LocalEndpoint],
@@ -325,6 +328,8 @@ pub fn instance_id_with_generation(
     }
     hasher.update(provision.harness.label().as_bytes());
     hasher.update(provision.script().as_bytes());
+    hasher.update(update.plan_id().as_bytes());
+    hasher.update(update.script().as_bytes());
     if let Some(profile) = profile {
         hasher.update(profile.manifest_id.as_bytes());
     }
@@ -1126,6 +1131,96 @@ mod tests {
     }
 
     #[test]
+    fn instance_id_tracks_the_update_plan() {
+        let provision = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let mounts = mounts();
+        let shell = update_plan(Harness::Shell);
+        let codex = update_plan(Harness::Codex);
+        let base = instance_id(
+            &mounts,
+            "/projects/parser",
+            &provision,
+            &shell,
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        );
+        assert_eq!(
+            base,
+            instance_id(
+                &mounts,
+                "/projects/parser",
+                &provision,
+                &shell,
+                None,
+                None,
+                &[],
+                false,
+                &identity(),
+            ),
+            "the same update plan must keep the instance id stable"
+        );
+        assert_ne!(
+            base,
+            instance_id(
+                &mounts,
+                "/projects/parser",
+                &provision,
+                &codex,
+                None,
+                None,
+                &[],
+                false,
+                &identity(),
+            ),
+            "a different harness update plan must re-run cloud-init"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let temp_config = hegn_config::Config {
+            profiles_dir: dir.path().join("profiles"),
+            vms_dir: dir.path().join("vms"),
+            projects_root: dir.path().join("projects"),
+            ..hegn_config::Config::default()
+        };
+        let store = hegn_agent::profile::ProfileStore::new(&temp_config);
+        std::fs::create_dir_all(store.configs_dir()).unwrap();
+        std::fs::write(
+            store.config_path("custom"),
+            b"version = 1\nupdate = [\"echo custom-update\"]\n",
+        )
+        .unwrap();
+        let custom = UpdatePlan::for_vm(
+            &temp_config,
+            &hegn_config::vm::VmConfig {
+                name: "demo".into(),
+                harness: Harness::Shell,
+                profiles: vec!["custom".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_ne!(shell.plan_id(), custom.plan_id());
+        assert_ne!(
+            base,
+            instance_id(
+                &mounts,
+                "/projects/parser",
+                &provision,
+                &custom,
+                None,
+                None,
+                &[],
+                false,
+                &identity(),
+            ),
+            "a custom profile update command must change the instance id"
+        );
+    }
+
+    #[test]
     fn instance_id_is_stable_and_tracks_profile_and_endpoints() {
         let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
         let mounts = mounts();
@@ -1330,8 +1425,8 @@ mod tests {
     }
 
     #[test]
-    fn seed_version_is_sixteen_and_binds_the_instance_id() {
-        assert_eq!(SEED_VERSION, 16);
+    fn seed_version_is_seventeen_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 17);
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
         let id = instance_id(
             &mounts(),
@@ -1344,7 +1439,10 @@ mod tests {
             false,
             &identity(),
         );
-        assert!(id.starts_with("hegn-demo-v16-"), "{id}");
+        assert!(
+            id.starts_with(&format!("hegn-demo-v{SEED_VERSION}-")),
+            "{id}"
+        );
     }
 
     #[test]
