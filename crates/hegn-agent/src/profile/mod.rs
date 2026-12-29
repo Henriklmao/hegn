@@ -21,7 +21,7 @@
 //!     skills/<n>/…      copied skills (guest edits land here)
 //! ```
 
-mod fs;
+pub(crate) mod fs;
 mod model;
 mod store;
 mod sync;
