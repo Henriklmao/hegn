@@ -4,8 +4,12 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
+use chrono::Utc;
+use hegn_config::updates::UpdateMode;
+use hegn_config::vm::VmStore;
 use hegn_project as project;
 use hegn_vm::console::TerminalConsole;
+use hegn_vm::manager::update_state;
 
 use super::*;
 
@@ -92,7 +96,20 @@ impl App {
     /// A repeated request for the same VM is ignored until the worker reports
     /// Ready or Failed, so a double Enter cannot spawn two SSH workers.
     pub(super) fn request_ssh_attach(&mut self, vm: String) -> Vec<Effect> {
+        if let Some(in_flight) = &self.ssh_attach_in_flight
+            && in_flight.vm == vm
+        {
+            self.toast(
+                format!("SSH attach to {vm} is already in progress…"),
+                ToastLevel::Info,
+            );
+            return Vec::new();
+        }
         let project = self.attach_project_path();
+        if let Some(effects) = self.update_gate_attach(&vm, project.clone(), PendingAttachKind::Ssh)
+        {
+            return effects;
+        }
         self.request_ssh_attach_inner(vm, project)
     }
 
@@ -206,8 +223,58 @@ impl App {
             .or_else(|| self.open_project.clone())
     }
 
+    /// Open the update modal instead of attaching when a new update
+    /// fingerprint is pending for `vm`.
+    ///
+    /// Fresh persisted status opens the modal immediately; stale or missing
+    /// status opens it in checking state and asks the worker for a check. A
+    /// clean fingerprint, disabled policy or unreadable state returns `None`
+    /// so the caller attaches normally.
+    fn update_gate_attach(
+        &mut self,
+        vm: &str,
+        project: Option<PathBuf>,
+        kind: PendingAttachKind,
+    ) -> Option<Vec<Effect>> {
+        let vm_cfg = VmStore::new(&self.config).load(vm).ok()?;
+        let effective = self.config.updates.resolve(vm_cfg.updates.as_ref());
+        if effective.mode == UpdateMode::Off || !effective.prompt_on_attach {
+            return None;
+        }
+        let state = update_state::load(&self.config, &vm_cfg).ok()?;
+        let fingerprint = state.fingerprint.as_deref()?;
+        if state.prompted_fingerprint.as_deref() == Some(fingerprint) {
+            return None;
+        }
+        self.update_states.insert(vm.to_string(), state.clone());
+        let fresh = state.checked_at.is_some_and(|checked| {
+            Utc::now().signed_duration_since(checked)
+                < chrono::Duration::hours(i64::from(effective.check_interval_hours))
+        });
+        let mut modal = UpdateModalState::from_state(vm, &state, effective.allow_major);
+        self.pending_update_attach = Some(PendingUpdateAttach {
+            vm: vm.to_string(),
+            project,
+            kind,
+        });
+        if fresh {
+            modal.checking = false;
+            modal.loaded = true;
+            self.modal = Some(Modal::Updates(modal));
+            Some(Vec::new())
+        } else {
+            modal.checking = true;
+            modal.loaded = false;
+            self.modal = Some(Modal::Updates(modal));
+            Some(vec![Effect::CheckUpdates { vm: vm.to_string() }])
+        }
+    }
+
     /// Start/attach one VM by name and prepare the embedded terminal.
     pub(super) fn attach_vm(&mut self, name: &str) -> Vec<Effect> {
+        if let Some(effects) = self.update_gate_attach(name, None, PendingAttachKind::Attach) {
+            return effects;
+        }
         self.attach_vm_inner(name)
     }
 
@@ -349,6 +416,12 @@ impl App {
             self.project_view = ProjectView::Split;
             self.terminal_focus = true;
             return Vec::new();
+        }
+
+        if let Some(effects) =
+            self.update_gate_attach(&vm, Some(project.path.clone()), PendingAttachKind::Start)
+        {
+            return effects;
         }
 
         self.start_project_vm_inner(project.path, vm)
