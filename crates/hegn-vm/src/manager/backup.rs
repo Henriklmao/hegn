@@ -6,7 +6,7 @@
 //! silent full-copy fallback.
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -263,15 +263,19 @@ pub fn prune(config: &Config, vm: &VmConfig, keep: u32) -> Result<()> {
 /// not a regular file, the rootfs parent is missing, reflinks are unavailable,
 /// or the atomic rename fails.
 pub fn restore(config: &Config, vm: &VmConfig, backup: &Path, rootfs: &Path) -> Result<()> {
+    let vm_dir = vm.dir(&config.vms_dir);
+    require_real_dir(&vm_dir, "VM directory")?;
+    let backup_dir = dir(config, vm);
+    require_real_dir(&backup_dir, "backup directory")?;
+
     let backup_metadata = fs::symlink_metadata(backup)
         .with_context(|| format!("failed to inspect backup {}", backup.display()))?;
-    if !backup_metadata.is_file() {
+    if backup_metadata.file_type().is_symlink() || !backup_metadata.is_file() {
         bail!("backup {} is not a regular file", backup.display());
     }
     let backup_canonical = backup
         .canonicalize()
         .with_context(|| format!("failed to resolve backup {}", backup.display()))?;
-    let backup_dir = dir(config, vm);
     let dir_canonical = backup_dir
         .canonicalize()
         .with_context(|| format!("backup directory {} is missing", backup_dir.display()))?;
@@ -308,50 +312,92 @@ pub fn restore(config: &Config, vm: &VmConfig, backup: &Path, rootfs: &Path) -> 
         bail!("backup {} is not a regular file", backup.display());
     }
 
-    let temporary = parent.join(format!(".rootfs.restore-{}", std::process::id()));
-    let target = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&temporary)
-        .with_context(|| {
-            format!(
-                "failed to create restore staging file {}",
-                temporary.display()
-            )
-        })?;
-    if let Err(error) = clone_reflink(&source, &target) {
-        drop(target);
-        let _ = fs::remove_file(&temporary);
-        bail!(
-            "failed to restore backup {}: reflink clone failed: {error}",
-            backup.display()
-        );
-    }
-    if let Err(error) = target.sync_all() {
-        drop(target);
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| {
-            format!(
-                "failed to sync restore staging file {}",
-                temporary.display()
-            )
-        });
-    }
-    drop(target);
-    if let Err(error) = fs::rename(&temporary, rootfs) {
-        let _ = fs::remove_file(&temporary);
-        return Err(error).with_context(|| {
-            format!(
-                "failed to replace rootfs {} with backup {}",
-                rootfs.display(),
+    let mut last_collision = None;
+    for _ in 0..8 {
+        let suffix = random_hex8().context("failed to generate a random restore suffix")?;
+        let temporary = parent.join(format!(".rootfs.restore-{suffix}"));
+        let target = match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)
+        {
+            Ok(target) => target,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_collision = Some(error);
+                continue;
+            }
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to create restore staging file {}",
+                        temporary.display()
+                    )
+                });
+            }
+        };
+        if let Err(error) = clone_reflink(&source, &target) {
+            drop(target);
+            let _ = fs::remove_file(&temporary);
+            bail!(
+                "failed to restore backup {}: reflink clone failed: {error}",
                 backup.display()
-            )
-        });
+            );
+        }
+        if let Err(error) = target.sync_all() {
+            drop(target);
+            let _ = fs::remove_file(&temporary);
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to sync restore staging file {}",
+                    temporary.display()
+                )
+            });
+        }
+        drop(target);
+        if let Err(error) = fs::rename(&temporary, rootfs) {
+            let _ = fs::remove_file(&temporary);
+            return Err(error).with_context(|| {
+                format!(
+                    "failed to replace rootfs {} with backup {}",
+                    rootfs.display(),
+                    backup.display()
+                )
+            });
+        }
+        sync_dir(parent).ok();
+        return Ok(());
     }
-    sync_dir(parent).ok();
-    Ok(())
+    let detail = last_collision
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| "too many name collisions".to_string());
+    bail!(
+        "failed to create a unique restore staging file in {}: {detail}",
+        parent.display()
+    )
+}
+
+fn require_real_dir(path: &Path, label: &str) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!("refusing symlinked {label} {}", path.display());
+        }
+        Ok(metadata) if !metadata.is_dir() => {
+            bail!("{label} {} is not a directory", path.display());
+        }
+        Ok(_) => Ok(()),
+        Err(error) => {
+            Err(error).with_context(|| format!("failed to inspect {label} {}", path.display()))
+        }
+    }
+}
+
+fn random_hex8() -> io::Result<String> {
+    let mut bytes = [0u8; 4];
+    let mut file = File::open("/dev/urandom")?;
+    file.read_exact(&mut bytes)?;
+    Ok(hex::encode(bytes))
 }
 
 /// Remove every file in the VM backup directory and the directory itself.
@@ -623,6 +669,82 @@ mod tests {
             "{text}"
         );
         assert_eq!(fs::read(&rootfs).unwrap(), b"rootfs");
+    }
+
+    #[test]
+    fn restore_refuses_a_symlinked_backup_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config(tmp.path());
+        let vm = vm("demo");
+        let rootfs = vm.rootfs_path(&config);
+        fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        fs::write(&rootfs, b"rootfs").unwrap();
+
+        let outside = tmp.path().join("outside-backups");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(
+            outside.join("rootfs-20250101T000000Z-aaaaaaaa.qcow2"),
+            b"evil",
+        )
+        .unwrap();
+        let vm_dir = vm.dir(&config.vms_dir);
+        fs::create_dir_all(&vm_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, dir(&config, &vm)).unwrap();
+
+        let err = restore(
+            &config,
+            &vm,
+            &outside.join("rootfs-20250101T000000Z-aaaaaaaa.qcow2"),
+            &rootfs,
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(text.contains("symlinked backup directory"), "{text}");
+        assert_eq!(fs::read(&rootfs).unwrap(), b"rootfs");
+    }
+
+    #[test]
+    fn repeated_restores_leave_no_staging_files_and_ignore_stale_pid_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config(tmp.path());
+        let vm = vm("demo");
+        let rootfs = vm.rootfs_path(&config);
+        fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        fs::write(&rootfs, b"original").unwrap();
+        let backup = match create(&config, &vm, &rootfs) {
+            Ok(backup) => backup,
+            Err(error) => {
+                assert!(format!("{error:#}").contains("reflink"));
+                return;
+            }
+        };
+        // A leftover PID-named file from an older hegn must not block or be
+        // overwritten by the randomized staging name.
+        let stale = rootfs
+            .parent()
+            .unwrap()
+            .join(format!(".rootfs.restore-{}", std::process::id()));
+        fs::write(&stale, b"stale").unwrap();
+
+        fs::write(&rootfs, b"changed-1").unwrap();
+        restore(&config, &vm, &backup.path, &rootfs).unwrap();
+        assert_eq!(fs::read(&rootfs).unwrap(), b"original");
+        fs::write(&rootfs, b"changed-2").unwrap();
+        restore(&config, &vm, &backup.path, &rootfs).unwrap();
+        assert_eq!(fs::read(&rootfs).unwrap(), b"original");
+        assert_eq!(fs::read(&stale).unwrap(), b"stale");
+
+        let leftovers: Vec<_> = fs::read_dir(rootfs.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name())
+            .filter(|name| {
+                let name = name.to_string_lossy();
+                name.starts_with(".rootfs.restore-")
+                    && *name != *stale.file_name().unwrap().to_string_lossy()
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]
