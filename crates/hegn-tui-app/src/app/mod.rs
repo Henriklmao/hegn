@@ -33,6 +33,8 @@ mod terminal;
 #[cfg(test)]
 mod test_support;
 mod types;
+pub mod updates;
 mod util;
 
 pub use self::types::*;
+pub use self::updates::UpdateModalState;

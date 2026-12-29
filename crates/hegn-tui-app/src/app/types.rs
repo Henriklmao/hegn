@@ -4,15 +4,17 @@
 //! [`crate::app`] and the pure renderer in `hegn-tui-ui`. They carry
 //! no behaviour beyond small pure helpers on the forms and health line.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use ratatui::layout::Rect;
 
+use super::updates::UpdateModalState;
 use crate::form::{ConfigField, ConfigPage};
 pub use crate::form::{ConfigForm, ConfigKind};
 use hegn_agent::launch::{Integration, LaunchSpec};
+use hegn_agent::update::UpdateState;
 use hegn_config::{Config, Harness};
 use hegn_diagnostics::doctor::DoctorReport;
 use hegn_project::ForkMode;
@@ -273,6 +275,17 @@ pub enum Effect {
     /// Install CLI shell completions into the user's shell directory.
     InstallCompletions(hegn_completions::CompletionShell),
     RefreshVms,
+    /// Ask the runtime worker to check `vm` for guest updates.
+    CheckUpdates {
+        vm: String,
+    },
+    /// Ask the runtime worker to apply the selected updates to `vm`.
+    ApplyUpdates {
+        vm: String,
+        selection: Vec<hegn_agent::update::UpdateCategory>,
+        package_scope: hegn_agent::update::PackageScope,
+        allow_major: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -321,6 +334,25 @@ pub struct PendingAttach {
     pub project: Option<PathBuf>,
     /// Generation of the worker that produced this result.
     pub request: u64,
+}
+
+/// Which attach entry point was held back by the update gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingAttachKind {
+    /// Embedded serial attach (`attach_vm` → `Effect::AttachVm`).
+    Attach,
+    /// Start/attach of a project VM (`start_project_vm` → `Effect::StartVm`).
+    Start,
+    /// External SSH attach (`request_ssh_attach` → `Effect::AttachSsh`).
+    Ssh,
+}
+
+/// Attach request waiting for the update modal to close.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingUpdateAttach {
+    pub vm: String,
+    pub project: Option<PathBuf>,
+    pub kind: PendingAttachKind,
 }
 
 /// The SSH attach request currently in flight.
@@ -1417,6 +1449,7 @@ pub enum Modal {
     DeleteProject(DeleteProjectModal),
     ProjectConfig(ProjectConfigForm),
     Help(HelpState),
+    Updates(UpdateModalState),
     Error {
         title: String,
         message: String,
@@ -1496,6 +1529,12 @@ pub struct App {
     ///
     /// This is a TUI-session hint only and is never persisted.
     pub pending_apply: BTreeSet<String>,
+    /// Last persisted guest update state per VM, refreshed with the VM list.
+    pub update_states: BTreeMap<String, UpdateState>,
+    /// VMs with an update apply in flight (`↻` badge).
+    pub update_busy: BTreeSet<String>,
+    /// Attach held back while the update modal is open; resumed on close.
+    pub pending_update_attach: Option<PendingUpdateAttach>,
     /// In-flight VM image download, rendered as a progress notification.
     pub download: Option<hegn_images::DownloadProgress>,
     /// First-boot harness provisioning, rendered above the download/toast.
