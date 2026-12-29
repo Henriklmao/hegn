@@ -24,7 +24,7 @@ use crate::jobs::{
     CreateVmRequest, spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm,
     spawn_clone, spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
     spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm, spawn_stop_vm,
-    spawn_suspend_vm, spawn_unassign_project,
+    spawn_suspend_vm, spawn_unassign_project, spawn_update_apply, spawn_update_check,
 };
 use crate::launch::launch_agent;
 use crate::messages::ScanMessage;
@@ -652,6 +652,24 @@ pub(super) fn handle_effects(
             Effect::RestoreSnapshot(snapshot) => {
                 let job = app.start_busy(format!("restoring {}", snapshot.name));
                 spawn_restore_snapshot(app.config.clone(), snapshot, scan_tx.clone(), Some(job));
+            }
+            Effect::CheckUpdates { vm } => {
+                spawn_update_check(app.config.clone(), vm, scan_tx.clone());
+            }
+            Effect::ApplyUpdates {
+                vm,
+                selection,
+                package_scope,
+                allow_major,
+            } => {
+                spawn_update_apply(
+                    app.config.clone(),
+                    vm,
+                    selection,
+                    package_scope,
+                    allow_major,
+                    scan_tx.clone(),
+                );
             }
             Effect::InstallCompletions(shell) => match install_completions(shell) {
                 Ok(report) => {
