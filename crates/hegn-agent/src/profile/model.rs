@@ -9,9 +9,12 @@ use serde::{Deserialize, Serialize};
 
 use hegn_config::{Harness, safe_package_name};
 
+use super::MAX_UPDATE_COMMANDS;
 use super::PROFILE_VERSION;
 use super::template::default_skills;
-use super::validate::{validate_env, validate_guest_path, validate_mode, validate_source};
+use super::validate::{
+    validate_env, validate_guest_path, validate_mode, validate_source, validate_update_command,
+};
 
 /// A file or directory copied from the host into the guest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +60,9 @@ pub struct Profile {
     pub skills: Vec<ProfileSkill>,
     /// Environment variables exported to login shells and the agent process.
     pub environment: BTreeMap<String, String>,
+    /// Shell commands that update this profile's toolchain inside the guest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub update: Vec<String>,
 }
 
 impl Default for Profile {
@@ -67,6 +73,7 @@ impl Default for Profile {
             files: Vec::new(),
             skills: Vec::new(),
             environment: BTreeMap::new(),
+            update: Vec::new(),
         }
     }
 }
@@ -108,6 +115,15 @@ impl Profile {
         }
         for (name, value) in &self.environment {
             validate_env(name, value)?;
+        }
+        if self.update.len() > MAX_UPDATE_COMMANDS {
+            bail!(
+                "profile has too many update commands ({} > {MAX_UPDATE_COMMANDS})",
+                self.update.len()
+            );
+        }
+        for command in &self.update {
+            validate_update_command(command)?;
         }
         Ok(())
     }
