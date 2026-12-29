@@ -215,8 +215,8 @@ impl Harness {
                 "npm install --global --force --no-fund --no-audit --ignore-scripts @earendil-works/pi-coding-agent",
             ],
             Self::PrimeAgent => &[
-                "curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://app.primeintellect.ai/prime-agent/install.sh -o /tmp/hegn-prime-agent.sh",
-                "sh /tmp/hegn-prime-agent.sh",
+                "install -d -m 0700 /var/lib/hegn",
+                r#"{ status=0; { curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://app.primeintellect.ai/prime-agent/install.sh -o /var/lib/hegn/prime-agent.sh && sh /var/lib/hegn/prime-agent.sh; } || status=$?; rm -f /var/lib/hegn/prime-agent.sh; [ "$status" -eq 0 ]; }"#,
             ],
             Self::Aider => &[
                 "python3 -m pip install --upgrade pip",
@@ -403,6 +403,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn prime_agent_installer_uses_a_private_directory_and_cleans_up() {
+        let commands = Harness::PrimeAgent.install_commands();
+        let joined = commands.join("\n");
+        assert!(
+            !joined.contains("/tmp/"),
+            "the installer must not download into the shared /tmp: {joined}"
+        );
+        assert!(
+            joined.contains("install -d -m 0700 /var/lib/hegn"),
+            "{joined}"
+        );
+        assert!(joined.contains("/var/lib/hegn/prime-agent.sh"), "{joined}");
+        assert!(
+            joined.contains("rm -f /var/lib/hegn/prime-agent.sh"),
+            "{joined}"
+        );
     }
 
     /// TOML documents are tables, so a bare enum value needs a wrapper key.

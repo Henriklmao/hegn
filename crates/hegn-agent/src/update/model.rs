@@ -313,14 +313,18 @@ pub fn is_patch_update(current: &str, available: &str) -> bool {
 
 /// Whether moving from `current` to `available` requires explicit opt-in.
 ///
-/// Unparseable versions default to requiring opt-in, as does any newer
-/// release with a different major version.
+/// Unparseable versions default to requiring opt-in, as do equal or older
+/// versions (downgrades are never applied automatically) and any newer release
+/// with a different major version.
 pub fn requires_major_opt_in(current: &str, available: &str) -> bool {
     let (Some(current), Some(available)) = (parse_version(current), parse_version(available))
     else {
         return true;
     };
-    available > current && available.0 != current.0
+    if available <= current {
+        return true;
+    }
+    available.0 != current.0
 }
 
 #[cfg(test)]
@@ -433,7 +437,12 @@ mod tests {
         assert!(!requires_major_opt_in("1.2.3", "1.2.4-beta"));
         assert!(requires_major_opt_in("unknown", "2.0.0"));
         assert!(requires_major_opt_in("1.2.3", "latest"));
-        assert!(!requires_major_opt_in("2.0.0", "1.9.9"));
+        assert!(requires_major_opt_in("1.2.3", "1.2.3"));
+        assert!(requires_major_opt_in("1.2.3", "1.2.2"));
+        assert!(
+            requires_major_opt_in("2.0.0", "1.9.9"),
+            "downgrades must require explicit opt-in / be blocked"
+        );
     }
 
     #[test]
