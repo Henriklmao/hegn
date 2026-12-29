@@ -313,6 +313,7 @@ fn boot_inputs(
         ssh_public_key_hash: public_key_hash(config, vm),
         profile_share,
         primary: Some(primary),
+        update_epoch: 0,
     }
 }
 
@@ -1560,6 +1561,7 @@ mod tests {
             ssh_public_key_hash: Some("0".repeat(64)),
             profile_share: true,
             primary: Some("demo".into()),
+            update_epoch: 0,
         }));
         snapshot.membership[0].read_only = true;
         snapshot.boot_fingerprint = Some("0".repeat(64));
@@ -1891,6 +1893,7 @@ mod tests {
         old.note = Some(AUTOSAVE_NOTE.into());
         old.boot = Some(Box::new(SnapshotBoot {
             vcpus: 4,
+            update_epoch: 0,
             ..current.clone()
         }));
         old.boot_fingerprint = Some(compute_fingerprint(
