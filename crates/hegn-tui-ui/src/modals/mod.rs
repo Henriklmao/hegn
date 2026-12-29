@@ -22,6 +22,7 @@ mod message;
 mod palette;
 mod quit;
 mod security;
+mod updates;
 
 pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) -> ModalHits {
     match modal {
@@ -102,6 +103,7 @@ pub(crate) fn render_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Re
         Modal::DeleteVm(modal) => delete::render_delete_vm(frame, app, modal, area),
         Modal::DeleteProject(modal) => delete::render_delete_project(frame, app, modal, area),
         Modal::ProjectConfig(form) => config::render_project_config(frame, app, form, area),
+        Modal::Updates(state) => updates::render_updates(frame, app, state, area),
     }
 }
 

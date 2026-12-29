@@ -647,11 +647,12 @@ mod tests {
         assert!(text.contains(" 1 General "), "{text}");
         assert!(text.contains(" 2 Profiles "), "{text}");
         assert!(text.contains(" 3 Local LLM "), "{text}");
+        assert!(text.contains(" 4 Updates "), "{text}");
         assert!(text.contains("General"), "{text}");
         assert!(text.contains("Profiles"), "{text}");
         assert!(text.contains("Local LLM"), "{text}");
-        assert!(text.contains("1-3 page"), "{text}");
-        assert_eq!(hits.config_tabs.len(), 3);
+        assert!(text.contains("1-4 page"), "{text}");
+        assert_eq!(hits.config_tabs.len(), 4);
         assert!(
             hits.config_tabs
                 .iter()
@@ -661,6 +662,11 @@ mod tests {
             hits.config_tabs
                 .iter()
                 .any(|hit| hit.page == hegn_tui_app::form::ConfigPage::LocalLlm)
+        );
+        assert!(
+            hits.config_tabs
+                .iter()
+                .any(|hit| hit.page == hegn_tui_app::form::ConfigPage::Updates)
         );
     }
 
