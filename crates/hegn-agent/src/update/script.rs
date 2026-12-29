@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 
+use hegn_config::Harness;
 use hegn_shared::text::shell_quote_always as quote;
 
 use super::plan::{HarnessManager, ToolchainCheck, UpdatePlan};
@@ -33,7 +34,7 @@ WantedBy=multi-user.target
 
 pub(super) fn render_script(plan: &UpdatePlan) -> String {
     let mut script = String::new();
-    let (harness_name, harness_command, manager, package) = match &plan.harness {
+    let (harness_name, harness_command, manager, package, ignore_scripts) = match &plan.harness {
         Some(recipe) => {
             let (manager, package) = match recipe.manager {
                 HarnessManager::Npm { package } => ("npm", package),
@@ -45,9 +46,10 @@ pub(super) fn render_script(plan: &UpdatePlan) -> String {
                 recipe.command,
                 manager,
                 package.to_string(),
+                matches!(recipe.harness, Harness::Pi),
             )
         }
-        None => ("", "", "none", String::new()),
+        None => ("", "", "none", String::new(), false),
     };
 
     let _ = write!(
@@ -58,12 +60,14 @@ export DEBIAN_FRONTEND=noninteractive
 export PATH="/root/.local/bin:/usr/local/bin:$PATH"
 CONTROL=/run/hegn/profile/control
 STATE=/var/lib/hegn
+RUNDIR=/run/hegn-update
 PLAN_ID='{plan_id}'
 HELPER_VERSION=1
 HARNESS_NAME={harness_name}
 HARNESS_COMMAND={harness_command}
 HARNESS_MANAGER={manager}
 HARNESS_PACKAGE={package}
+HARNESS_IGNORE_SCRIPTS={ignore_scripts}
 TOOLCHAIN_COUNT={toolchain_count}
 
 "#,
@@ -72,6 +76,7 @@ TOOLCHAIN_COUNT={toolchain_count}
         harness_command = quote(harness_command),
         manager = manager,
         package = quote(&package),
+        ignore_scripts = u8::from(ignore_scripts),
         toolchain_count = plan.toolchains.len(),
     );
 
@@ -130,7 +135,7 @@ TOOLCHAIN_COUNT={toolchain_count}
         let slug = quote(&recipe.slug);
         let _ = write!(
             script,
-            "  if ! apply_toolchain_{index}; then\n    APPLY_ERROR=\"toolchain {slug} update failed\"\n    return 1\n  fi\n"
+            "  if ! apply_toolchain_{index}; then\n    APPLY_ERROR=$(printf 'toolchain %s update failed' {slug})\n    return 1\n  fi\n"
         );
     }
     script.push_str("  return 0\n}\n\n");
@@ -162,17 +167,17 @@ reset_job_state() {
 
 write_helper() {
   python3 - "$CONTROL" "$HELPER_VERSION" "$PLAN_ID" <<'PY'
-import json, os, shutil, stat, sys
+import json, os, stat, sys
 d, version, plan_id = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 raw = json.dumps({"version": version, "plan_id": plan_id}, separators=(",", ":")).encode()
-path = os.path.join(d, "helper.json")
-try:
-    if stat.S_ISDIR(os.lstat(path).st_mode):
-        shutil.rmtree(path, ignore_errors=True)
-except FileNotFoundError:
-    pass
 dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
 try:
+    try:
+        st = os.stat("helper.json", dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISDIR(st.st_mode):
+        os.rmdir("helper.json", dir_fd=dfd)
     tmp = ".helper-%d.tmp" % os.getpid()
     try:
         os.unlink(tmp, dir_fd=dfd)
@@ -204,9 +209,15 @@ except OSError:
     sys.exit(2)
 try:
     is_file = stat.S_ISREG(os.fstat(fd).st_mode)
-    raw = os.read(fd, 65537) if is_file else b""
+    if is_file:
+        with os.fdopen(fd, "rb") as f:
+            fd = -1
+            raw = f.read(65537)
+    else:
+        raw = b""
 finally:
-    os.close(fd)
+    if fd >= 0:
+        os.close(fd)
     os.close(dfd)
 if not is_file or len(raw) > 65536:
     sys.exit(2)
@@ -251,7 +262,7 @@ PY
 write_result() {
   python3 - "$CONTROL" "$STATE/updates.json" "$STATE/messages.txt" \
     "$1" "$2" "$3" "$4" "$5" "$6" <<'PY'
-import json, os, shutil, stat, sys
+import json, os, stat, sys
 d, updates_path, messages_path, rid, op, ok, error, rolled_back, applied = sys.argv[1:10]
 try:
     with open(updates_path, encoding="utf-8") as f:
@@ -277,7 +288,7 @@ result = {
     "id": rid,
     "op": op,
     "ok": ok == "true",
-    "error": None if error == "" else error[:800],
+    "error": None if error == "" else error[:512],
     "rolled_back": rolled_back == "true",
     "updates": updates,
     "applied": [x for x in applied.split() if x],
@@ -288,14 +299,14 @@ if len(raw) > 64 * 1024:
     result["updates"] = {}
     result["messages"] = result["messages"][:5]
     raw = json.dumps(result, separators=(",", ":")).encode("utf-8")
-path = os.path.join(d, "result.json")
-try:
-    if stat.S_ISDIR(os.lstat(path).st_mode):
-        shutil.rmtree(path, ignore_errors=True)
-except FileNotFoundError:
-    pass
 dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
 try:
+    try:
+        st = os.stat("result.json", dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        st = None
+    if st is not None and stat.S_ISDIR(st.st_mode):
+        os.rmdir("result.json", dir_fd=dfd)
     tmp = ".result-%d.tmp" % os.getpid()
     try:
         os.unlink(tmp, dir_fd=dfd)
@@ -324,11 +335,14 @@ try:
 except OSError:
     lines = []
 exclude = (
-    re.compile(r"^linux-(image|headers|generic|modules|firmware)"),
+    re.compile(r"^linux-(image|headers|generic|modules|firmware|virtual|kvm|signed|hwe|lowlatency|oem|cloud|intel|raspi)"),
     re.compile(r"^grub"),
     re.compile(r"^shim"),
+    re.compile(r"^initramfs-tools"),
+    re.compile(r"^systemd-boot"),
 )
 name_re = re.compile(r"^[a-z0-9][a-z0-9+.:-]*$")
+sec_re = re.compile(r"\([^)]*-security[^)]*\)")
 found = {}
 for line in lines:
     m = re.match(r"^Inst\s+(\S+)\s", line)
@@ -339,7 +353,7 @@ for line in lines:
         continue
     if any(pattern.match(pkg) for pattern in exclude):
         continue
-    found[pkg] = found.get(pkg, False) or ("-security" in line)
+    found[pkg] = found.get(pkg, False) or bool(sec_re.search(line))
 names = sorted(found)
 sec_names = sorted(p for p, is_sec in found.items() if is_sec)
 regular = len(names) - len(sec_names)
@@ -430,6 +444,12 @@ else:
 '
 }
 
+valid_version() {
+  python3 -c 'import re, sys
+sys.exit(0 if re.fullmatch(r"[0-9]+(\.[0-9]+)*(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?", sys.argv[1]) else 1)
+' "$1"
+}
+
 semver_requires_major() {
   python3 -c 'import re,sys
 def parse(v):
@@ -445,7 +465,45 @@ a, b = parse(sys.argv[1]), parse(sys.argv[2])
 if a is None or b is None:
     print("true")
 else:
-    print("true" if b[0] != a[0] and b > a else "false")
+    print("true" if b <= a or b[0] != a[0] else "false")
+' "$1" "$2"
+}
+
+semver_not_newer() {
+  python3 -c 'import re,sys
+def parse(v):
+    v = v.strip()
+    if v[:1] == "v":
+        v = v[1:]
+    v = re.split(r"[-+]", v, maxsplit=1)[0]
+    parts = v.split(".")
+    if len(parts) != 3 or any(not p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+a, b = parse(sys.argv[1]), parse(sys.argv[2])
+if a is None or b is None:
+    print("unknown")
+else:
+    print("true" if b <= a else "false")
+' "$1" "$2"
+}
+
+is_patch_update() {
+  python3 -c 'import re,sys
+def parse(v):
+    v = v.strip()
+    if v[:1] == "v":
+        v = v[1:]
+    v = re.split(r"[-+]", v, maxsplit=1)[0]
+    parts = v.split(".")
+    if len(parts) != 3 or any(not p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+a, b = parse(sys.argv[1]), parse(sys.argv[2])
+if a is None or b is None:
+    print("false")
+else:
+    print("true" if b[0] == a[0] and b[1] == a[1] and b[2] > a[2] else "false")
 ' "$1" "$2"
 }
 
@@ -465,11 +523,11 @@ if not new:
     sys.exit(1)
 if old and new == old:
     sys.exit(1)
-pe = parse(expected)
-if pe is not None:
-    pn = parse(new)
-    if pn != pe:
-        sys.exit(1)
+po, pe, pn = parse(old), parse(expected), parse(new)
+if po is not None and (pn is None or pn <= po):
+    sys.exit(1)
+if pe is not None and pn != pe:
+    sys.exit(1)
 sys.exit(0)
 ' "$1" "$2" "$3"
 }
@@ -655,15 +713,15 @@ handle_request() {
     rm -f -- "$CONTROL/request.json" 2>/dev/null || true
     return 0
   fi
-  local last_id=""
-  if [ -f "$STATE/update-last-id" ]; then
-    last_id=$(cat "$STATE/update-last-id" 2>/dev/null || true)
-  fi
-  if [ "$REQ_ID" = "$last_id" ]; then
+  if [ -f "$RUNDIR/last-id" ] && grep -Fxq -- "$REQ_ID" "$RUNDIR/last-id" 2>/dev/null; then
     rm -f -- "$CONTROL/request.json" 2>/dev/null || true
     return 0
   fi
-  printf '%s\n' "$REQ_ID" > "$STATE/update-last-id"
+  {
+    cat "$RUNDIR/last-id" 2>/dev/null || true
+    printf '%s\n' "$REQ_ID"
+  } | grep -E '^[0-9a-f]{32}$' | tail -n 8 > "$RUNDIR/last-id.new"
+  mv -f -- "$RUNDIR/last-id.new" "$RUNDIR/last-id" 2>/dev/null || rm -f -- "$RUNDIR/last-id.new"
   case "$REQ_OP" in
     check) do_check ;;
     apply) do_apply ;;
@@ -690,22 +748,44 @@ const SCRIPT_APPLY_HARNESS: &str = r##"apply_harness_step() {
     APPLY_ERROR="harness version lookup failed"
     return 1
   fi
-  if [ "$latest" = "$current" ]; then
-    add_message "harness already up to date"
-    return 0
+  if [ "$HARNESS_MANAGER" = "manual" ]; then
+    if [ "${REQ_SCOPE:-all}" = "security" ]; then
+      add_message "manual harness update skipped for security-only scope"
+      return 0
+    fi
+  else
+    if [ "$latest" = "$current" ]; then
+      add_message "harness already up to date"
+      return 0
+    fi
+    if ! valid_version "$latest"; then
+      add_message "harness version lookup returned an invalid version; skipping update"
+      return 0
+    fi
+    if [ "$(semver_not_newer "$current" "$latest")" = "true" ]; then
+      add_message "harness update is not newer; skipping update"
+      return 0
+    fi
+    if [ "${REQ_SCOPE:-all}" = "security" ]; then
+      if [ "$(is_patch_update "$current" "$latest")" != "true" ]; then
+        add_message "harness update skipped for security-only scope: patch updates only"
+        return 0
+      fi
+    else
+      needs_major=$(semver_requires_major "$current" "$latest")
+      if [ "$needs_major" = "true" ] && [ "${REQ_ALLOW_MAJOR:-0}" != "1" ]; then
+        add_message "harness update requires major opt-in"
+        return 0
+      fi
+    fi
   fi
-  if [ "$HARNESS_MANAGER" = "manual" ] && [ "$REQ_SCOPE" = "security" ]; then
-    add_message "manual harness update skipped for security-only scope"
-    return 0
-  fi
-  needs_major=$(semver_requires_major "$current" "$latest")
-  if [ "$needs_major" = "true" ] && [ "${REQ_ALLOW_MAJOR:-0}" != "1" ]; then
-    add_message "harness update requires major opt-in"
-    return 0
+  local npm_flags=(--global --force --no-fund --no-audit)
+  if [ "${HARNESS_IGNORE_SCRIPTS:-0}" = "1" ]; then
+    npm_flags+=(--ignore-scripts)
   fi
   case "$HARNESS_MANAGER" in
     npm)
-      if ! npm install --global --force --no-fund --no-audit "${HARNESS_PACKAGE}@${latest}" >/dev/null 2>&1; then
+      if ! npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${latest}" >/dev/null 2>&1; then
         APPLY_ERROR="harness update failed"
         return 1
       fi
@@ -731,7 +811,7 @@ const SCRIPT_APPLY_HARNESS: &str = r##"apply_harness_step() {
   if ! verify_harness_version "$current" "$latest" "$verify"; then
     case "$HARNESS_MANAGER" in
       npm)
-        if [ -n "$current" ] && npm install --global --force --no-fund --no-audit "${HARNESS_PACKAGE}@${current}" >/dev/null 2>&1; then
+        if [ -n "$current" ] && npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${current}" >/dev/null 2>&1; then
           rolled_back=true
         fi
         ;;
@@ -892,7 +972,26 @@ const SCRIPT_DO_CHECK: &str = r##"do_check() {
 
 "##;
 
-const SCRIPT_SYNC_THAW: &str = r##"do_sync() {
+const SCRIPT_SYNC_THAW: &str = r##"stop_watchdog() {
+  local watchdog=""
+  if [ -f "$RUNDIR/watchdog.pid" ]; then
+    watchdog=$(cat "$RUNDIR/watchdog.pid" 2>/dev/null || true)
+    if [ -n "$watchdog" ]; then
+      kill -TERM "$watchdog" 2>/dev/null || true
+      local attempt=0
+      while [ "$attempt" -lt 5 ] && kill -0 "$watchdog" 2>/dev/null; do
+        sleep 0.1
+        attempt=$((attempt + 1))
+      done
+      if kill -0 "$watchdog" 2>/dev/null; then
+        kill -KILL "$watchdog" 2>/dev/null || true
+      fi
+    fi
+    rm -f -- "$RUNDIR/watchdog.pid"
+  fi
+}
+
+do_sync() {
   reset_job_state
   local ok=true error=""
   if ! sync; then
@@ -900,10 +999,10 @@ const SCRIPT_SYNC_THAW: &str = r##"do_sync() {
     error="sync failed"
   fi
   if [ "$ok" = "true" ]; then
-    if fsfreeze --freeze /; then
-      (sleep 60; fsfreeze --thaw /) &
-      echo $! > "$STATE/freeze-watchdog.pid"
-    else
+    ( sleep 60; fsfreeze --thaw / ) 9>&- &
+    echo $! > "$RUNDIR/watchdog.pid"
+    if ! fsfreeze --freeze /; then
+      stop_watchdog
       ok=false
       error="fsfreeze failed"
     fi
@@ -912,26 +1011,26 @@ const SCRIPT_SYNC_THAW: &str = r##"do_sync() {
 }
 
 do_thaw() {
-  reset_job_state
   local ok=true error=""
-  if [ -f "$STATE/freeze-watchdog.pid" ]; then
-    kill "$(cat "$STATE/freeze-watchdog.pid" 2>/dev/null || true)" 2>/dev/null || true
-    rm -f -- "$STATE/freeze-watchdog.pid"
-  fi
+  stop_watchdog
   if ! fsfreeze --thaw /; then
     ok=false
     error="fsfreeze thaw failed"
+  fi
+  if [ "$ok" = "true" ]; then
+    reset_job_state
   fi
   write_result "$REQ_ID" thaw "$ok" "$error" false ""
 }
 
 "##;
 
-const SCRIPT_MAIN: &str = r##"if [ -L "$CONTROL" ] || { [ -e "$CONTROL" ] && [ ! -d "$CONTROL" ]; }; then
+const SCRIPT_MAIN: &str = r##"fsfreeze --thaw / >/dev/null 2>&1 || true
+if [ -L "$CONTROL" ] || { [ -e "$CONTROL" ] && [ ! -d "$CONTROL" ]; }; then
   rm -f -- "$CONTROL" 2>/dev/null || true
 fi
-mkdir -p "$CONTROL" "$STATE"
-chmod 0700 "$STATE" 2>/dev/null || true
+mkdir -p "$CONTROL" "$STATE" "$RUNDIR"
+chmod 0700 "$STATE" "$RUNDIR" 2>/dev/null || true
 reset_job_state
 if ! write_helper; then
   echo "hegn-update: failed to write helper metadata" >&2
@@ -940,7 +1039,7 @@ fi
 if [ "${1:-}" = "--watch" ]; then
   while true; do
     (
-      exec 9>"/var/lib/hegn/update.lock"
+      exec 9>"$RUNDIR/update.lock"
       if flock -n 9; then
         if [ -e "$CONTROL/request.json" ] || [ -L "$CONTROL/request.json" ]; then
           handle_request
@@ -1006,28 +1105,204 @@ mod tests {
         assert!(script.contains(&format!("PLAN_ID='{}'", plan.plan_id())));
         assert!(script.contains("CONTROL=/run/hegn/profile/control"));
         assert!(script.contains("STATE=/var/lib/hegn"));
+        assert!(script.contains("RUNDIR=/run/hegn-update"));
         assert!(script.contains("helper.json"));
         assert!(script.contains("hegn-update:"));
         assert!(script.contains("fsfreeze --freeze /"));
         assert!(script.contains("fsfreeze --thaw /"));
         assert!(script.contains("sleep 60"));
-        assert!(script.contains("freeze-watchdog.pid"));
-        assert!(script.contains("update-last-id"));
+        assert!(script.contains("$RUNDIR/watchdog.pid"));
+        assert!(script.contains("$RUNDIR/last-id"));
+        assert!(script.contains("tail -n 8"));
         assert!(script.contains("flock -n 9"));
-        assert!(script.contains("/var/lib/hegn/update.lock"));
+        assert!(script.contains("$RUNDIR/update.lock"));
+        assert!(script.contains("9>&-"));
+        assert!(!script.contains("freeze-watchdog.pid"));
+        assert!(!script.contains("update-last-id"));
+        assert!(!script.contains("/var/lib/hegn/update.lock"));
+        assert!(!script.contains("shutil"));
+        assert!(script.contains("HARNESS_IGNORE_SCRIPTS=0"));
+        assert!(script.contains("valid_version"));
+        assert!(script.contains("semver_not_newer"));
+        assert!(script.contains("is_patch_update"));
         assert!(script.contains("--only-upgrade"));
         assert!(script.contains("DPkg::Lock::Timeout=300"));
         assert!(script.contains("apt_network_ready"));
         assert!(script.contains("apt_update"));
         assert!(script.contains("apt_install"));
         assert!(script.contains("Acquire::ForceIPv4"));
-        assert!(script.contains("^linux-(image|headers|generic|modules|firmware)"));
+        assert!(script.contains(
+            "^linux-(image|headers|generic|modules|firmware|virtual|kvm|signed|hwe|lowlatency|oem|cloud|intel|raspi)"
+        ));
         assert!(script.contains("^grub"));
         assert!(script.contains("^shim"));
+        assert!(script.contains("^initramfs-tools"));
+        assert!(script.contains("^systemd-boot"));
         assert!(script.contains("-security"));
+        assert!(!script.contains("\"-security\" in line"));
+        assert!(!script.contains("autoremove"));
         assert!(script.contains("rustup update stable"));
         assert!(script.contains("opencode-ai"));
         assert!(!script.contains("request.json\":"));
+    }
+
+    #[test]
+    fn pi_harness_installs_and_rolls_back_with_ignore_scripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Pi, &[])).unwrap();
+        let script = plan.script();
+        assert!(script.contains("HARNESS_IGNORE_SCRIPTS=1"), "{script}");
+        assert!(script.contains("npm_flags+=(--ignore-scripts)"), "{script}");
+        assert!(
+            script.contains(r#"npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${latest}""#),
+            "{script}"
+        );
+        assert!(
+            script.contains(r#"npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${current}""#),
+            "{script}"
+        );
+        assert_bash_syntax("pi", &script);
+    }
+
+    #[test]
+    fn prime_agent_uses_private_installer_and_skips_security_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let plan = UpdatePlan::for_vm(&config, &vm(Harness::PrimeAgent, &[])).unwrap();
+        let script = plan.script();
+        assert!(
+            script.contains("install -d -m 0700 /var/lib/hegn"),
+            "{script}"
+        );
+        assert!(script.contains("/var/lib/hegn/prime-agent.sh"), "{script}");
+        assert!(!script.contains("/tmp/hegn-prime-agent.sh"), "{script}");
+        assert!(
+            script.contains("manual harness update skipped for security-only scope"),
+            "{script}"
+        );
+        assert_bash_syntax("prime-agent", &script);
+    }
+
+    #[test]
+    fn harness_policy_helpers_reject_downgrades_and_invalid_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let script = plan.script();
+        let main_index = script.find("if [ -L \"$CONTROL\" ]").unwrap();
+        let defs_path = dir.path().join("defs.sh");
+        std::fs::write(&defs_path, &script[..main_index]).unwrap();
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                r#"set -eu
+source {}
+valid_version 1.2.3
+valid_version 1.2.3-rc.1+build
+! valid_version '1.2.3;id'
+! valid_version 'not-a-version'
+[ "$(semver_requires_major 1.2.3 1.2.4)" = false ]
+[ "$(semver_requires_major 1.2.3 1.3.0)" = false ]
+[ "$(semver_requires_major 1.2.3 2.0.0)" = true ]
+[ "$(semver_requires_major 2.0.0 1.9.9)" = true ]
+[ "$(semver_requires_major 1.2.3 1.2.3)" = true ]
+[ "$(semver_requires_major unknown 1.2.4)" = true ]
+[ "$(semver_not_newer 1.2.3 1.2.4)" = false ]
+[ "$(semver_not_newer 1.2.3 1.2.3)" = true ]
+[ "$(semver_not_newer 1.2.3 1.2.2)" = true ]
+[ "$(semver_not_newer 1.2.3 1.3.0)" = false ]
+[ "$(is_patch_update 1.2.3 1.2.4)" = true ]
+[ "$(is_patch_update 1.2.3 1.3.0)" = false ]
+[ "$(is_patch_update 1.2.3 2.0.0)" = false ]
+[ "$(is_patch_update 1.2.3 1.2.3)" = false ]
+[ "$(is_patch_update nope 1.2.4)" = false ]
+verify_harness_version 1.2.3 1.2.4 1.2.4
+! verify_harness_version 1.2.3 1.2.4 1.2.3
+! verify_harness_version 1.2.3 1.2.4 1.2.2
+! verify_harness_version 1.2.3 1.2.4 1.3.0
+echo policy-ok
+"#,
+                defs_path.display()
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("policy-ok"));
+    }
+
+    #[test]
+    fn replay_ring_blocks_recent_ids_and_evicts_old_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let script = plan.script();
+        let control_dir = dir.path().join("bundle/control");
+        let state_dir = dir.path().join("state");
+        let run_dir = dir.path().join("run");
+        let script = script
+            .replace(
+                "CONTROL=/run/hegn/profile/control",
+                &format!("CONTROL={}", control_dir.display()),
+            )
+            .replace(
+                "STATE=/var/lib/hegn",
+                &format!("STATE={}", state_dir.display()),
+            )
+            .replace(
+                "RUNDIR=/run/hegn-update",
+                &format!("RUNDIR={}", run_dir.display()),
+            );
+        let main_index = script.find("if [ -L \"$CONTROL\" ]").unwrap();
+        let defs_path = dir.path().join("defs.sh");
+        std::fs::write(&defs_path, &script[..main_index]).unwrap();
+        let output = std::process::Command::new("bash")
+            .arg("-c")
+            .arg(format!(
+                r#"set -eu
+source {}
+mkdir -p "$CONTROL" "$STATE" "$RUNDIR"
+OUT="$STATE/seen"
+: > "$OUT"
+do_check() {{ printf '%s\n' "$REQ_ID" >> "$OUT"; }}
+write_result() {{ :; }}
+run_id() {{
+  printf '{{"version":1,"id":"%s","op":"check","selection":[],"package_scope":"all","allow_major":false}}' "$1" > "$CONTROL/request.json"
+  handle_request
+}}
+id() {{ printf '%032d' "$1"; }}
+run_id "$(id 1)"
+run_id "$(id 2)"
+run_id "$(id 1)"
+for n in 3 4 5 6 7 8 9; do run_id "$(id "$n")"; done
+run_id "$(id 1)"
+[ "$(wc -l < "$OUT")" -eq 10 ]
+[ "$(wc -l < "$RUNDIR/last-id")" -eq 8 ]
+[ -f "$RUNDIR/last-id" ]
+echo ring-ok
+"#,
+                defs_path.display()
+            ))
+            .env("CONTROL", &control_dir)
+            .env("STATE", &state_dir)
+            .env("RUNDIR", &run_dir)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("ring-ok"));
+        let seen = std::fs::read_to_string(dir.path().join("state/seen")).unwrap();
+        let ids: Vec<&str> = seen.lines().collect();
+        assert_eq!(ids.len(), 10, "{seen}");
+        assert_eq!(ids[0], "00000000000000000000000000000001");
+        assert_eq!(ids[9], ids[0], "id 1 must be accepted again after eviction");
     }
 
     #[test]
@@ -1103,6 +1378,10 @@ mod tests {
             "STATE=/var/lib/hegn",
             &format!("STATE={}", dir.path().join("state").display()),
         );
+        script = script.replace(
+            "RUNDIR=/run/hegn-update",
+            &format!("RUNDIR={}", dir.path().join("run").display()),
+        );
         // Executing the whole helper would loop forever; source only the
         // definitions up to the main block.
         let main_index = script.find("if [ -L \"$CONTROL\" ]").unwrap();
@@ -1112,11 +1391,12 @@ mod tests {
         let output = std::process::Command::new("bash")
             .arg("-c")
             .arg(format!(
-                "source {} && mkdir -p \"$CONTROL\" \"$STATE\" && write_helper && reset_job_state && printf '%s' '{{\"version\":1,\"id\":\"0123456789abcdef0123456789abcdef\",\"op\":\"thaw\",\"selection\":[\"harness\"],\"package_scope\":\"all\",\"allow_major\":false}}' > \"$CONTROL/request.json\" && read_request",
+                "source {} && mkdir -p \"$CONTROL\" \"$STATE\" \"$RUNDIR\" && write_helper && reset_job_state && printf '%s' '{{\"version\":1,\"id\":\"0123456789abcdef0123456789abcdef\",\"op\":\"thaw\",\"selection\":[\"harness\"],\"package_scope\":\"all\",\"allow_major\":false}}' > \"$CONTROL/request.json\" && read_request",
                 defs_path.display()
             ))
             .env("CONTROL", &control_dir)
             .env("STATE", dir.path().join("state"))
+            .env("RUNDIR", dir.path().join("run"))
             .output()
             .unwrap();
         assert!(
@@ -1142,6 +1422,7 @@ mod tests {
             ))
             .env("CONTROL", &control_dir)
             .env("STATE", dir.path().join("state"))
+            .env("RUNDIR", dir.path().join("run"))
             .output()
             .unwrap();
         assert!(
