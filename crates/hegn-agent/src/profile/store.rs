@@ -331,6 +331,7 @@ impl ProfileStore {
                     .iter()
                     .map(|(name, value)| (name.to_string(), value.to_string()))
                     .collect(),
+                update: preset.update.iter().map(|c| c.to_string()).collect(),
                 ..Profile::default()
             },
             None => Profile::default(),
@@ -386,6 +387,11 @@ fn merge_profile(
     }
     for (name, value) in source.environment {
         target.environment.insert(name, value);
+    }
+    for command in source.update {
+        if !target.update.iter().any(|existing| existing == &command) {
+            target.update.push(command);
+        }
     }
 
     let mut file_targets: HashSet<String> = target
@@ -823,6 +829,48 @@ mod tests {
             !ignored.iter().any(|w| w.contains("notes.txt")),
             "non-toml files are not configs: {ignored:?}"
         );
+    }
+
+    #[test]
+    fn presets_contribute_update_commands_and_user_overrides_append_deduped() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let store = ProfileStore::new(&config);
+        let rust = store.resolve(&config_vm(&["rust"])).unwrap();
+        assert_eq!(
+            rust.profile.update,
+            vec![
+                "RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo rustup update stable"
+                    .to_string()
+            ]
+        );
+
+        fs::create_dir_all(store.configs_dir()).unwrap();
+        fs::write(
+            store.config_path("rust"),
+            b"version = 1\nupdate = [\"rustup update stable\", \"cargo install-update -a\"]\n",
+        )
+        .unwrap();
+        let resolved = store.resolve(&config_vm(&["rust"])).unwrap();
+        assert_eq!(
+            resolved.profile.update.last().map(String::as_str),
+            Some("cargo install-update -a")
+        );
+        assert_eq!(
+            resolved
+                .profile
+                .update
+                .iter()
+                .filter(|c| c.as_str() == "rustup update stable")
+                .count(),
+            1,
+            "duplicate commands are merged once"
+        );
+
+        let python = store.resolve(&config_vm(&["python"])).unwrap();
+        assert_eq!(python.profile.update, vec!["uv self update".to_string()]);
+        let node = store.resolve(&config_vm(&["node"])).unwrap();
+        assert!(node.profile.update.is_empty());
     }
 
     #[test]

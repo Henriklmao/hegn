@@ -51,3 +51,5 @@ const MANIFEST: &str = "manifest";
 const ENV_FILE: &str = "env.sh";
 const MAX_ENV_VALUE: usize = 8192;
 const MAX_TARGET_LEN: usize = 512;
+pub(crate) const MAX_UPDATE_COMMAND_LEN: usize = 1024;
+pub(crate) const MAX_UPDATE_COMMANDS: usize = 64;
