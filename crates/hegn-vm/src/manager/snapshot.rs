@@ -276,28 +276,30 @@ fn member_from_manifest(member: &MembershipMember) -> SnapshotMember {
 }
 
 /// Boot inputs of the plan that would be booted right now.
+///
+/// Fails closed when the persisted update epoch cannot be read: treating a
+/// corrupt or unreadable `updates.json` as epoch zero could match a pre-update
+/// snapshot and restore old RAM state over a modified rootfs.
 pub(super) fn current_boot(
     config: &Config,
     vm: &VmConfig,
     plan: &BootPlan,
     profile_share: bool,
-) -> SnapshotBoot {
-    let seed_generation = super::seed_generation::read(config, vm).unwrap_or(0);
-    let update_epoch = update_epoch(config, vm);
-    boot_inputs(
+) -> Result<SnapshotBoot> {
+    let seed_generation = super::seed_generation::read(config, vm)?;
+    let update_epoch = update_epoch(config, vm)?;
+    Ok(boot_inputs(
         config,
         vm,
         plan.primary.clone(),
         profile_share,
         seed_generation,
         update_epoch,
-    )
+    ))
 }
 
-fn update_epoch(config: &Config, vm: &VmConfig) -> u64 {
-    super::update_state::load(config, vm)
-        .map(|state| state.update_epoch)
-        .unwrap_or(0)
+fn update_epoch(config: &Config, vm: &VmConfig) -> Result<u64> {
+    Ok(super::update_state::load(config, vm)?.update_epoch)
 }
 
 fn boot_inputs(
@@ -659,6 +661,13 @@ impl VmManager {
     ) -> Result<SnapshotMeta> {
         let paths = self.paths();
         ensure_socket(&paths.api_socket)?;
+        // Take a shared update-lock for the whole snapshot. `update_apply`
+        // holds the exclusive lock while it stops/starts the VM; with
+        // LOCK_NB this fails immediately instead of deadlocking against the
+        // lifecycle lock.
+        let Some(_update_guard) = super::update_lock::acquire_shared(&paths)? else {
+            bail!("cannot create a snapshot while an update is in progress");
+        };
         let name = hegn_session::snapshot::sanitize_name(name)?;
         let store = SnapshotStore::new(&self.config.snapshots_dir);
         let prepared = store.prepare_staged_for_vm(&self.vm.name, &name)?;
@@ -771,7 +780,7 @@ impl VmManager {
             primary,
             profile_share,
             seed_generation,
-            update_epoch(&self.config, &self.vm),
+            update_epoch(&self.config, &self.vm)?,
         );
         let fingerprint = compute_fingerprint(&membership, &boot);
         let project = boot
@@ -813,7 +822,8 @@ impl VmManager {
         for warning in &profile_plan.warnings {
             append_event_log(&paths.event_log, &format!("profile: {warning}"));
         }
-        let current = current_boot(&self.config, &self.vm, &plan, profile_plan.share.is_some());
+        let current = current_boot(&self.config, &self.vm, &plan, profile_plan.share.is_some())
+            .context("cannot verify the update epoch for this VM; refusing to restore")?;
         let members = current_membership(&plan);
         ensure_restorable_fingerprint(self, snapshot, &current, &members)?;
         restore_snapshot_locked(self, snapshot, &profile_plan).await
@@ -1403,7 +1413,7 @@ mod tests {
     fn matching_snapshot(manager: &VmManager, dir: &Path) -> SnapshotMeta {
         let plan = plan_for(manager);
         let members = current_membership(&plan);
-        let boot = current_boot(manager.config(), manager.vm(), &plan, true);
+        let boot = current_boot(manager.config(), manager.vm(), &plan, true).unwrap();
         SnapshotMeta {
             name: "demo".into(),
             created_at: Utc::now(),
@@ -1903,7 +1913,7 @@ mod tests {
         let manager = manager(config_with_assets(dir.path()), dir.path());
         let plan = plan_for(&manager);
         let members = current_membership(&plan);
-        let current = current_boot(manager.config(), manager.vm(), &plan, true);
+        let current = current_boot(manager.config(), manager.vm(), &plan, true).unwrap();
 
         let mut old = matching_snapshot(&manager, &dir.path().join("snap"));
         old.name = "autosave-old".into();
@@ -1937,7 +1947,7 @@ mod tests {
         let manager = manager(config_with_assets(dir.path()), dir.path());
         let plan = plan_for(&manager);
         let members = current_membership(&plan);
-        let current = current_boot(manager.config(), manager.vm(), &plan, true);
+        let current = current_boot(manager.config(), manager.vm(), &plan, true).unwrap();
 
         let mut matching = matching_snapshot(&manager, &dir.path().join("snap"));
         matching.name = "autosave-good".into();
@@ -1954,7 +1964,7 @@ mod tests {
         let manager = manager(config_with_assets(dir.path()), dir.path());
         let plan = plan_for(&manager);
         let members = current_membership(&plan);
-        let current = current_boot(manager.config(), manager.vm(), &plan, true);
+        let current = current_boot(manager.config(), manager.vm(), &plan, true).unwrap();
 
         let mut legacy = snapshot(&dir.path().join("snap"), "demo");
         legacy.name = "autosave-legacy".into();
@@ -1976,7 +1986,7 @@ mod tests {
         let manager = manager(config_with_assets(dir.path()), dir.path());
         let plan = plan_for(&manager);
         let members = current_membership(&plan);
-        let current = current_boot(manager.config(), manager.vm(), &plan, true);
+        let current = current_boot(manager.config(), manager.vm(), &plan, true).unwrap();
 
         let mut old = matching_snapshot(&manager, &dir.path().join("snap"));
         old.name = "autosave-v2".into();
@@ -2086,7 +2096,7 @@ mod tests {
         crate::manager::update_state::save(manager.config(), manager.vm(), &state).unwrap();
 
         let plan = plan_for(&manager);
-        let boot = current_boot(manager.config(), manager.vm(), &plan, true);
+        let boot = current_boot(manager.config(), manager.vm(), &plan, true).unwrap();
         assert_eq!(boot.update_epoch, 4);
 
         let snap_dir = dir.path().join("snap");
@@ -2179,5 +2189,28 @@ mod tests {
         assert_eq!(recorded.guest_path, member.guest_path);
         assert!(recorded.read_only);
         assert_eq!(recorded.kind, ProjectKind::Clone);
+    }
+
+    #[test]
+    fn current_boot_and_capture_fail_closed_on_corrupt_update_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let plan = plan_for(&manager);
+        let state_path = crate::manager::update_state::path(manager.config(), manager.vm());
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        std::fs::write(&state_path, b"{not json").unwrap();
+
+        let err = current_boot(manager.config(), manager.vm(), &plan, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("updates.json"), "{err}");
+
+        let snap_dir = dir.path().join("snap");
+        write_snapshot_files(&snap_dir);
+        let err = manager
+            .capture_metadata("snap", &snap_dir, None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("updates.json"), "{err}");
     }
 }

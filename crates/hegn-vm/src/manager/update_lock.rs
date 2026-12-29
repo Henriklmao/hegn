@@ -52,6 +52,35 @@ pub(crate) fn try_acquire(paths: &VmPaths) -> Result<Option<UpdateLockGuard>> {
     Err(error).with_context(|| format!("failed to lock {}", paths.update_lock.display()))
 }
 
+/// Take a shared update-lock without waiting.
+///
+/// Returns `None` while an exclusive update operation holds the lock. Multiple
+/// shared guards (snapshots, autosave, idle suspend) may coexist; holding one
+/// blocks new exclusive updates for its lifetime.
+pub(crate) fn acquire_shared(paths: &VmPaths) -> Result<Option<UpdateLockGuard>> {
+    paths.ensure()?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&paths.update_lock)
+        .with_context(|| format!("failed to open {}", paths.update_lock.display()))?;
+    // SAFETY: `file` is a valid, open file descriptor.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if locked == 0 {
+        return Ok(Some(UpdateLockGuard { _file: file }));
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::EWOULDBLOCK)
+    {
+        return Ok(None);
+    }
+    Err(error).with_context(|| format!("failed to lock {}", paths.update_lock.display()))
+}
+
 /// Whether an update operation currently holds `run/update.lock`.
 ///
 /// A missing or unopenable lock file is reported as not in progress so idle
@@ -65,8 +94,10 @@ pub(crate) fn in_progress(paths: &VmPaths) -> bool {
     else {
         return false;
     };
+    // A shared non-blocking probe conflicts only with an exclusive update,
+    // never with another probe or a shared snapshot guard.
     // SAFETY: `file` is a valid, open file descriptor.
-    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
     if locked == 0 {
         // Releasing the probe lock immediately keeps `in_progress` read-only
         // in effect: it never marks an update as running.
@@ -123,6 +154,28 @@ mod tests {
         assert!(in_progress(&paths));
         drop(guard);
         assert!(!in_progress(&paths));
+    }
+
+    #[test]
+    fn shared_locks_coexist_and_block_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vm_paths(dir.path());
+        let first = acquire_shared(&paths).unwrap().expect("shared lock");
+        let second = acquire_shared(&paths).unwrap().expect("second shared lock");
+        assert!(!in_progress(&paths));
+        assert!(try_acquire(&paths).unwrap().is_none());
+        let err = acquire(&paths).unwrap_err().to_string();
+        assert!(err.contains("already in progress"), "{err}");
+        drop(first);
+        assert!(try_acquire(&paths).unwrap().is_none());
+        drop(second);
+        let exclusive = try_acquire(&paths).unwrap().expect("update lock");
+        assert!(in_progress(&paths));
+        assert!(acquire_shared(&paths).unwrap().is_none());
+        drop(exclusive);
+        let shared = acquire_shared(&paths).unwrap().expect("shared lock");
+        assert!(!in_progress(&paths));
+        drop(shared);
     }
 
     #[test]
