@@ -1422,12 +1422,14 @@ name = "hegn-images"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "hegn-config",
  "hegn-shared",
  "hex",
  "libc",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
  "tempfile",
 ]
