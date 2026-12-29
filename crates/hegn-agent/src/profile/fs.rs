@@ -18,13 +18,13 @@ use anyhow::{Context, Result, bail};
 /// name could otherwise race a symlink replacement between `symlink_metadata`
 /// and `create_dir_all`/`File::create`. Every operation below is relative to a
 /// held descriptor and uses `O_NOFOLLOW`.
-pub(super) struct DirFd {
+pub(crate) struct DirFd {
     fd: OwnedFd,
     path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EntryKind {
+pub(crate) enum EntryKind {
     File,
     Dir,
     Symlink,
@@ -48,7 +48,7 @@ impl DirFd {
     }
 
     /// Open a guest-controlled root without following a replacement symlink.
-    pub(super) fn open_source_root(path: &Path) -> Result<Self> {
+    pub(crate) fn open_source_root(path: &Path) -> Result<Self> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -72,7 +72,7 @@ impl DirFd {
         Ok(names)
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
@@ -88,7 +88,7 @@ impl DirFd {
         self.open_dir_at(name)
     }
 
-    pub(super) fn open_dir_at(&self, name: &OsStr) -> Result<Self> {
+    pub(crate) fn open_dir_at(&self, name: &OsStr) -> Result<Self> {
         let c_name = c_name(name)?;
         let fd = unsafe {
             libc::openat(
@@ -107,7 +107,7 @@ impl DirFd {
         })
     }
 
-    pub(super) fn kind_at(&self, name: &OsStr) -> Result<Option<EntryKind>> {
+    pub(crate) fn kind_at(&self, name: &OsStr) -> Result<Option<EntryKind>> {
         let c_name = c_name(name)?;
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -134,7 +134,7 @@ impl DirFd {
         Ok(Some(kind))
     }
 
-    pub(super) fn open_file_read_at(&self, name: &OsStr) -> Result<fs::File> {
+    pub(crate) fn open_file_read_at(&self, name: &OsStr) -> Result<fs::File> {
         let c_name = c_name(name)?;
         let fd = unsafe {
             libc::openat(
@@ -150,7 +150,7 @@ impl DirFd {
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
-    pub(super) fn create_file_at(&self, name: &OsStr) -> Result<fs::File> {
+    pub(crate) fn create_file_at(&self, name: &OsStr) -> Result<fs::File> {
         let c_name = c_name(name)?;
         let fd = unsafe {
             libc::openat(
@@ -167,7 +167,7 @@ impl DirFd {
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
-    pub(super) fn rename_at(&self, from: &OsStr, to: &OsStr) -> Result<()> {
+    pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> Result<()> {
         let from = c_name(from)?;
         let to = c_name(to)?;
         let rc = unsafe {
@@ -184,7 +184,7 @@ impl DirFd {
         Ok(())
     }
 
-    pub(super) fn unlink_at(&self, name: &OsStr) -> Result<()> {
+    pub(crate) fn unlink_at(&self, name: &OsStr) -> Result<()> {
         let name = c_name(name)?;
         let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) };
         if rc != 0 {
@@ -204,7 +204,7 @@ impl DirFd {
 
     /// Recursively remove `name` below this directory descriptor without ever
     /// following symlinks.
-    pub(super) fn remove_entry_at(&self, name: &OsStr) -> Result<()> {
+    pub(crate) fn remove_entry_at(&self, name: &OsStr) -> Result<()> {
         match self.kind_at(name)? {
             None => Ok(()),
             Some(EntryKind::Dir) => {
@@ -222,7 +222,7 @@ impl DirFd {
     /// Ensure `name` is a real `0700` directory directly below `self`,
     /// replacing any guest-planted symlink or non-directory without ever
     /// traversing it.
-    pub(super) fn ensure_real_dir_at(&self, name: &OsStr) -> Result<Self> {
+    pub(crate) fn ensure_real_dir_at(&self, name: &OsStr) -> Result<Self> {
         match self.kind_at(name)? {
             Some(EntryKind::Dir) => {}
             Some(_) => self.unlink_at(name)?,
@@ -269,7 +269,7 @@ impl DirFd {
         result
     }
 
-    pub(super) fn sync(&self) -> Result<()> {
+    pub(crate) fn sync(&self) -> Result<()> {
         let rc = unsafe { libc::fsync(self.fd.as_raw_fd()) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error()).context("failed to sync directory");
@@ -278,7 +278,7 @@ impl DirFd {
     }
 }
 
-pub(super) fn temporary_name() -> String {
+pub(crate) fn temporary_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
