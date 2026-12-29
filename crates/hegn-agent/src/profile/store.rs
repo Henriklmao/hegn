@@ -435,6 +435,15 @@ fn is_regular_file(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Deterministic path of the per-VM profile bundle exported to the guest.
+///
+/// This resolves the layout without writing profile files or copying skills;
+/// callers that need the bundle contents use
+/// [`super::sync::prepare_for_start`].
+pub fn bundle_dir(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
+    Ok(ProfileLayout::new(config, vm)?.bundle_dir)
+}
+
 pub(super) struct ProfileLayout {
     root: PathBuf,
     pub(super) bundle_dir: PathBuf,
@@ -879,5 +888,20 @@ mod tests {
             serde_json::from_str(r#"{"version":1,"harness":"opencode","files":[],"skills":[]}"#)
                 .unwrap();
         assert!(state.profiles.is_empty());
+    }
+
+    #[test]
+    fn bundle_dir_is_the_deterministic_profile_bundle_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let vm = VmConfig {
+            name: "demo".into(),
+            ..VmConfig::default()
+        };
+
+        let path = bundle_dir(&config, &vm).unwrap();
+        assert_eq!(path, config.vms_dir.join("demo/profile/bundle"));
+        assert_eq!(path, bundle_dir(&config, &vm).unwrap());
+        assert!(!path.join("manifest").exists());
     }
 }
