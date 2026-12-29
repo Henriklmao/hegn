@@ -286,6 +286,9 @@ impl VmManager {
     /// The guest may present a new host key after the reboot, so the cached
     /// `known_hosts` entry is dropped first. The client keypair is kept: the
     /// guest is re-provisioned with the existing public key on the next start.
+    ///
+    /// Stop and cold start share one lifecycle lock, so an attach cannot slip
+    /// between them and cold-boot the old membership.
     pub fn apply(&self) -> Result<super::session::VmReport> {
         super::seed_generation::bump(&self.config, &self.vm).with_context(|| {
             format!(
@@ -301,12 +304,25 @@ impl VmManager {
                     self.vm.name
                 )
             })?;
-        if self.is_running() {
-            self.stop_with_options(super::StopOptions { snapshot: false })?;
-        }
-        let report = self.start_cold()?;
-        self.wait_for_guest_ssh(&report)?;
-        Ok(report)
+        let result = (|| {
+            let preflight = self.start_preflight()?;
+            let _lock = self.lock_wait(&preflight.paths, super::start::START_LOCK_TIMEOUT)?;
+            if self.is_running() {
+                // A running VM has no use for a stale suspend marker; an
+                // explicit restart must not turn into an auto-resume later.
+                if let Err(err) = super::suspended::clear(&self.config, &self.vm) {
+                    super::util::append_event_log(
+                        &preflight.paths.event_log,
+                        &format!("warning: could not clear the suspended marker: {err:#}"),
+                    );
+                }
+                self.stop_locked(&preflight.paths)?;
+            }
+            self.start_locked(false, preflight)
+        })();
+        let outcome = self.log_start_result(result)?;
+        self.wait_for_guest_ssh(&outcome.report)?;
+        Ok(outcome.report)
     }
 
     /// Wait until cloud-init finished and SSH accepts the new host key.
@@ -470,7 +486,7 @@ impl VmManager {
     /// Boot a VM if needed, then attach its console.
     pub fn ensure_console(&self) -> Result<crate::console::VmConsole> {
         if !self.is_running() {
-            self.start()?;
+            self.start_for_attach()?;
         }
         self.attach_console()
     }
@@ -479,13 +495,14 @@ impl VmManager {
     ///
     /// The external attach path uses this instead of [`Self::ensure_console`]:
     /// it must not fall back to the embedded serial console, and SSH is only
-    /// usable after cloud-init finished and the host key is current.
+    /// usable after cloud-init finished and the host key is current. A start
+    /// that races `vm apply` waits for the lock and reuses the boot it won.
     pub fn ensure_ssh_ready(&self) -> Result<()> {
         if self.is_running() {
             let report = self.status()?;
             return self.wait_for_ssh(&report, false);
         }
-        let outcome = self.start_for_ssh()?;
+        let outcome = self.start_for_attach()?;
         if outcome.resumed {
             return self.wait_for_ssh(&outcome.report, false);
         }
