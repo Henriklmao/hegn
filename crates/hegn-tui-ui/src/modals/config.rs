@@ -64,16 +64,38 @@ pub(crate) fn render_config_form(
     let list = pane.content;
 
     // Page tabs. Every page is a click target; `[`/`]` cycles them and the
-    // leading number selects one directly.
+    // leading number selects one directly. When the terminal is too narrow for
+    // all tabs, drop leading tabs so the active page stays visible.
+    let pages = form.pages();
+    let labels: Vec<String> = pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| format!(" {} {} ", index + 1, page.label()))
+        .collect();
+    let widths: Vec<usize> = labels.iter().map(|label| label.width()).collect();
+    let available = chunks[0].width as usize;
+    let current = pages
+        .iter()
+        .position(|page| *page == form.page())
+        .unwrap_or(0);
+    let mut start = 0usize;
+    while start < current {
+        let needed: usize = widths[start..].iter().sum::<usize>() + pages.len() - 1 - start;
+        if needed <= available {
+            break;
+        }
+        start += 1;
+    }
     let mut config_tabs = Vec::new();
     let mut tab_spans = Vec::new();
     let mut tab_x = chunks[0].x;
-    for (index, page) in form.pages().iter().enumerate() {
-        if index > 0 {
+    for index in start..pages.len() {
+        let page = &pages[index];
+        if index > start {
             tab_spans.push(Span::raw(" "));
             tab_x = tab_x.saturating_add(1);
         }
-        let label = format!(" {} {} ", index + 1, page.label());
+        let label = &labels[index];
         let width = (label.width() as u16).min(chunks[0].width.saturating_sub(tab_x - chunks[0].x));
         if width == 0 {
             break;
@@ -667,6 +689,23 @@ mod tests {
             hits.config_tabs
                 .iter()
                 .any(|hit| hit.page == hegn_tui_app::form::ConfigPage::Updates)
+        );
+    }
+
+    #[test]
+    fn config_modal_keeps_the_active_tab_visible_when_narrow() {
+        let (_dir, mut app) = app();
+        let path = app.config.state_dir.join("config.toml");
+        let mut form = hegn_tui_app::form::ConfigForm::global(app.config.clone(), path);
+        assert!(form.set_page(hegn_tui_app::form::ConfigPage::Updates));
+        app.modal = Some(Modal::Config(form));
+        let (text, hits) = render_sized(&app, 40, 20);
+        assert!(text.contains("4 Updates"), "{text}");
+        assert!(
+            hits.config_tabs
+                .iter()
+                .any(|hit| hit.page == hegn_tui_app::form::ConfigPage::Updates),
+            "the active tab must stay clickable:\n{text}"
         );
     }
 
