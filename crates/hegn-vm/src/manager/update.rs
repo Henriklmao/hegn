@@ -404,18 +404,42 @@ fn record_apply_success(
     state.auto_blocked_fingerprint = None;
 }
 
+fn is_disallowed_progress_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
 fn parse_progress_line(line: &str) -> Option<String> {
     let line = line.trim_end_matches('\r');
     let index = line.find(SERIAL_PROGRESS_PREFIX)?;
     let cleaned: String = line[index..]
         .chars()
-        .filter(|character| !character.is_control())
-        .take(512)
+        .filter(|character| !is_disallowed_progress_char(*character))
+        .take(400)
         .collect();
     let cleaned = cleaned.trim_end().to_string();
     cleaned
         .starts_with(SERIAL_PROGRESS_PREFIX)
         .then_some(cleaned)
+}
+
+fn verify_result_op(result: &UpdateResult, expected: UpdateOp) -> Result<()> {
+    if result.op != expected {
+        bail!(
+            "unexpected update result op {} (expected {expected})",
+            result.op
+        );
+    }
+    Ok(())
 }
 
 fn read_new_progress(log: &Path, offset: &mut u64, progress: &mut dyn FnMut(&str)) -> Result<()> {
@@ -495,7 +519,11 @@ fn send_request(
 ) -> Result<Option<UpdateResult>> {
     hegn_agent::update::ensure_control_dir(bundle)?;
     hegn_agent::update::write_request(bundle, request)?;
-    wait_for_result(bundle, &request.id, timeout, serial_log, progress)
+    let result = wait_for_result(bundle, &request.id, timeout, serial_log, progress)?;
+    if let Some(result) = &result {
+        verify_result_op(result, request.op)?;
+    }
+    Ok(result)
 }
 
 fn run_control_op(
@@ -523,6 +551,24 @@ fn run_control_op(
             Err(error)
         }
     }
+}
+
+/// Try to thaw the guest filesystem twice before giving up.
+fn best_effort_thaw(
+    bundle: &Path,
+    serial_log: Option<&Path>,
+    progress: &mut dyn FnMut(&str),
+) -> Result<()> {
+    let mut last_error = None;
+    for _ in 0..2 {
+        match run_control_op(bundle, UpdateOp::Thaw, SYNC_TIMEOUT, serial_log, progress) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let _ = hegn_agent::update::clear(bundle);
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!("thaw failed")))
+        .context("failed to thaw the guest filesystem")
 }
 
 impl VmManager {
@@ -737,54 +783,60 @@ impl VmManager {
 
         if effective.backup == BackupMode::Reflink {
             hegn_agent::update::ensure_control_dir(&bundle)?;
-            run_control_op(
+            if let Err(sync_error) = run_control_op(
                 &bundle,
                 UpdateOp::Sync,
                 SYNC_TIMEOUT,
                 serial_log.as_deref(),
                 progress,
-            )
-            .context("failed to freeze the guest filesystem before backup")?;
+            ) {
+                let mut ignore = |_: &str| {};
+                let thaw_error =
+                    best_effort_thaw(&bundle, serial_log.as_deref(), &mut ignore).err();
+                let _ = hegn_agent::update::clear(&bundle);
+                return Err(sync_error).with_context(|| {
+                    let mut message =
+                        "failed to freeze the guest filesystem before backup".to_string();
+                    if let Some(error) = &thaw_error {
+                        message.push_str(&format!("; best-effort thaw failed: {error:#}"));
+                    }
+                    message
+                });
+            }
 
             let info = match backup::create(&self.config, &self.vm, &rootfs) {
                 Ok(info) => info,
                 Err(error) => {
                     let mut ignore = |_: &str| {};
-                    if let Err(thaw_error) = run_control_op(
-                        &bundle,
-                        UpdateOp::Thaw,
-                        SYNC_TIMEOUT,
-                        serial_log.as_deref(),
-                        &mut ignore,
-                    ) {
-                        let _ = thaw_error;
-                    }
+                    let thaw_error =
+                        best_effort_thaw(&bundle, serial_log.as_deref(), &mut ignore).err();
                     let _ = hegn_agent::update::clear(&bundle);
                     return Err(error).with_context(|| {
-                        format!(
+                        let mut message = format!(
                             "pre-update backup failed for VM '{}'; set [updates] backup = \"none\" \
                              to apply without a backup",
                             self.vm.name
-                        )
+                        );
+                        if let Some(error) = &thaw_error {
+                            message.push_str(&format!(
+                                "; the guest filesystem may still be frozen, thaw failed: {error:#}"
+                            ));
+                        }
+                        message
                     });
                 }
             };
 
-            if let Err(error) = run_control_op(
-                &bundle,
-                UpdateOp::Thaw,
-                SYNC_TIMEOUT,
-                serial_log.as_deref(),
-                progress,
-            ) {
+            if let Err(error) = best_effort_thaw(&bundle, serial_log.as_deref(), progress) {
                 let _ = hegn_agent::update::clear(&bundle);
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to thaw the guest filesystem after creating backup {}; the guest \
-                         may still be frozen",
-                        info.path.display()
-                    )
-                });
+                let message = format!(
+                    "failed to thaw the guest filesystem after creating backup {}; the guest \
+                     may still be frozen: {error:#}",
+                    info.path.display()
+                );
+                state.reason = Some(message.clone());
+                update_state::save(&self.config, &self.vm, &state)?;
+                return Err(error).with_context(|| message);
             }
             backup_path = Some(info.path);
         }
@@ -807,7 +859,14 @@ impl VmManager {
             Ok(Some(result)) => (Some(result), None),
             Ok(None) => {
                 let _ = hegn_agent::update::clear(&bundle);
-                (None, Some("update apply timed out".to_string()))
+                let mut ignore = |_: &str| {};
+                let thaw_error =
+                    best_effort_thaw(&bundle, serial_log.as_deref(), &mut ignore).err();
+                let mut reason = "update apply timed out".to_string();
+                if let Some(error) = thaw_error {
+                    reason.push_str(&format!("; best-effort thaw failed: {error:#}"));
+                }
+                (None, Some(reason))
             }
             Err(error) => {
                 let _ = hegn_agent::update::clear(&bundle);
@@ -1034,27 +1093,34 @@ impl VmManager {
 
         let mut state = update_state::load(&self.config, &self.vm)?;
         persist_epoch_bump(&self.config, &self.vm, &mut state)?;
-        let mut ok = match backup::restore(&self.config, &self.vm, &backup_path, &rootfs) {
-            Ok(()) => true,
-            Err(error) => {
-                messages.push(format!(
-                    "failed to restore backup {}: {error:#}",
-                    backup_path.display()
-                ));
-                false
-            }
-        };
+        let restore = backup::restore(&self.config, &self.vm, &backup_path, &rootfs);
+        let rolled_back = restore.is_ok();
+        match &restore {
+            Ok(()) => messages.push(format!("restored backup {}", backup_path.display())),
+            Err(error) => messages.push(format!(
+                "failed to restore backup {}: {error:#}",
+                backup_path.display()
+            )),
+        }
 
         state.last_apply = Some(LastApply {
             at: Utc::now(),
             selection: Vec::new(),
-            result: StoredApplyOutcome::RolledBack,
+            result: if rolled_back {
+                StoredApplyOutcome::RolledBack
+            } else {
+                StoredApplyOutcome::Failed
+            },
             backup: backup_string(Some(&backup_path)),
         });
         state.auto_blocked_fingerprint = state.fingerprint.clone();
-        state.reason = None;
+        state.reason = match &restore {
+            Ok(()) => None,
+            Err(error) => Some(format!("rollback restore failed: {error:#}")),
+        };
         update_state::save(&self.config, &self.vm, &state)?;
 
+        let mut ok = rolled_back;
         if was_running {
             match self.start() {
                 Ok(_) => messages.push(format!(
@@ -1077,7 +1143,7 @@ impl VmManager {
             last_apply: state.last_apply.clone(),
             backup: Some(backup_path),
             messages,
-            rolled_back: true,
+            rolled_back,
             ok,
             state,
         })
@@ -1742,6 +1808,31 @@ mod tests {
         let parsed = parse_progress_line(line).unwrap();
         assert_eq!(parsed, "hegn-update: {\"stage\":\"check\"}");
         assert!(!parsed.chars().any(char::is_control));
+
+        let hostile = "hegn-update: a\u{202e}b\u{2028}c\u{2029}d\u{009b}e\u{2066}f\u{2069}g";
+        assert_eq!(
+            parse_progress_line(hostile),
+            Some("hegn-update: abcdefg".to_string())
+        );
+        let long = format!("hegn-update: {}", "x".repeat(1000));
+        let parsed = parse_progress_line(&long).unwrap();
+        assert_eq!(parsed.chars().count(), 400);
+    }
+
+    #[test]
+    fn result_op_must_match_the_requested_operation() {
+        let result = UpdateResult {
+            id: "0123456789abcdef0123456789abcdef".into(),
+            op: UpdateOp::Apply,
+            ok: true,
+            ..UpdateResult::default()
+        };
+        assert!(verify_result_op(&result, UpdateOp::Apply).is_ok());
+        let err = verify_result_op(&result, UpdateOp::Check)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unexpected update result op"), "{err}");
+        assert!(err.contains("apply"), "{err}");
     }
 
     #[test]
@@ -1904,6 +1995,58 @@ mod tests {
         );
         assert_eq!(fs::read(&rootfs).unwrap(), b"before-update");
         assert!(backup.path.exists(), "rollback must not delete backups");
+    }
+
+    #[test]
+    fn failed_manual_rollback_is_recorded_as_failed_not_rolled_back() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let manager = manager(config_with_assets(dir.path()), dir.path());
+        let rootfs = manager.vm().rootfs_path(manager.config());
+        fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        fs::write(&rootfs, b"modified-rootfs").unwrap();
+
+        let backup = match backup::create(manager.config(), manager.vm(), &rootfs) {
+            Ok(backup) => backup,
+            Err(error) => {
+                assert!(format!("{error:#}").contains("reflink"));
+                return;
+            }
+        };
+        // Make the backup unreadable so restore fails after the epoch bump.
+        fs::set_permissions(&backup.path, fs::Permissions::from_mode(0o000)).unwrap();
+        let state = UpdateState {
+            fingerprint: Some("sha256:blocked".into()),
+            ..UpdateState::default()
+        };
+        update_state::save(manager.config(), manager.vm(), &state).unwrap();
+
+        let outcome = manager.update_rollback().unwrap();
+        assert!(!outcome.ok);
+        assert!(!outcome.rolled_back);
+        let last = outcome.state.last_apply.as_ref().unwrap();
+        assert_eq!(last.result, StoredApplyOutcome::Failed);
+        assert!(
+            outcome
+                .state
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("rollback restore failed")),
+            "{:?}",
+            outcome.state.reason
+        );
+        assert_eq!(
+            outcome.state.auto_blocked_fingerprint.as_deref(),
+            Some("sha256:blocked")
+        );
+        assert_eq!(outcome.state.update_epoch, 1);
+        assert_eq!(fs::read(&rootfs).unwrap(), b"modified-rootfs");
+        let stored = update_state::load(manager.config(), manager.vm()).unwrap();
+        assert_eq!(
+            stored.last_apply.unwrap().result,
+            StoredApplyOutcome::Failed
+        );
     }
 
     #[test]
