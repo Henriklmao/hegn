@@ -1,19 +1,24 @@
 //! `hegn update` handlers: local status, online checks, apply and rollback,
 //! plus the stderr-only attach hint printed when guest updates are pending.
 
+use std::io::{IsTerminal, Write};
+
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use hegn_agent::update::{ApplyOutcome as StoredApplyOutcome, CheckSource, UpdateState};
+use hegn_agent::update::{
+    ApplyOutcome as StoredApplyOutcome, CheckSource, PackageScope, UpdateCategory, UpdateState,
+};
 use hegn_config::Config;
 use hegn_config::updates::EffectiveUpdates;
-use hegn_config::vm::VmStore;
+use hegn_config::vm::{VmConfig, VmStore};
 use hegn_diagnostics::host_tools::{self, HostToolStatus, HostToolsReport};
 use hegn_images::BaseImageFreshness;
-use hegn_vm::manager::VmManager;
-use hegn_vm::manager::update::{UpdateCheckOutcome, UpdateStatus};
+use hegn_vm::manager::update::{ApplyOptions, ApplyOutcome, UpdateCheckOutcome, UpdateStatus};
+use hegn_vm::manager::{VmManager, backup};
+use hegn_vm::registry::VmRegistry;
 
-use crate::args::UpdateCommands;
+use crate::args::{UpdateCategoryArg, UpdateCommands};
 use crate::output::human_size;
 
 /// Dispatch `hegn update` subcommands.
@@ -28,14 +33,17 @@ pub(crate) fn update_command(command: UpdateCommands, config: Config, json: bool
             major,
             dry_run,
             yes,
-        } => {
-            let _ = (vm, category, security_only, major, dry_run, yes);
-            bail!("hegn update apply is not implemented yet")
-        }
-        UpdateCommands::Rollback { vm, yes } => {
-            let _ = (vm, yes);
-            bail!("hegn update rollback is not implemented yet")
-        }
+        } => update_apply_command(
+            vm.as_deref(),
+            &category,
+            security_only,
+            major,
+            dry_run,
+            yes,
+            config,
+            json,
+        ),
+        UpdateCommands::Rollback { vm, yes } => update_rollback_command(&vm, yes, config, json),
     }
 }
 
@@ -411,6 +419,269 @@ fn update_check_command(vm: Option<&str>, config: Config, json: bool) -> Result<
     Ok(if failed { 1 } else { 0 })
 }
 
+fn confirm_update(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    if std::io::stdin().read_line(&mut line)? == 0 {
+        return Ok(false);
+    }
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn selection_from(category: &[UpdateCategoryArg]) -> Vec<UpdateCategory> {
+    if category.is_empty() {
+        UpdateCategory::ALL.to_vec()
+    } else {
+        category.iter().copied().map(UpdateCategory::from).collect()
+    }
+}
+
+fn package_scope_label(scope: PackageScope) -> &'static str {
+    match scope {
+        PackageScope::Security => "security",
+        PackageScope::All => "all",
+    }
+}
+
+fn outcome_json(outcome: &ApplyOutcome) -> Value {
+    json!({
+        "vm": outcome.vm,
+        "dry_run": outcome.dry_run,
+        "planned": outcome.planned,
+        "ok": outcome.ok,
+        "rolled_back": outcome.rolled_back,
+        "backup": outcome.backup,
+        "messages": outcome.messages,
+        "last_apply": outcome.last_apply,
+        "state": outcome.state,
+    })
+}
+
+fn print_outcome_human(outcome: &ApplyOutcome) {
+    let status = if outcome.dry_run {
+        "dry-run"
+    } else if outcome.ok {
+        "ok"
+    } else if outcome.rolled_back {
+        "rolled back"
+    } else {
+        "failed"
+    };
+    println!("VM '{}' update apply: {status}", outcome.vm);
+    if !outcome.planned.is_empty() {
+        let planned = outcome
+            .planned
+            .iter()
+            .map(|category| category.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("  planned      {planned}");
+    }
+    for message in &outcome.messages {
+        println!("  message      {message}");
+    }
+    if let Some(backup) = &outcome.backup {
+        println!("  backup       {}", backup.display());
+    }
+    if outcome.dry_run {
+        println!(
+            "  result       dry-run (epoch {})",
+            outcome.state.update_epoch
+        );
+    } else if let Some(last) = &outcome.last_apply {
+        println!(
+            "  result       {} (epoch {})",
+            stored_result_label(last.result),
+            outcome.state.update_epoch
+        );
+    } else {
+        println!(
+            "  result       {} (epoch {})",
+            status, outcome.state.update_epoch
+        );
+    }
+    println!("  state");
+    for line in state_lines(&outcome.state) {
+        println!("    {line}");
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_apply_command(
+    vm: Option<&str>,
+    category: &[UpdateCategoryArg],
+    security_only: bool,
+    major: bool,
+    dry_run: bool,
+    yes: bool,
+    config: Config,
+    json: bool,
+) -> Result<i32> {
+    let selection = selection_from(category);
+    let package_scope = if security_only {
+        PackageScope::Security
+    } else {
+        PackageScope::All
+    };
+    let explicit = vm.is_some();
+    let store = VmStore::new(&config);
+    let vms = match vm {
+        Some(name) => vec![
+            store
+                .load(name)
+                .with_context(|| format!("unknown VM '{name}'"))?,
+        ],
+        None => store.list()?,
+    };
+
+    let mut targets: Vec<(VmConfig, VmManager)> = Vec::new();
+    for vm in vms {
+        let manager = VmManager::new(config.clone(), vm.clone())?;
+        if !manager.is_running() {
+            if explicit {
+                bail!("VM '{}' is not running; start it first", vm.name);
+            }
+            eprintln!("hegn: skipping stopped VM '{}'", vm.name);
+            continue;
+        }
+        targets.push((vm, manager));
+    }
+    if targets.is_empty() {
+        if json {
+            println!("[]");
+        } else {
+            println!("No running VMs to update.");
+        }
+        return Ok(0);
+    }
+
+    if !dry_run && !yes && (json || !std::io::stdin().is_terminal()) {
+        bail!("confirmation required; pass --yes to apply updates non-interactively");
+    }
+
+    let mut outcomes = Vec::new();
+    let mut failed = false;
+    for (vm, manager) in targets {
+        let effective = config.updates.resolve(vm.updates.as_ref());
+        if !dry_run && !yes {
+            let categories = selection
+                .iter()
+                .map(|category| category.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let question = format!(
+                "Apply updates to VM '{}'? categories: {}; packages: {}; backup: {} (keep {}); allow major: {}",
+                vm.name,
+                categories,
+                package_scope_label(package_scope),
+                effective.backup.as_str(),
+                effective.backup_keep,
+                if major || effective.allow_major {
+                    "yes"
+                } else {
+                    "no"
+                }
+            );
+            if !confirm_update(&question)? {
+                println!("Cancelled.");
+                return Ok(0);
+            }
+        }
+        let options = ApplyOptions {
+            selection: selection.clone(),
+            package_scope,
+            allow_major: major,
+            dry_run,
+        };
+        let mut progress = |line: &str| {
+            if !json {
+                eprintln!("hegn: {line}");
+            }
+        };
+        match manager.update_apply_with_progress(options, &mut progress) {
+            Ok(outcome) => {
+                if !outcome.ok {
+                    failed = true;
+                }
+                if json {
+                    outcomes.push(outcome_json(&outcome));
+                } else {
+                    print_outcome_human(&outcome);
+                }
+            }
+            Err(error) => {
+                if explicit {
+                    return Err(error);
+                }
+                eprintln!("hegn: update apply failed for VM '{}': {error:#}", vm.name);
+                failed = true;
+            }
+        }
+    }
+
+    if json {
+        if outcomes.len() == 1 {
+            println!("{}", serde_json::to_string_pretty(&outcomes[0])?);
+        } else {
+            println!("{}", serde_json::to_string_pretty(&outcomes)?);
+        }
+    }
+    Ok(if failed { 1 } else { 0 })
+}
+
+fn update_rollback_command(
+    vm_selector: &str,
+    yes: bool,
+    config: Config,
+    json: bool,
+) -> Result<i32> {
+    let registry = VmRegistry::new(config.clone());
+    let vm = registry.resolve(vm_selector)?;
+    let manager = registry.manager(vm.clone())?;
+    let backups = backup::list(&config, &vm)?;
+    let Some(latest) = backups.first() else {
+        bail!("no update backup available for VM '{}'", vm.name);
+    };
+    if !json {
+        println!("Latest backup for VM '{}':", vm.name);
+        println!("  path         {}", latest.path.display());
+        println!("  created      {}", latest.created_at.to_rfc3339());
+        println!("  size         {}", human_size(latest.size_bytes));
+    }
+    if !yes {
+        if json || !std::io::stdin().is_terminal() {
+            bail!(
+                "confirmation required; pass --yes to restore the update backup non-interactively"
+            );
+        }
+        let question = format!(
+            "Restore backup {} over the rootfs of VM '{}'?",
+            latest.path.display(),
+            vm.name
+        );
+        if !confirm_update(&question)? {
+            println!("Cancelled.");
+            return Ok(0);
+        }
+    }
+    let mut progress = |line: &str| {
+        if !json {
+            eprintln!("hegn: {line}");
+        }
+    };
+    let outcome = manager.update_rollback_with_progress(&mut progress)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&outcome_json(&outcome))?);
+    } else {
+        print_outcome_human(&outcome);
+    }
+    Ok(if outcome.ok { 0 } else { 1 })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +772,89 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert_eq!(err, "VM 'demo' is not running; start it first");
+    }
+    #[test]
+    fn apply_on_explicit_stopped_vm_fails_cleanly() {
+        let (_dir, config) = config();
+        VmStore::new(&config)
+            .save(&VmConfig::from_config(
+                &config,
+                "demo",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        let err = update_command(
+            UpdateCommands::Apply {
+                vm: Some("demo".into()),
+                category: vec![],
+                security_only: false,
+                major: false,
+                dry_run: false,
+                yes: false,
+            },
+            config,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "VM 'demo' is not running; start it first");
+    }
+
+    #[test]
+    fn apply_without_vm_skips_stopped_vms() {
+        let (_dir, config) = config();
+        VmStore::new(&config)
+            .save(&VmConfig::from_config(
+                &config,
+                "demo",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        let code = update_command(
+            UpdateCommands::Apply {
+                vm: None,
+                category: vec![UpdateCategoryArg::Packages],
+                security_only: true,
+                major: false,
+                dry_run: true,
+                yes: false,
+            },
+            config,
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn rollback_without_backup_fails_clearly() {
+        let (_dir, config) = config();
+        VmStore::new(&config)
+            .save(&VmConfig::from_config(
+                &config,
+                "demo",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        let err = update_command(
+            UpdateCommands::Rollback {
+                vm: "demo".into(),
+                yes: true,
+            },
+            config,
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(err, "no update backup available for VM 'demo'");
+    }
+
+    #[test]
+    fn selection_defaults_to_all_and_honours_the_given_order() {
+        assert_eq!(selection_from(&[]), UpdateCategory::ALL.to_vec());
+        assert_eq!(
+            selection_from(&[UpdateCategoryArg::Toolchains, UpdateCategoryArg::Harness]),
+            vec![UpdateCategory::Toolchains, UpdateCategory::Harness]
+        );
     }
 }
