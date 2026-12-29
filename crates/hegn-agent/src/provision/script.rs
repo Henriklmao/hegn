@@ -6,6 +6,7 @@
 
 use hegn_shared::text::shell_quote;
 
+use super::helpers::package_helpers;
 use super::presets::ProvisionPlan;
 
 impl ProvisionPlan {
@@ -46,58 +47,7 @@ provision_failed() {{
 }}
 trap provision_failed EXIT
 
-# The cloud image starts with a static guest route. systemd-resolved can still
-# be warming up when the provisioner starts, so wait for DNS and fall back to
-# the guarded public resolvers instead of letting apt burn minutes on retries.
-apt_network_ready() {{
-  attempt=0
-  while [ "$attempt" -lt 12 ]; do
-    if getent ahostsv4 archive.ubuntu.com >/dev/null 2>&1; then
-      return 0
-    fi
-    attempt=$((attempt + 1))
-    sleep 2
-  done
-  if [ -L /etc/resolv.conf ] || ! grep -q '^nameserver 1.1.1.1' /etc/resolv.conf 2>/dev/null; then
-    rm -f /etc/resolv.conf
-    printf 'nameserver 1.1.1.1\nnameserver 9.9.9.9\n' > /etc/resolv.conf
-  fi
-  attempt=0
-  while [ "$attempt" -lt 10 ]; do
-    if getent ahostsv4 archive.ubuntu.com >/dev/null 2>&1; then
-      return 0
-    fi
-    attempt=$((attempt + 1))
-    sleep 2
-  done
-  return 1
-}}
-
-apt_update() {{
-  attempt=0
-  while [ "$attempt" -lt 5 ]; do
-    if apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=300 update; then
-      return 0
-    fi
-    attempt=$((attempt + 1))
-    sleep 5
-  done
-  return 1
-}}
-
-apt_install() {{
-  attempt=0
-  while [ "$attempt" -lt 3 ]; do
-    if apt-get -o Acquire::Retries=5 -o DPkg::Lock::Timeout=300 \
-      install -y --no-install-recommends "$@"; then
-      return 0
-    fi
-    dpkg --configure -a || true
-    attempt=$((attempt + 1))
-    sleep 5
-  done
-  return 1
-}}
+{helpers}
 
 grow_rootfs() {{
   root_source=$(findmnt -n -o SOURCE / 2>/dev/null || true)
@@ -148,7 +98,6 @@ if ! apt_network_ready; then
   echo "hegn: warning: DNS is not ready yet" >&2
 fi
 echo "hegn: installing preset packages"
-echo 'Acquire::ForceIPv4 "true";' >/etc/apt/apt.conf.d/99hegn-ipv4
 progress apt-update
 if ! apt_update; then
   echo "hegn: apt-get update failed" >&2
@@ -163,6 +112,7 @@ progress packages
             package_hash = self.package_hash(),
             profile_hash = self.profile_hash(),
             provision_id = shell_quote(provision_id),
+            helpers = package_helpers(),
         );
         if !self.packages.is_empty() {
             script.push_str("apt_install ");
