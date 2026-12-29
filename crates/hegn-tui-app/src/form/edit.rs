@@ -9,7 +9,9 @@ use super::parse::{
     validate_guest_mount, validate_share_tag_prefix,
 };
 use super::rows::{ConfigField, FieldKind};
-use super::state::{ConfigForm, Draft, EditState, FormOutcome};
+use super::state::{
+    ConfigForm, Draft, EditState, FormOutcome, set_vm_update_hours, vm_update_hours,
+};
 
 impl ConfigForm {
     /// `Enter` while an inline edit is open.
@@ -32,6 +34,10 @@ impl ConfigForm {
                         .collect::<Vec<_>>()
                         .join(", "),
                     Draft::Vm(_) => String::new(),
+                },
+                ConfigField::UpdateInterval => match &self.draft {
+                    Draft::Vm(vm) if vm_update_hours(vm).is_none() => "0".to_string(),
+                    _ => self.value(field),
                 },
                 _ => self.value(field),
             },
@@ -136,6 +142,12 @@ impl ConfigForm {
             (Draft::Global(config), ConfigField::IdleCpu) => {
                 config.idle_cpu_percent = parse_number(text, 1, 99)? as u8;
             }
+            (Draft::Global(config), ConfigField::UpdateInterval) => {
+                config.updates.check_interval_hours = parse_number(text, 1, 720)? as u32;
+            }
+            (Draft::Global(config), ConfigField::UpdateBackupKeep) => {
+                config.updates.backup_keep = parse_number(text, 1, 5)? as u32;
+            }
             (Draft::Global(config), ConfigField::RootDevice) => {
                 if !text.starts_with("/dev/") || text.contains(',') {
                     bail!("root device must look like /dev/vda1 and must not contain a comma");
@@ -170,6 +182,11 @@ impl ConfigForm {
             }
             (Draft::Vm(vm), ConfigField::IdleCpu) => {
                 vm.idle_cpu_percent = parse_number(text, 1, 99)? as u8;
+            }
+            (Draft::Vm(vm), ConfigField::UpdateInterval) => {
+                let hours = parse_number(text, 0, 720)?;
+                let hours = (hours > 0).then_some(hours as u32);
+                set_vm_update_hours(vm, hours);
             }
             (Draft::Vm(vm), ConfigField::ExtraPackages) => {
                 vm.extra_packages = parse_packages(text)?;

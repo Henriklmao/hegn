@@ -41,7 +41,8 @@ mod tests {
             &[
                 ConfigPage::General,
                 ConfigPage::Profiles,
-                ConfigPage::LocalLlm
+                ConfigPage::LocalLlm,
+                ConfigPage::Updates
             ]
         );
         assert_eq!(form.page(), ConfigPage::General);
@@ -74,5 +75,8 @@ mod tests {
         assert_eq!(form.page(), ConfigPage::Profiles);
         form.handle_key(key(crossterm::event::KeyCode::Char('[')));
         assert_eq!(form.page(), ConfigPage::General);
+        form.handle_key(key(crossterm::event::KeyCode::Char('[')));
+        assert_eq!(form.page(), ConfigPage::Updates);
+        assert_eq!(form.selected_field(), Some(ConfigField::UpdateMode));
     }
 }
