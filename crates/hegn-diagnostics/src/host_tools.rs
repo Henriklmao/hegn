@@ -235,15 +235,29 @@ fn tool_version(path: &Path) -> Option<String> {
     })
 }
 
-fn package_owner(manager: PackageManager, path: &Path) -> Option<String> {
+fn package_owner_args(
+    manager: PackageManager,
+    path: &Path,
+) -> (&'static str, Vec<std::ffi::OsString>) {
     let (program, flag) = match manager {
         PackageManager::Pacman => ("pacman", "-Qo"),
         PackageManager::Apt => ("dpkg", "-S"),
         PackageManager::Dnf => ("rpm", "-qf"),
     };
+    (
+        program,
+        vec![
+            std::ffi::OsString::from(flag),
+            std::ffi::OsString::from("--"),
+            path.as_os_str().to_os_string(),
+        ],
+    )
+}
+
+fn package_owner(manager: PackageManager, path: &Path) -> Option<String> {
+    let (program, args) = package_owner_args(manager, path);
     let output = Command::new(program)
-        .arg(flag)
-        .arg(path)
+        .args(&args)
         .env("LC_ALL", "C")
         .output()
         .ok()?;
@@ -617,6 +631,21 @@ mod tests {
         Config {
             state_dir: dir.join("state"),
             ..Config::default()
+        }
+    }
+
+    #[test]
+    fn package_owner_passes_a_double_dash_before_the_path() {
+        let path = Path::new("-weird/path");
+        for manager in [
+            PackageManager::Pacman,
+            PackageManager::Apt,
+            PackageManager::Dnf,
+        ] {
+            let (_, args) = package_owner_args(manager, path);
+            assert_eq!(args.len(), 3);
+            assert_eq!(args[1], std::ffi::OsString::from("--"));
+            assert_eq!(args[2], path.as_os_str());
         }
     }
 
