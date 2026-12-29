@@ -583,8 +583,12 @@ installs them and binds the plan id/script into the seed identity
 (`SEED_VERSION` 17), so changing the plan or updating hegn makes the next cold
 boot / `vm apply` re-provision the helper. `hegn-agent/src/provision/helpers.rs`
 shares DNS/IPv4/apt lock/retry helpers between provisioning and updates. The
-helper keeps state in `/var/lib/hegn/`, guards requests with `flock`, suppresses
-replayed ids, and emits `hegn-update:` JSON progress lines on the serial console.
+helper keeps volatile state (lock, freeze watchdog pid, recent request ids) in
+tmpfs `/run/hegn-update/` and uses `/var/lib/hegn/` only for the installer
+workspace, guards requests with `flock`, suppresses replayed ids, and emits
+`hegn-update:` JSON progress lines on the serial console. `fsfreeze` and the
+watchdog avoid writing to the frozen root filesystem; thawing is the first
+filesystem write after a freeze.
 
 **Control channel.** The profile bundle's `control/` directory
 (`/run/hegn/profile/control`, `0700`) is always created and repaired through

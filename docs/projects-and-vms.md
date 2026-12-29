@@ -94,7 +94,9 @@ Inside the guest:
 
 The profile share is always exported, even for a VM with no profile files or skills, because
 `/run/hegn/profile/control/` is the root-only control channel for guest updates. Inside the guest,
-`/var/lib/hegn/` holds helper state and `/usr/local/sbin/hegn-update` plus
+`/run/hegn-update/` holds the update helper's volatile lock/watchdog/replay
+state (tmpfs, so freeze/thaw never blocks on the frozen root), `/var/lib/hegn/`
+is the helper's installer workspace, and `/usr/local/sbin/hegn-update` plus
 `hegn-update.service` are installed by cloud-init (`SEED_VERSION` 17).
 
 - **Mount management:** Guest mounts live in one marked `/etc/fstab` block rewritten on every boot;

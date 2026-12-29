@@ -115,16 +115,28 @@ host over the profile share:
   results are surfaced as errors, not silently parsed.
 - **Guest text is display-only.** Guest messages and `hegn-update:` serial
   progress lines are length-limited and control-character filtered before
-  display. They are never executed on the host.
+  display. Result strings are sanitized (control, C1 and bidi characters
+  removed, lengths and counts capped) before they reach state files or the
+  terminal. A request/result entry that a guest replaces with a directory is
+  rejected instead of traversed, and recursive cleanup is depth- and
+  entry-bounded. They are never executed on the host.
+- **Strict protocol.** Requests and results reject unknown fields and missing
+  required fields; the expected request id and operation are verified; helper
+  metadata is accepted only with a valid plan id. `security`-scope applies are
+  patch-only for harnesses regardless of `allow_major`.
 - **Backup before changes, fail closed.** With the default `backup = "reflink"`
   the host freezes/syncs the guest briefly, takes a reflink (`FICLONE`) copy of
   the rootfs, then thaws it before applying. If reflink is unavailable (for
   example on ext4), the apply aborts before any change with a message naming
   `backup = "none"` as the explicit opt-out; there is no silent full-copy
   fallback.
-- **Apt scope.** Guest-kernel packages (`linux-image-*`, `linux-headers-*`,
-  `linux-generic*`, `linux-modules-*`, `linux-firmware`, `grub*`, `shim*`) are
-  excluded from apt updates because the kernel comes from the host. No
+- **Apt scope.** Guest-kernel and boot packages (`linux-image-*`,
+  `linux-headers-*`, `linux-generic*`, `linux-modules-*`, `linux-firmware`,
+  `linux-virtual*`, `linux-kvm*`, `linux-signed-*`, `linux-hwe*`,
+  `linux-lowlatency*`, `linux-oem*`, `linux-cloud*`, `grub*`, `shim*`,
+  `initramfs-tools`, `systemd-boot`) are excluded from apt updates because the
+  kernel comes from the host; security classification only matches the
+  parenthesized package origin, never the whole simulation line. No
   `autoremove` is run, so user-installed tools are not removed. Automatic
   security mode upgrades only security packages and non-major harness patches.
 - **Major upgrades are never automatic.** Major harness upgrades require an
