@@ -47,6 +47,9 @@ In the TUI (`hegn`), everything starts from the **Dashboard** or the **VM screen
   boot instead of failing. Re-provisioning on the existing rootfs is idempotent.
 - **Rebuilding rootfs:** Changing `harness` or `extra_packages` does not rewrite an existing rootfs.
   Install tools manually in the guest or run `hegn vm rebuild <vm>` to reset from the base image.
+  Rebuild also deletes `<vm>/backups/`, `<vm>/updates.json` and `<vm>/base-image.json` so the new
+  guest starts with a fresh update and provenance baseline (directories at those state paths are
+  refused, never deleted).
 - **Worktrees inherit VM:** A git worktree always shares its parent's VM and cannot be assigned,
   detached, or set as `primary` on its own.
 
@@ -86,8 +89,13 @@ Inside the guest:
 ```text
 /projects/<primary>   -> host primary project (default working directory for SSH sessions)
 /projects/<other>     -> other assigned projects (canonical-path sorted, stable device order)
-/run/hegn/profile     -> VM's private copied harness profile & skills
+/run/hegn/profile     -> always attached: private profile/skills plus the update control channel
 ```
+
+The profile share is always exported, even for a VM with no profile files or skills, because
+`/run/hegn/profile/control/` is the root-only control channel for guest updates. Inside the guest,
+`/var/lib/hegn/` holds helper state and `/usr/local/sbin/hegn-update` plus
+`hegn-update.service` are installed by cloud-init (`SEED_VERSION` 17).
 
 - **Mount management:** Guest mounts live in one marked `/etc/fstab` block rewritten on every boot;
   detached projects are unmounted. Failed mounts log `hegn:` lines and lower `mounts=<ok>/<total>`
@@ -143,7 +151,8 @@ the same VM.
     primary on the next `apply`.
 - **Deleting a VM (`D` or `hegn vm delete`):**
   - Stops the VM, unassigns ordinary projects in one step, and removes `vm.toml` plus clone/worktree
-    registrations.
+    registrations. Update backups under `<vms_dir>/<vm>/backups/` are always removed, even when the
+    directory is kept for workspaces.
   - In the TUI, the second confirmation asks whether to also delete `<vms_dir>/<vm>/` (private
     rootfs and managed clone workspaces) or keep the files (`--delete-files` on CLI).
 
@@ -153,15 +162,23 @@ the same VM.
 
 ```text
 <vms_dir>/<vm>/vm.toml                  VM profile (0600)
-<vms_dir>/<vm>/run/                     sockets, pids, session and membership
+<vms_dir>/<vm>/run/                     sockets, pids, session, membership and update.lock
 <vms_dir>/<vm>/rootfs.<rootfs_format>   private rootfs created on first start (.qcow2 or .raw)
+<vms_dir>/<vm>/backups/                 pre-update reflink backups (0700 dir, 0600 files)
+<vms_dir>/<vm>/updates.json             persisted update check/apply state and epoch (0600)
+<vms_dir>/<vm>/base-image.json          base image provenance record (0600)
+<vms_dir>/<vm>/profile/bundle/          always-attached profile bundle; control/ is 0700
 <vms_dir>/<vm>/workspaces/<name>/       hegn-managed clone workspaces
 
 <state_dir>/projects.toml               private project registry (0600)
+<state_dir>/host-tools.json             cached read-only host tool report (0600)
 <state_dir>/logs/                       persistent serial logs
 
 <projects_root>/<name> -> <target>      linked project symlink
 ```
 
 `vms_dir` defaults to `~/.local/share/hegn/vms` and `state_dir` defaults to `~/.local/state/hegn`.
-On btrfs/XFS, per-VM rootfs copies use reflinks.
+On btrfs/XFS, per-VM rootfs copies use reflinks. Pre-update backups are named
+`backups/rootfs-<timestamp>-<id>.<qcow2|raw>`, are pruned to the newest `backup_keep` after a
+successful apply, and are removed by `hegn vm rebuild` and `hegn vm delete`. `updates.json` and `base-image.json` are
+validated, symlink-safe reads; symlinked or malformed state is reported rather than followed.
