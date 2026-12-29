@@ -422,6 +422,7 @@ impl App {
             KeyCode::Enter if self.focus == Focus::Snapshots => self.confirm_restore_snapshot(),
             KeyCode::Enter if self.focus == Focus::Tools => self.attach_active_vm_ssh(),
             KeyCode::Char('s') => self.attach_active_vm_ssh(),
+            KeyCode::Char('u') => self.handle_action(ActionId::CheckUpdates),
             KeyCode::Char('S') => self.stop_selected_vm(),
             KeyCode::Char('A') => self.apply_selected_vm(),
             KeyCode::Char('p') => self.set_selected_primary(),
@@ -1059,10 +1060,45 @@ impl App {
             Modal::Security(prompt) => self.handle_security_key(key, prompt),
             Modal::AddProject(form) => self.handle_add_project_key(key, form),
             Modal::CloneReport(modal) => self.handle_clone_report_key(key, modal),
-            Modal::Updates(state) => {
-                self.modal = Some(Modal::Updates(state));
-                Vec::new()
-            }
+            Modal::Updates(mut state) => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    state.move_cursor(-1);
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    state.move_cursor(1);
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Enter | KeyCode::Char(' ') => {
+                    if !state.busy {
+                        let row = state.cursor;
+                        state.toggle(row);
+                    }
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Char('m') => {
+                    if !state.busy {
+                        state.toggle(UpdateModalState::ROW_MAJOR);
+                    }
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+                KeyCode::Char('a') => {
+                    self.modal = Some(Modal::Updates(state));
+                    self.handle_action(ActionId::UpdateModalApply)
+                }
+                KeyCode::Esc | KeyCode::Char('n') => {
+                    self.modal = Some(Modal::Updates(state));
+                    self.handle_action(ActionId::UpdateModalClose)
+                }
+                _ => {
+                    self.modal = Some(Modal::Updates(state));
+                    Vec::new()
+                }
+            },
         }
     }
 
