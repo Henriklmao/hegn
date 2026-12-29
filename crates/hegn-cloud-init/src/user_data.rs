@@ -316,6 +316,7 @@ write_files:
 {update_script}
   - path: /etc/systemd/system/hegn-update.service
     permissions: '0644'
+    owner: root:root
     content: |
 {update_unit}
   - path: /usr/local/sbin/hegn-health
@@ -854,7 +855,7 @@ mod tests {
         );
         assert!(
             data.contains(
-                "  - path: /etc/systemd/system/hegn-update.service\n    permissions: '0644'\n    content: |\n"
+                "  - path: /etc/systemd/system/hegn-update.service\n    permissions: '0644'\n    owner: root:root\n    content: |\n"
             ),
             "{data}"
         );
