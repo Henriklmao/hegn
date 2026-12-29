@@ -42,6 +42,7 @@
 
 mod args;
 pub mod autosave;
+pub mod backup;
 mod cleanup;
 mod core;
 pub mod idle;
@@ -63,6 +64,7 @@ mod update_lock;
 pub mod update_state;
 mod util;
 
+pub use backup::BackupInfo;
 pub use core::VmManager;
 pub use membership::{MEMBERSHIP_FILE, MEMBERSHIP_VERSION, MembershipManifest, MembershipMember};
 pub use paths::VmPaths;
