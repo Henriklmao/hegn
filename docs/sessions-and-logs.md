@@ -45,7 +45,8 @@ the current terminal.
 - **tmux:** hegn runs `tmux new-window` with the project's name, in the project
   directory on the host. The window runs `hegn attach <project>`.
 - **herdr:** hegn runs `herdr tab create --focus` with the project's name, waits
-  until the new tab's shell accepts input, then replaces that shell with
+  until the new tab's shell accepts input, clears the echoed bootstrap lines
+  (including scrollback), then replaces that shell with
   `hegn attach <project>` (`exec`). If the command cannot start, hegn closes the
   new tab; it never leaves a host shell in the project directory. Exiting or
   failing the attach closes the tab too.
