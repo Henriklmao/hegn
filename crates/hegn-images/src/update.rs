@@ -7,7 +7,7 @@
 //! other URL/SHA-256 pair is a user customization that hegn never rewrites.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -18,10 +18,13 @@ use serde::{Deserialize, Serialize};
 
 use hegn_config::pins::PinRecord;
 use hegn_config::{Config, RootfsFormat};
-use hegn_shared::fs::create_private_dir_if_missing;
+use hegn_shared::fs::{create_private_dir_if_missing, read_regular_bounded};
 
 const KERNEL_ASSET: &str = "kernel";
 const ROOTFS_ASSET: &str = "rootfs";
+
+/// Largest existing config file hegn will read before rewriting it.
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Classification of one configured image pin against the compiled-in pins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -357,23 +360,10 @@ pub fn write_plan(plan: &ImageUpdatePlan, config_path: &Path) -> Result<ConfigWr
         Ok(metadata) if !metadata.file_type().is_file() => {
             bail!("config {} is not a regular file", config_path.display());
         }
-        Ok(_) => {
-            let mut file = OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(config_path)
-                .with_context(|| format!("failed to open config {}", config_path.display()))?;
-            let opened = file
-                .metadata()
-                .with_context(|| format!("failed to inspect config {}", config_path.display()))?;
-            if !opened.file_type().is_file() {
-                bail!("config {} is not a regular file", config_path.display());
-            }
-            let mut bytes = Vec::new();
-            file.read_to_end(&mut bytes)
-                .with_context(|| format!("failed to read config {}", config_path.display()))?;
-            Some(bytes)
-        }
+        Ok(_) => Some(
+            read_regular_bounded(config_path, MAX_CONFIG_BYTES)
+                .with_context(|| format!("failed to read config {}", config_path.display()))?,
+        ),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(error)
@@ -399,44 +389,75 @@ pub fn write_plan(plan: &ImageUpdatePlan, config_path: &Path) -> Result<ConfigWr
     let file_name = config_path
         .file_name()
         .with_context(|| format!("config path {} has no file name", config_path.display()))?;
-    let mut temp_name = OsString::from(".");
-    temp_name.push(file_name);
-    temp_name.push(format!(".hegn-update.{}.tmp", std::process::id()));
-    let temporary = parent.join(temp_name);
-
-    let result = (|| -> Result<()> {
-        let mut file = OpenOptions::new()
+    let mut last_collision = None;
+    for _ in 0..8 {
+        let suffix = random_hex8().context("failed to generate a temporary file suffix")?;
+        let mut temp_name = OsString::from(".");
+        temp_name.push(file_name);
+        temp_name.push(format!(".hegn-update.{suffix}.tmp"));
+        let temporary = parent.join(temp_name);
+        let mut file = match OpenOptions::new()
             .create_new(true)
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&temporary)
-            .with_context(|| format!("failed to create {}", temporary.display()))?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))
-            .with_context(|| format!("failed to secure {}", temporary.display()))?;
-        file.write_all(serialized.as_bytes())
-            .with_context(|| format!("failed to write {}", temporary.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to sync {}", temporary.display()))?;
-        fs::rename(&temporary, config_path)
-            .with_context(|| format!("failed to replace {}", config_path.display()))?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        let _ = fs::remove_file(&temporary);
-        return Err(error);
-    }
-    if let Ok(directory) = File::open(parent) {
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_collision = Some(error);
+                continue;
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to create {}", temporary.display()));
+            }
+        };
+        let result = (|| -> Result<()> {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .with_context(|| format!("failed to secure {}", temporary.display()))?;
+            file.write_all(serialized.as_bytes())
+                .with_context(|| format!("failed to write {}", temporary.display()))?;
+            file.sync_all()
+                .with_context(|| format!("failed to sync {}", temporary.display()))?;
+            drop(file);
+            fs::rename(&temporary, config_path)
+                .with_context(|| format!("failed to replace {}", config_path.display()))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = fs::remove_file(&temporary);
+            return Err(error);
+        }
         // Best-effort directory fsync makes the rename durable where supported.
-        let _ = directory.sync_all();
+        if let Ok(directory) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(parent)
+        {
+            let _ = directory.sync_all();
+        }
+        return Ok(ConfigWriteOutcome {
+            path: config_path.to_path_buf(),
+            written: true,
+            backup,
+            config: plan.updated_config.clone(),
+        });
     }
+    let detail = last_collision
+        .map(|error| error.to_string())
+        .unwrap_or_else(|| "too many name collisions".to_string());
+    bail!(
+        "failed to create a unique temporary config file in {}: {detail}",
+        parent.display()
+    )
+}
 
-    Ok(ConfigWriteOutcome {
-        path: config_path.to_path_buf(),
-        written: true,
-        backup,
-        config: plan.updated_config.clone(),
-    })
+fn random_hex8() -> io::Result<String> {
+    let mut bytes = [0u8; 4];
+    let mut file = std::fs::File::open("/dev/urandom")?;
+    file.read_exact(&mut bytes)?;
+    Ok(hex::encode(bytes))
 }
 
 #[cfg(test)]
@@ -868,6 +889,58 @@ mod tests {
             "{error:#}"
         );
         assert!(!dangling_target.exists());
+    }
+
+    #[test]
+    fn write_plan_rejects_an_oversized_config_before_backup_or_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let images_dir = dir.path().join("images");
+        let plan = outdated_plan(&images_dir);
+        let config_path = dir.path().join("hegn/config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, vec![b' '; MAX_CONFIG_BYTES as usize + 1]).unwrap();
+
+        let error = write_plan(&plan, &config_path).unwrap_err();
+        let text = format!("{error:#}");
+        assert!(text.contains("exceeds maximum size"), "{text}");
+        assert_eq!(
+            fs::read_dir(config_path.parent().unwrap()).unwrap().count(),
+            1,
+            "no backup or temp file may be created"
+        );
+    }
+
+    #[test]
+    fn write_plan_uses_random_temp_names_and_ignores_stale_pid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let images_dir = dir.path().join("images");
+        let plan = outdated_plan(&images_dir);
+        let config_path = dir.path().join("hegn/config.toml");
+        fs::create_dir_all(config_path.parent().unwrap()).unwrap();
+        fs::write(&config_path, b"old = true\n").unwrap();
+        let stale = config_path.parent().unwrap().join(format!(
+            ".config.toml.hegn-update.{}.tmp",
+            std::process::id()
+        ));
+        fs::write(&stale, b"stale").unwrap();
+
+        let outcome = write_plan(&plan, &config_path).unwrap();
+        assert!(outcome.written);
+        assert_eq!(fs::read(&stale).unwrap(), b"stale");
+        let stale_name = stale.file_name().unwrap().to_string_lossy().into_owned();
+        let leftovers: Vec<_> = fs::read_dir(config_path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("hegn-update") && *name != stale_name)
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        let first = random_hex8().unwrap();
+        let second = random_hex8().unwrap();
+        assert_eq!(first.len(), 8);
+        assert_eq!(second.len(), 8);
+        assert_ne!(first, second);
     }
 
     #[test]
