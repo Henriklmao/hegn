@@ -752,11 +752,10 @@ mod tests {
 
     #[test]
     fn meta_data_is_a_single_instance_block() {
-        let meta = meta_data("hegn-demo-v16-0123456789ab", "demo");
-        assert_eq!(
-            meta,
-            "instance-id: hegn-demo-v16-0123456789ab\nlocal-hostname: demo\n"
-        );
+        let version = crate::seed::SEED_VERSION;
+        let id = format!("hegn-demo-v{version}-0123456789ab");
+        let meta = meta_data(&id, "demo");
+        assert_eq!(meta, format!("instance-id: {id}\nlocal-hostname: demo\n"));
         assert_eq!(meta.lines().count(), 2);
     }
 
