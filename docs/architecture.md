@@ -259,7 +259,8 @@ Every path can be overridden in `config.toml` or by environment variables
    Landlock; refuse a path already exported by another running VM; refuse a
    non-unique explicit `rootfs_image`.
 4. Take `run/hegn.lock` (`LOCK_EX | LOCK_NB`). A second operation on the same VM
-   fails fast.
+   fails fast; `apply` and attach paths wait for a competing operation and reuse
+   the boot it started instead.
 5. Clean up a stale session: kill only verified children. An unreadable or
    older `session.json` is archived to `run/stale-<timestamp>/`. Processes that
    reference the run directory and are not ours are never killed; the repair
@@ -304,7 +305,9 @@ record cannot be written, the VM is torn down rather than left unmanageable.
 - `hegn open <project>` boots the VM if needed, waits for SSH readiness, then
   attaches. `hegn attach` restores a VM suspended by idle-suspend or
   quit-with-snapshot, but never boots, restarts or repairs an ordinary stopped
-  VM without a `suspended.json` marker.
+  VM without a `suspended.json` marker. An attach that races a lifecycle
+  operation (for example `hegn vm apply`) waits for `run/hegn.lock` and reuses
+  the boot that operation started instead of failing with the lock error.
 - **SSH (default).** Requires a running VM, `guest_ip` and `ssh_user` in
   `session.json`, the `ssh` binary and the per-VM key. The target is
   `<ssh_user>@<guest_ip>:22` with a fixed argv: `-F /dev/null`,
@@ -460,7 +463,10 @@ NTP.
    gate re-provisioning. The package marker covers the package list, config
    slugs, install command bodies and `PROVISION_STATE_VERSION`. The toolchain
    marker covers the toolchain inputs alone, so a package-only change does not
-   re-download rustup, uv or npm.
+   re-download rustup, uv or npm. A changed seed identity (for example after
+   `hegn vm apply`) re-runs the harness installer on the existing rootfs; the
+   npm harness commands pass `--force` so replacing an existing global binary
+   succeeds instead of failing with `EEXIST`.
 7. `hegn skills sync` merges host changes into the VM copy. `hegn skills
    sync-back` copies changed regular files to the host source. It refuses
    symlinks, special files and a live VM (unless `--force`).
@@ -723,7 +729,7 @@ session has a CLI form.
 | One member `virtiofsd` fails during start | Kill all daemons, VMM and relay; keep the serial log |
 | Start fails before guest boot | `run/hegn.log` gets the error; `hegn logs show` shows VMM output |
 | Session record cannot be written | VM and daemons killed; run files and new log removed |
-| Second lifecycle call on the same VM | Fails on `flock` with a retry hint |
+| Second lifecycle call on the same VM | Fails on `flock` with a retry hint; `apply` and attach wait and reuse the boot |
 | Membership changed while running | Attach warns; `hegn vm apply` restarts |
 | Auto-resume fingerprint mismatch | Skip the checkpoint; cold boot; log the reason |
 | Manual restore fingerprint mismatch | Refused; changed fields named; no `--force` |
