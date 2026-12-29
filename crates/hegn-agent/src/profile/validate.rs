@@ -128,8 +128,12 @@ pub(super) fn validate_update_command(command: &str) -> Result<()> {
     if command.contains(['\n', '\r']) {
         bail!("update command must be a single line");
     }
-    if command.chars().any(|ch| ch.is_control() && ch != '\t') {
-        bail!("update command contains control characters");
+    if command.chars().any(|ch| {
+        (ch.is_control() && ch != '\t')
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+            || (ch.is_whitespace() && !matches!(ch, ' ' | '\t'))
+    }) {
+        bail!("update command contains control characters or Unicode line separators");
     }
     Ok(())
 }
@@ -272,6 +276,7 @@ mod tests {
     fn update_commands_accept_single_line_commands() {
         assert!(validate_update_command("rustup update stable").is_ok());
         assert!(validate_update_command("npm install -g sv\t# tab is allowed").is_ok());
+        assert!(validate_update_command("echo normal space").is_ok());
         let longest = "x".repeat(MAX_UPDATE_COMMAND_LEN);
         assert!(validate_update_command(&longest).is_ok());
     }
@@ -288,6 +293,10 @@ mod tests {
             "nul\u{0}byte",
             "bell\u{7}",
             "delete\u{7f}",
+            "line\u{2028}separator",
+            "paragraph\u{2029}separator",
+            "non\u{a0}breaking space",
+            "ideographic\u{3000}space",
         ] {
             assert!(
                 validate_update_command(bad).is_err(),
