@@ -8,7 +8,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use hegn_config::Config;
 
-use super::rows::{ConfigField, row_of};
+use super::rows::{ConfigField, ConfigPage, ConfigRow, row_of};
 use super::state::ConfigForm;
 
 /// A global config whose mutable directories live under `dir`.
@@ -31,5 +31,16 @@ pub(super) fn key(code: KeyCode) -> KeyEvent {
 /// Move the selection to the row of `field`.
 pub(super) fn select(form: &mut ConfigForm, field: ConfigField) {
     let row = row_of(form.kind, field).unwrap();
+    assert!(form.select_row(row));
+}
+
+/// Switch to `page` and move the selection to the row of `field`.
+pub(super) fn select_on_page(form: &mut ConfigForm, page: ConfigPage, field: ConfigField) {
+    assert!(form.set_page(page));
+    let row = form
+        .rows()
+        .iter()
+        .position(|row| matches!(row, ConfigRow::Field(candidate) if *candidate == field))
+        .unwrap_or_else(|| panic!("{field:?} is not listed on {page:?}"));
     assert!(form.select_row(row));
 }
