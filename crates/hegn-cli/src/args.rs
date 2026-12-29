@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 
+use hegn_agent::update::UpdateCategory;
 use hegn_config::Harness;
 use hegn_config::launch::Integration;
 use hegn_session::logs::DEFAULT_KEEP;
@@ -171,6 +172,11 @@ pub enum Commands {
     Images {
         #[command(subcommand)]
         command: ImageCommands,
+    },
+    /// Check for, apply and roll back guest updates.
+    Update {
+        #[command(subcommand)]
+        command: UpdateCommands,
     },
     /// Configure or inspect the host-enforced guest network guard.
     Network {
@@ -685,6 +691,86 @@ pub enum ImageCommands {
     Status,
     /// Hash installed images and compare them with the pinned SHA-256.
     Verify,
+    /// Update configured image pins to the compiled-in pins and download them.
+    Update {
+        /// Show the planned pin changes without writing config.toml.
+        #[arg(long)]
+        check: bool,
+        /// Update config.toml but skip downloading missing images.
+        #[arg(long)]
+        no_download: bool,
+        /// Apply pin updates without the interactive confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// `hegn update` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum UpdateCommands {
+    /// Show the local update state, policy, backups and base image freshness.
+    Status {
+        /// Show only this VM.
+        #[arg(long, value_name = "VM")]
+        vm: Option<String>,
+    },
+    /// Check running VMs online for available guest updates.
+    Check {
+        /// Check only this VM.
+        #[arg(long, value_name = "VM", conflicts_with = "all")]
+        vm: Option<String>,
+        /// Check every running VM (the default without --vm).
+        #[arg(long)]
+        all: bool,
+    },
+    /// Apply pending guest updates to running VMs.
+    Apply {
+        /// Apply to this VM only (default: every running VM).
+        #[arg(long, value_name = "VM")]
+        vm: Option<String>,
+        /// Update categories to include (repeatable, comma-separated).
+        #[arg(long = "category", value_enum, value_delimiter = ',')]
+        category: Vec<UpdateCategoryArg>,
+        /// Upgrade only security packages.
+        #[arg(long)]
+        security_only: bool,
+        /// Allow major-version harness upgrades.
+        #[arg(long)]
+        major: bool,
+        /// Preview the update plan without changing the VM.
+        #[arg(long)]
+        dry_run: bool,
+        /// Apply without the interactive confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Restore the newest pre-update backup of a VM.
+    Rollback {
+        /// VM name, project name or project path.
+        #[arg(value_name = "VM")]
+        vm: String,
+        /// Restore without the interactive confirmation.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+/// CLI mirror of [`hegn_agent::update::UpdateCategory`] for clap value parsing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum UpdateCategoryArg {
+    Harness,
+    Packages,
+    Toolchains,
+}
+
+impl From<UpdateCategoryArg> for UpdateCategory {
+    fn from(value: UpdateCategoryArg) -> Self {
+        match value {
+            UpdateCategoryArg::Harness => Self::Harness,
+            UpdateCategoryArg::Packages => Self::Packages,
+            UpdateCategoryArg::Toolchains => Self::Toolchains,
+        }
+    }
 }
 
 #[derive(Debug, Subcommand)]
@@ -1802,5 +1888,101 @@ mod tests {
         // `status`.
         assert!(Cli::try_parse_from(["hegn", "completions", "install", "--install"]).is_err());
         assert!(Cli::try_parse_from(["hegn", "completions", "status", "--install"]).is_err());
+    }
+
+    #[test]
+    fn parses_update_commands() {
+        let cli =
+            Cli::try_parse_from(["hegn", "update", "check", "--vm", "demo", "--json"]).unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                command: UpdateCommands::Check {
+                    vm: Some(ref vm),
+                    all: false
+                }
+            }) if vm == "demo"
+        ));
+
+        let cli = Cli::try_parse_from(["hegn", "update", "check", "--all"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                command: UpdateCommands::Check {
+                    vm: None,
+                    all: true
+                }
+            })
+        ));
+        assert!(Cli::try_parse_from(["hegn", "update", "check", "--vm", "demo", "--all"]).is_err());
+
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "update",
+            "apply",
+            "--category",
+            "harness,packages",
+            "--security-only",
+            "--major",
+            "--dry-run",
+            "--yes",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Update {
+                command:
+                    UpdateCommands::Apply {
+                        vm,
+                        category,
+                        security_only,
+                        major,
+                        dry_run,
+                        yes,
+                    },
+            }) => {
+                assert!(vm.is_none());
+                let mapped: Vec<UpdateCategory> =
+                    category.into_iter().map(UpdateCategory::from).collect();
+                assert_eq!(
+                    mapped,
+                    vec![UpdateCategory::Harness, UpdateCategory::Packages]
+                );
+                assert!(security_only);
+                assert!(major);
+                assert!(dry_run);
+                assert!(yes);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["hegn", "update", "rollback", "demo", "--yes"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update {
+                command: UpdateCommands::Rollback { vm, yes: true }
+            }) if vm == "demo"
+        ));
+        assert!(Cli::try_parse_from(["hegn", "update", "rollback"]).is_err());
+
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "images",
+            "update",
+            "--check",
+            "--no-download",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Images {
+                command: ImageCommands::Update {
+                    check: true,
+                    no_download: true,
+                    yes: true
+                }
+            })
+        ));
     }
 }

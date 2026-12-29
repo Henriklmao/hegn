@@ -19,6 +19,7 @@ use super::commands::profile::profile_command;
 use super::commands::project::project_command;
 use super::commands::skill::skill_command;
 use super::commands::snapshot::snapshot_command;
+use super::commands::update::update_command;
 use super::commands::vm::vm_command;
 use super::output::{print_projects, project_rows};
 
@@ -128,6 +129,7 @@ fn dispatch(command: Commands, config: Config, json: bool) -> Result<i32> {
         Commands::Profile { command } => profile_command(command, config, json),
         Commands::Skills { command } => skill_command(command, config, json),
         Commands::Images { command } => image_command(command, config, json),
+        Commands::Update { command } => update_command(command, config, json),
         Commands::Network { command } => network_command(command, config, json),
         Commands::Doctor {
             fix,

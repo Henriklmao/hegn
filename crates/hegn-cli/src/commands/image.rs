@@ -64,6 +64,9 @@ pub(crate) fn image_command(command: ImageCommands, config: Config, json: bool) 
             }
             Ok(if failed { 1 } else { 0 })
         }
+        ImageCommands::Update { .. } => {
+            anyhow::bail!("hegn images update is not implemented yet")
+        }
     }
 }
 
