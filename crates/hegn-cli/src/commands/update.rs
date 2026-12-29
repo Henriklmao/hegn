@@ -15,7 +15,7 @@ use hegn_config::vm::{VmConfig, VmStore};
 use hegn_diagnostics::host_tools::{self, HostToolStatus, HostToolsReport};
 use hegn_images::BaseImageFreshness;
 use hegn_vm::manager::update::{ApplyOptions, ApplyOutcome, UpdateCheckOutcome, UpdateStatus};
-use hegn_vm::manager::{VmManager, backup};
+use hegn_vm::manager::{VmManager, backup, update_state};
 use hegn_vm::registry::VmRegistry;
 
 use crate::args::{UpdateCategoryArg, UpdateCommands};
@@ -682,10 +682,55 @@ fn update_rollback_command(
     Ok(if outcome.ok { 0 } else { 1 })
 }
 
+/// Format the one-line stderr hint printed when a VM has pending guest updates.
+pub(crate) fn format_attach_hint(state: &UpdateState, vm: &str) -> Option<String> {
+    let entries = &state.entries;
+    if !entries.guest_updates() {
+        return None;
+    }
+    let total = entries.guest_update_count();
+    let security = entries.security_package_count();
+    let patch = entries.harness_patch_count();
+    let extra_count = total.saturating_sub(security.saturating_add(patch));
+    let extra = if extra_count > 0 {
+        format!(", {extra_count} weitere")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "hegn: {total} Updates verfügbar ({security} Security, {patch} Harness-Patch{extra}) – hegn update apply {vm}"
+    ))
+}
+
+/// Print the update hint on stderr when attaching to a VM with pending updates.
+///
+/// Missing or unreadable per-VM config/state and `mode = "off"` are silent.
+pub(crate) fn attach_update_hint(config: &Config, vm_name: &str, json: bool) {
+    if json || !std::io::stderr().is_terminal() {
+        return;
+    }
+    let Ok(vm) = VmStore::new(config).load(vm_name) else {
+        return;
+    };
+    let policy = config.updates.resolve(vm.updates.as_ref());
+    if policy.mode == hegn_config::UpdateMode::Off {
+        return;
+    }
+    let Ok(state) = update_state::load(config, &vm) else {
+        return;
+    };
+    if let Some(text) = format_attach_hint(&state, &vm.name) {
+        eprintln!("{text}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::config;
+    use hegn_agent::update::{
+        BaseImageStatus, HarnessUpdate, PackageSummary, ToolchainUpdate, UpdateEntries,
+    };
     use hegn_config::Harness;
     use hegn_config::vm::VmConfig;
 
@@ -856,5 +901,107 @@ mod tests {
             selection_from(&[UpdateCategoryArg::Toolchains, UpdateCategoryArg::Harness]),
             vec![UpdateCategory::Toolchains, UpdateCategory::Harness]
         );
+    }
+    fn sample_state() -> UpdateState {
+        UpdateState {
+            entries: UpdateEntries {
+                harness: vec![
+                    HarnessUpdate {
+                        name: "opencode".into(),
+                        current: "1.0.0".into(),
+                        available: "1.0.1".into(),
+                        major: false,
+                        manual_only: false,
+                    },
+                    HarnessUpdate {
+                        name: "claude".into(),
+                        current: "1.0.0".into(),
+                        available: "2.0.0".into(),
+                        major: true,
+                        manual_only: false,
+                    },
+                    HarnessUpdate {
+                        name: "prime-agent".into(),
+                        current: "1".into(),
+                        available: "installer".into(),
+                        major: false,
+                        manual_only: true,
+                    },
+                ],
+                packages: PackageSummary {
+                    security: 2,
+                    regular: 3,
+                    names: vec!["bash".into(), "curl".into()],
+                },
+                toolchains: vec![ToolchainUpdate {
+                    slug: "rust".into(),
+                    available: true,
+                    current: Some("1.80.0".into()),
+                    latest: Some("1.81.0".into()),
+                }],
+                ..UpdateEntries::default()
+            },
+            ..UpdateState::default()
+        }
+    }
+
+    #[test]
+    fn attach_hint_is_none_without_guest_updates() {
+        assert_eq!(format_attach_hint(&UpdateState::default(), "demo"), None);
+        let mut host_only = UpdateState::default();
+        host_only.entries.base_image = hegn_agent::update::BaseImageUpdate {
+            status: BaseImageStatus::Outdated,
+            outdated: true,
+            rebuild_recommended: true,
+            note: None,
+        };
+        host_only
+            .entries
+            .host_tools
+            .push(hegn_agent::update::HostToolUpdate {
+                name: "hegn".into(),
+                installed: Some("1.0.0".into()),
+                available: Some("1.1.0".into()),
+                package: None,
+                manager: None,
+            });
+        assert_eq!(format_attach_hint(&host_only, "demo"), None);
+    }
+
+    #[test]
+    fn attach_hint_counts_security_harness_patches_and_extras() {
+        let state = sample_state();
+        let hint = format_attach_hint(&state, "rust").expect("guest updates present");
+        assert_eq!(
+            hint,
+            "hegn: 9 Updates verfügbar (2 Security, 2 Harness-Patch, 5 weitere) – hegn update apply rust"
+        );
+
+        let mut minimal = UpdateState::default();
+        minimal.entries.packages = PackageSummary {
+            security: 1,
+            regular: 0,
+            names: vec!["curl".into()],
+        };
+        assert_eq!(
+            format_attach_hint(&minimal, "demo").unwrap(),
+            "hegn: 1 Updates verfügbar (1 Security, 0 Harness-Patch) – hegn update apply demo"
+        );
+    }
+
+    #[test]
+    fn attach_hint_skips_mode_off_and_missing_state_silently() {
+        let (_dir, mut config) = config();
+        config.updates.mode = hegn_config::UpdateMode::Off;
+        VmStore::new(&config)
+            .save(&VmConfig::from_config(
+                &config,
+                "demo",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        attach_update_hint(&config, "demo", false);
+        attach_update_hint(&config, "missing", false);
+        attach_update_hint(&config, "demo", true);
     }
 }
