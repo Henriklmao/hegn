@@ -62,6 +62,7 @@ pub mod suspended;
 pub mod update;
 mod update_lock;
 pub mod update_state;
+pub mod update_worker;
 mod util;
 
 pub use backup::BackupInfo;

@@ -13,6 +13,7 @@ use chrono::Utc;
 
 use crate::manager::autosave;
 use crate::manager::idle;
+use crate::manager::update_worker;
 use crate::virtiofs::VirtiofsProcess;
 use hegn_agent::profile::{self, ProfilePlan};
 use hegn_agent::provision::ProvisionPlan;
@@ -598,6 +599,12 @@ impl VmManager {
             append_event_log(
                 &paths.event_log,
                 &format!("idle: could not start worker: {err:#}"),
+            );
+        }
+        if let Err(err) = update_worker::spawn(&self.config, &self.vm, &paths) {
+            append_event_log(
+                &paths.event_log,
+                &format!("update: could not start worker: {err:#}"),
             );
         }
         Ok(StartOutcome {
