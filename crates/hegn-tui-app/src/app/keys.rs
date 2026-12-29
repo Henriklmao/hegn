@@ -1059,6 +1059,10 @@ impl App {
             Modal::Security(prompt) => self.handle_security_key(key, prompt),
             Modal::AddProject(form) => self.handle_add_project_key(key, form),
             Modal::CloneReport(modal) => self.handle_clone_report_key(key, modal),
+            Modal::Updates(state) => {
+                self.modal = Some(Modal::Updates(state));
+                Vec::new()
+            }
         }
     }
 

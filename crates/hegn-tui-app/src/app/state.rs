@@ -1,7 +1,7 @@
 //! Dashboard and VM state: loading project lists, filters, selection and the
 //! periodic poll.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -91,6 +91,9 @@ impl App {
             scroll: 0,
             toast: None,
             pending_apply: BTreeSet::new(),
+            update_states: BTreeMap::new(),
+            update_busy: BTreeSet::new(),
+            pending_update_attach: None,
             download: None,
             provision: None,
             pending_launch: None,
@@ -134,6 +137,7 @@ impl App {
         };
         app.rebuild_project_entry_index();
         app.refresh_guest_paths();
+        app.refresh_update_states();
         app
     }
 
@@ -810,6 +814,7 @@ impl App {
             self.vm.socket = None;
         }
         self.refresh_health();
+        self.refresh_update_states();
     }
 
     pub fn focus_next(&mut self) {

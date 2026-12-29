@@ -92,6 +92,11 @@ impl App {
     /// A repeated request for the same VM is ignored until the worker reports
     /// Ready or Failed, so a double Enter cannot spawn two SSH workers.
     pub(super) fn request_ssh_attach(&mut self, vm: String) -> Vec<Effect> {
+        let project = self.attach_project_path();
+        self.request_ssh_attach_inner(vm, project)
+    }
+
+    fn request_ssh_attach_inner(&mut self, vm: String, project: Option<PathBuf>) -> Vec<Effect> {
         if let Some(in_flight) = &self.ssh_attach_in_flight
             && in_flight.vm == vm
         {
@@ -105,7 +110,6 @@ impl App {
         self.pending_attach = None;
         self.ssh_attach_sequence = self.ssh_attach_sequence.wrapping_add(1);
         let request = self.ssh_attach_sequence;
-        let project = self.attach_project_path();
         self.ssh_attach_in_flight = Some(SshAttachRequest {
             vm: vm.clone(),
             project: project.clone(),
@@ -204,6 +208,10 @@ impl App {
 
     /// Start/attach one VM by name and prepare the embedded terminal.
     pub(super) fn attach_vm(&mut self, name: &str) -> Vec<Effect> {
+        self.attach_vm_inner(name)
+    }
+
+    fn attach_vm_inner(&mut self, name: &str) -> Vec<Effect> {
         if self.vm.state == VmUiState::Starting {
             self.toast("a VM is already starting…", ToastLevel::Warn);
             return Vec::new();
@@ -225,6 +233,24 @@ impl App {
         vec![Effect::AttachVm {
             vm: name.to_string(),
         }]
+    }
+
+    /// Resume the attach held back by the update gate.
+    ///
+    /// Calls the same inner paths as normal attach, never the gated wrappers,
+    /// so a resumed attach cannot open the update modal a second time.
+    pub fn finish_pending_update_attach(&mut self) -> Vec<Effect> {
+        let Some(pending) = self.pending_update_attach.take() else {
+            return Vec::new();
+        };
+        match pending.kind {
+            PendingAttachKind::Attach => self.attach_vm_inner(&pending.vm),
+            PendingAttachKind::Start => match pending.project {
+                Some(project) => self.start_project_vm_inner(project, pending.vm),
+                None => Vec::new(),
+            },
+            PendingAttachKind::Ssh => self.request_ssh_attach_inner(pending.vm, pending.project),
+        }
     }
 
     pub(super) fn stop_selected_vm(&mut self) -> Vec<Effect> {
@@ -325,7 +351,11 @@ impl App {
             return Vec::new();
         }
 
-        if let Err(err) = self.store.touch(&project.path) {
+        self.start_project_vm_inner(project.path, vm)
+    }
+
+    fn start_project_vm_inner(&mut self, project: PathBuf, vm: String) -> Vec<Effect> {
+        if let Err(err) = self.store.touch(&project) {
             self.toast(
                 format!("could not save recent projects: {err}"),
                 ToastLevel::Warn,
@@ -347,14 +377,14 @@ impl App {
         self.vm.starting_since = Some(Instant::now());
         self.vm.note = Some(format!(
             "booting Cloud Hypervisor VM {vm} for {}",
-            project.display_path()
+            project.display()
         ));
-        self.enter_project(project.path.clone());
+        self.enter_project(project.clone());
         self.project_view = ProjectView::Split;
         self.terminal_focus = true;
         vec![Effect::StartVm {
             vm,
-            project: Some(project.path),
+            project: Some(project),
         }]
     }
 
