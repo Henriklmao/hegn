@@ -9,6 +9,7 @@ publish = false
 [dependencies]
 hegn-agent = { workspace = true }
 hegn-config = { workspace = true }
+hegn-diagnostics = { workspace = true }
 hegn-images = { workspace = true }
 hegn-project = { workspace = true }
 hegn-security = { workspace = true }
@@ -19,7 +20,6 @@ unicode-width = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
-hegn-diagnostics = { workspace = true }
 hegn-session = { workspace = true }
 hegn-vm = { workspace = true }
 anyhow = { workspace = true }

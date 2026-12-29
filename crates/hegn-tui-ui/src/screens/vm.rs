@@ -54,6 +54,12 @@ pub(crate) fn hints(section: VmSection) -> Vec<Hint<'static>> {
             Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
             Hint::new("A", "apply", ActionId::ApplyVm, "hegn vm apply"),
             Hint::new(
+                "u",
+                "updates",
+                ActionId::CheckUpdates,
+                "hegn update check --vm <vm>",
+            ),
+            Hint::new(
                 "e",
                 "vm.toml",
                 ActionId::VmConfig,
@@ -245,6 +251,13 @@ mod tests {
         assert!(text.contains("<s> attach"), "{text}");
         assert!(text.contains("<A> apply"), "{text}");
         assert!(hits.hints.iter().any(|h| h.action == ActionId::ApplyVm));
+        let tools = hints(VmSection::Tools);
+        assert!(
+            tools.iter().any(|h| h.key == "u"
+                && h.label == "updates"
+                && h.action == ActionId::CheckUpdates),
+            "the tools hints expose the update check: {tools:?}"
+        );
     }
 
     #[test]
