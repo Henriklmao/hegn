@@ -1280,7 +1280,12 @@ mod tests {
             ..VmConfig::default()
         };
         assert_eq!(
-            helper_status(&config, &vm, "plan-a").unwrap(),
+            helper_status(
+                &config,
+                &vm,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .unwrap(),
             HelperState::Missing
         );
 
@@ -1288,7 +1293,7 @@ mod tests {
         hegn_agent::update::ensure_control_dir(&bundle).unwrap();
         let helper = HelperReady {
             version: UPDATE_PROTOCOL_VERSION,
-            plan_id: "plan-a".into(),
+            plan_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         };
         fs::write(
             bundle.join("control/helper.json"),
@@ -1296,11 +1301,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            helper_status(&config, &vm, "plan-a").unwrap(),
+            helper_status(
+                &config,
+                &vm,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .unwrap(),
             HelperState::Ready
         );
         assert_eq!(
-            helper_status(&config, &vm, "plan-b").unwrap(),
+            helper_status(
+                &config,
+                &vm,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+            )
+            .unwrap(),
             HelperState::Stale
         );
     }
@@ -1384,7 +1399,7 @@ mod tests {
         hegn_agent::update::ensure_control_dir(&bundle).unwrap();
         let helper = HelperReady {
             version: UPDATE_PROTOCOL_VERSION,
-            plan_id: "stale-plan".into(),
+            plan_id: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
         };
         fs::write(
             bundle.join("control/helper.json"),
