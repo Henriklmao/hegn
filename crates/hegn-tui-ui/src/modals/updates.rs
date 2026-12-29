@@ -272,6 +272,30 @@ mod tests {
     }
 
     #[test]
+    fn update_modal_footer_wraps_while_keeping_every_hint_clickable() {
+        let (_dir, mut app) = app();
+        let modal = UpdateModalState::from_state("demo", &state(), false);
+        app.modal = Some(Modal::Updates(modal));
+        let (text, hits) = render_sized(&app, 80, 30);
+        assert!(text.contains("<a> apply"), "{text}");
+        assert!(text.contains("<Esc> close"), "{text}");
+        assert_eq!(hits.footer.len(), 6, "{text}");
+        for action in [
+            ActionId::UpdateModalUp,
+            ActionId::UpdateModalDown,
+            ActionId::UpdateModalToggle,
+            ActionId::UpdateModalToggleMajor,
+            ActionId::UpdateModalApply,
+            ActionId::UpdateModalClose,
+        ] {
+            assert!(
+                hits.footer.iter().any(|hit| hit.action == action),
+                "missing footer action {action:?}"
+            );
+        }
+    }
+
+    #[test]
     fn update_modal_clips_long_details_and_survives_tiny_areas() {
         let (_dir, mut app) = app();
         let mut state = state();
