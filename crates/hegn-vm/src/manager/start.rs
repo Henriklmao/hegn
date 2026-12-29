@@ -6,6 +6,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Child;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
@@ -68,6 +69,26 @@ pub(super) struct StartOutcome {
     pub resumed: bool,
 }
 
+/// How long `apply` and attach wait for a competing lifecycle operation (for
+/// example `hegn vm apply`) to release the VM lock.
+pub(super) const START_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How a start treats a lifecycle lock already held by another operation.
+enum StartLock {
+    /// Fail immediately with the lifecycle-lock error.
+    FailFast,
+    /// Wait for the competing operation; reuse its boot if it started the VM.
+    Wait(Duration),
+}
+
+/// A validated boot plan resolved before taking the lifecycle lock.
+pub(super) struct StartPreflight {
+    pub(super) paths: VmPaths,
+    plan: BootPlan,
+    primary_path: PathBuf,
+    vm_binary: PathBuf,
+}
+
 impl VmManager {
     /// Boot every exported project, Cloud Hypervisor and the console relay.
     ///
@@ -78,24 +99,45 @@ impl VmManager {
             .map(|outcome| outcome.report)
     }
 
-    /// Boot without considering an automatic checkpoint.
+    /// Start for an attach that may race with another lifecycle operation.
     ///
-    /// `vm apply` uses this so a seed change takes effect through cloud-init
-    /// instead of restoring an older guest memory image.
-    pub(crate) fn start_cold(&self) -> Result<VmReport> {
-        self.start_with_auto_resume(false)
-            .map(|outcome| outcome.report)
-    }
-
-    /// Start for an SSH attach that needs to know whether a snapshot resumed.
-    pub(super) fn start_for_ssh(&self) -> Result<StartOutcome> {
-        self.start_with_auto_resume(true)
+    /// Waits for the competing operation's lifecycle lock instead of failing
+    /// immediately. If that operation started the VM, the existing boot is
+    /// reused so the attach proceeds as soon as SSH accepts connections.
+    pub(super) fn start_for_attach(&self) -> Result<StartOutcome> {
+        self.start_inner(true, StartLock::Wait(START_LOCK_TIMEOUT))
     }
 
     fn start_with_auto_resume(&self, auto_resume: bool) -> Result<StartOutcome> {
-        let result = self.start_inner(auto_resume);
+        self.start_inner(auto_resume, StartLock::FailFast)
+    }
+
+    fn start_inner(&self, auto_resume: bool, lock: StartLock) -> Result<StartOutcome> {
+        let result = (|| {
+            let preflight = self.start_preflight()?;
+            let _lock = match lock {
+                StartLock::FailFast => self.lock(&preflight.paths)?,
+                StartLock::Wait(timeout) => {
+                    let guard = self.lock_wait(&preflight.paths, timeout)?;
+                    if self.is_running() {
+                        return Ok(StartOutcome {
+                            report: self.status()?,
+                            resumed: true,
+                        });
+                    }
+                    guard
+                }
+            };
+            self.start_locked(auto_resume, preflight)
+        })();
+        self.log_start_result(result)
+    }
+
+    /// Record the lifecycle outcome in `run/hegn.log` and attach the log path
+    /// to start errors.
+    pub(super) fn log_start_result(&self, result: Result<StartOutcome>) -> Result<StartOutcome> {
         let paths = self.paths();
-        // `start_inner` may fail before it creates the run directory.
+        // A preflight failure happens before the run directory is created.
         let _ = paths.ensure();
         let message = match &result {
             Ok(outcome) => format!(
@@ -117,7 +159,9 @@ impl VmManager {
         result.map_err(|err| anyhow::anyhow!("{err:#} (VM log: {})", paths.event_log.display()))
     }
 
-    fn start_inner(&self, auto_resume: bool) -> Result<StartOutcome> {
+    /// Validate VM assets, membership and binaries before taking the lifecycle
+    /// lock. A missing asset therefore never leaves a stray process behind.
+    pub(super) fn start_preflight(&self) -> Result<StartPreflight> {
         let paths = self.paths();
         // A missing VM is always a hard error: there is no host-process fallback.
         self.config.require_vm_assets()?;
@@ -156,7 +200,26 @@ impl VmManager {
             );
         }
         let _hegn = hegn_binary()?;
-        let _lock = self.lock(&paths)?;
+        Ok(StartPreflight {
+            paths,
+            plan,
+            primary_path,
+            vm_binary,
+        })
+    }
+
+    /// Boot from a validated preflight; the caller holds the lifecycle lock.
+    pub(super) fn start_locked(
+        &self,
+        auto_resume: bool,
+        preflight: StartPreflight,
+    ) -> Result<StartOutcome> {
+        let StartPreflight {
+            paths,
+            plan,
+            primary_path,
+            vm_binary,
+        } = preflight;
         if self.unreadable_session() {
             let archive =
                 super::repair::repair_unreadable_session_locked(&self.config, &self.vm, &paths)?;
@@ -746,6 +809,64 @@ mod tests {
             hidden: false,
             created_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn start_for_attach_waits_for_the_lock_and_reuses_a_running_vm() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config_with_assets(dir.path());
+        let exe = std::env::current_exe().unwrap();
+        config.cloud_hypervisor_bin = exe.clone();
+        config.virtiofsd_bin = exe.clone();
+        let manager = manager(config, dir.path());
+        let paths = manager.paths();
+        paths.ensure().unwrap();
+        let record = SessionRecord {
+            project: dir.path().join("project"),
+            workspace: dir.path().join("project"),
+            vm: "demo".into(),
+            harness: Harness::Shell,
+            started_at: Utc::now(),
+            vm_pid: std::process::id(),
+            vm_binary: Some(exe),
+            relay_pid: 0,
+            virtiofs_pids: Vec::new(),
+            profile_virtiofs_pid: 0,
+            boot_args: String::new(),
+            serial_log: None,
+            membership: Vec::new(),
+            guest_ip: None,
+            ssh_user: None,
+        };
+        std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
+
+        // Simulate a competing lifecycle operation (for example `vm apply`).
+        let held = manager.lock(&paths).unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = manager.clone();
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let outcome = worker.start_for_attach();
+            let _ = done_tx.send(started.elapsed());
+            outcome
+        });
+
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "attach must wait for the competing lifecycle operation"
+        );
+        drop(held);
+
+        let outcome = handle
+            .join()
+            .unwrap()
+            .expect("attach reuses the boot started while it waited");
+        assert!(outcome.resumed, "a reused boot has no first-boot markers");
+        assert_eq!(outcome.report.vm, "demo");
+        assert!(done_rx.recv_timeout(Duration::from_secs(2)).unwrap() >= Duration::from_millis(50));
     }
 
     #[test]
