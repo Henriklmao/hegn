@@ -118,6 +118,14 @@ pub(crate) fn spawn(config: &Config, vm: &VmConfig, paths: &VmPaths) -> Result<u
         return Ok(0);
     }
     let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
+    // A rollback stops and restarts the VM from inside this worker, which
+    // cleans the run directory (including the pid file) before restarting.
+    // Reuse ourselves instead of spawning a duplicate worker.
+    if requested() && parse_args(std::env::args_os().skip(2)).is_ok_and(|name| name == vm.name) {
+        write_private(&paths.updatewatch_pid, std::process::id().to_string())
+            .context("failed to record the update worker pid")?;
+        return Ok(std::process::id());
+    }
     spawn_with(&exe, vm, paths)
 }
 

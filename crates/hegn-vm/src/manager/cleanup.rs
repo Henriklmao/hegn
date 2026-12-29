@@ -8,7 +8,7 @@ use super::VmManager;
 use super::paths::VmPaths;
 use super::process::{
     hegn_binary, process_matches, read_pid, terminate, terminate_autosave, terminate_idle,
-    terminate_relay,
+    terminate_relay, terminate_updatewatch,
 };
 
 impl VmManager {
@@ -45,6 +45,13 @@ impl VmManager {
             && let Some(pid) = read_pid(&paths.idle_pid)
         {
             terminate_idle(pid, &binary);
+        }
+        // A leftover update worker must not check or apply updates for the
+        // next boot of this VM name.
+        if let Ok(binary) = hegn_binary()
+            && let Some(pid) = read_pid(&paths.updatewatch_pid)
+        {
+            terminate_updatewatch(pid, &binary);
         }
         cleanup_files(&paths);
         network::release(&self.config, &self.vm.name);
@@ -105,11 +112,15 @@ pub(super) fn cleanup_files(paths: &VmPaths) {
         &paths.profile_virtiofs_pid,
         &paths.autosave_pid,
         &paths.idle_pid,
+        &paths.updatewatch_pid,
         &paths.session,
         &paths.membership,
         &paths.cloud_init,
         &paths.idle_log,
+        &paths.updatewatch_log,
     ] {
+        // `update_lock` is deliberately kept: a rollback stop/start runs while
+        // the update holds it, and removing the file would break its semantics.
         let _ = fs::remove_file(path);
     }
     if let Ok(entries) = fs::read_dir(&paths.run_dir) {
@@ -194,15 +205,18 @@ mod tests {
             &paths.profile_virtiofs_pid,
             &paths.autosave_pid,
             &paths.idle_pid,
+            &paths.updatewatch_pid,
             &paths.session,
             &paths.membership,
             &paths.cloud_init,
             &paths.idle_log,
+            &paths.updatewatch_log,
             &paths.virtiofs_pid(0),
             &paths.virtiofs_pid(1),
         ] {
             std::fs::write(path, b"runtime").unwrap();
         }
+        std::fs::write(&paths.update_lock, b"lock").unwrap();
 
         cleanup_files(&paths);
 
@@ -218,15 +232,21 @@ mod tests {
             &paths.profile_virtiofs_pid,
             &paths.autosave_pid,
             &paths.idle_pid,
+            &paths.updatewatch_pid,
             &paths.session,
             &paths.membership,
             &paths.cloud_init,
             &paths.idle_log,
+            &paths.updatewatch_log,
             &paths.virtiofs_pid(0),
             &paths.virtiofs_pid(1),
         ] {
             assert!(!path.exists(), "{} was not removed", path.display());
         }
+        assert!(
+            paths.update_lock.exists(),
+            "runtime cleanup must keep run/update.lock for rollback stops"
+        );
         assert!(project.join("README.md").is_file());
         assert_eq!(std::fs::read(&rootfs).unwrap(), b"rootfs");
         // Runtime cleanup never touches the SSH identity.

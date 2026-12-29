@@ -51,6 +51,7 @@ use super::paths::VmPaths;
 use super::plan::{BootPlan, SharedMember};
 use super::process::{
     ensure_socket, hegn_binary, read_pid, terminate, terminate_autosave, terminate_relay,
+    terminate_updatewatch,
 };
 use super::session::SessionRecord;
 use super::start::{effective_rootfs, prepare_guest_ssh};
@@ -982,6 +983,9 @@ pub(super) async fn restore_snapshot_locked(
     }
     if let Some(pid) = read_pid(&paths.autosave_pid) {
         terminate_autosave(pid, &hegn);
+    }
+    if let Some(pid) = read_pid(&paths.updatewatch_pid) {
+        terminate_updatewatch(pid, &hegn);
     }
     cleanup_files(&paths);
 

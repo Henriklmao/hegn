@@ -58,6 +58,17 @@ pub(super) fn terminate_idle(pid: u32, binary: &Path) {
     signal_and_wait(pid, || super::idle::process_matches(pid, binary));
 }
 
+/// Terminate the automatic update worker, unless this *is* that worker.
+///
+/// A rollback stops and restarts the VM from inside the update worker, so
+/// signaling the recorded pid would kill the process performing the rollback.
+pub(super) fn terminate_updatewatch(pid: u32, binary: &Path) {
+    if is_self(pid) || !super::update_worker::process_matches(pid, binary) {
+        return;
+    }
+    signal_and_wait(pid, || super::update_worker::process_matches(pid, binary));
+}
+
 /// True when `pid` is the calling process.
 pub(super) fn is_self(pid: u32) -> bool {
     pid == std::process::id()
