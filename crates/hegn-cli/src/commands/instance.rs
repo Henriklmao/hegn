@@ -18,6 +18,7 @@ use hegn_vm::manager::{SuspendedRecord, suspended};
 use hegn_vm::registry::VmRegistry;
 
 use super::config::run_editor;
+use super::update::attach_update_hint;
 use super::vm::{
     SERIAL_CONSOLE_CWD, SSH_READY_TIMEOUT, TransportChoice, guest_cwd_command, guest_path_for,
     no_primary_member_warning, only_attachable_vm, only_running_vm, primary_guest_path,
@@ -98,6 +99,7 @@ pub(crate) fn open(
     no_bar: bool,
     command: Option<String>,
     config: Config,
+    json: bool,
 ) -> Result<i32> {
     let transport = TransportChoice::from_serial(serial);
     let entry = resolve_project_entry(&config, &project)?;
@@ -113,6 +115,7 @@ pub(crate) fn open(
     }
 
     let vm = vm_for_entry(&config, &entry)?;
+    attach_update_hint(&config, &vm.name, json);
     let guest_path = guest_path_for(&config, &vm, &entry.name)?;
     let registry = VmRegistry::new(config.clone());
     let plan = ProvisionPlan::for_vm(&config, &vm).ok();
@@ -181,6 +184,7 @@ pub(crate) fn attach(
     no_bar: bool,
     command: Option<String>,
     config: Config,
+    json: bool,
 ) -> Result<i32> {
     let transport = TransportChoice::from_serial(serial);
     let registry = VmRegistry::new(config.clone());
@@ -210,6 +214,7 @@ pub(crate) fn attach(
             (vm, guest)
         }
     };
+    attach_update_hint(&config, &vm.name, json);
     // VmConsole::attach re-verifies the recorded pid, VM binary and relay.
     let manager = registry.manager(vm.clone())?;
     if let Some(warning) = manager.membership_warning() {
@@ -270,6 +275,7 @@ pub(crate) fn launch_command(
     serial: bool,
     no_bar: bool,
     config: Config,
+    json: bool,
 ) -> Result<i32> {
     let transport = TransportChoice::from_serial(serial);
     let registry = VmRegistry::new(config.clone());
@@ -284,6 +290,7 @@ pub(crate) fn launch_command(
         },
         None => (only_attachable_vm(&registry)?, None),
     };
+    attach_update_hint(&config, &vm.name, json);
 
     let manager = registry.manager(vm.clone())?;
     let started_now = !manager.is_running();
@@ -480,7 +487,7 @@ mod tests {
     #[test]
     fn attach_without_a_session_is_a_hard_error() {
         let (_dir, config) = config();
-        let err = attach(None, None, false, false, None, config)
+        let err = attach(None, None, false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no running or suspended VM"), "{err}");
@@ -505,7 +512,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = attach(None, None, false, false, None, config)
+        let err = attach(None, None, false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -542,7 +549,7 @@ mod tests {
             .unwrap();
         }
 
-        let err = attach(None, None, false, false, None, config)
+        let err = attach(None, None, false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -561,7 +568,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         let _manager = manager_for(config.clone(), &dir.path().join("project"));
 
-        let err = attach(None, None, false, false, None, config)
+        let err = attach(None, None, false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("no running or suspended VM"), "{err}");
@@ -603,7 +610,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = attach(None, Some("demo".into()), false, false, None, config)
+        let err = attach(None, Some("demo".into()), false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -625,7 +632,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"{not json").unwrap();
 
-        let err = attach(None, Some("demo".into()), false, false, None, config)
+        let err = attach(None, Some("demo".into()), false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(
@@ -643,7 +650,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         manager_for(config.clone(), &dir.path().join("project"));
 
-        let err = attach(None, Some("demo".into()), false, false, None, config)
+        let err = attach(None, Some("demo".into()), false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("is not running"), "{err}");
@@ -656,7 +663,7 @@ mod tests {
         hegn_config::vm::VmStore::new(&config)
             .save(&VmConfig::from_config(&config, "rust", None))
             .unwrap();
-        let err = attach(Some("rust".into()), None, false, false, None, config)
+        let err = attach(Some("rust".into()), None, false, false, None, config, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("is a VM, not a project"), "{err}");
