@@ -2,13 +2,61 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 
+use hegn_agent::update::UpdateState;
+use hegn_diagnostics::host_tools::{HostToolsReport, load_cached};
 use hegn_tui_app::app::{App, Focus};
 
+use super::super::text::truncate;
 use super::super::theme::{GREEN, MUTED, TEXT, YELLOW, tab_block};
+
+fn updates_summary(state: Option<&UpdateState>) -> (String, Color) {
+    let Some(state) = state else {
+        return ("not checked".to_string(), MUTED);
+    };
+    if state.checked_at.is_none() && state.fingerprint.is_none() && !state.entries.guest_updates() {
+        return ("not checked".to_string(), MUTED);
+    }
+    let count = state.entries.guest_update_count();
+    let base = if count > 0 {
+        format!("↑{count} available")
+    } else {
+        "up to date".to_string()
+    };
+    let checked = state
+        .checked_at
+        .map(|at| format!(" · checked {}", at.format("%Y-%m-%d %H:%M")))
+        .unwrap_or_default();
+    let color = if count > 0 { YELLOW } else { GREEN };
+    (format!("{base}{checked}"), color)
+}
+
+fn host_tools_summary(report: Option<&HostToolsReport>) -> (String, Color) {
+    let Some(report) = report else {
+        return ("not checked".to_string(), MUTED);
+    };
+    let available: Vec<String> = report
+        .tools
+        .iter()
+        .filter_map(|tool| {
+            let version = tool.available.as_deref()?;
+            Some(format!(
+                "{} {} -> {}",
+                tool.name,
+                tool.installed.as_deref().unwrap_or("?"),
+                version
+            ))
+        })
+        .collect();
+    if available.is_empty() {
+        ("none".to_string(), MUTED)
+    } else {
+        (available.join(", "), YELLOW)
+    }
+}
 
 pub(crate) fn render_health(frame: &mut Frame, app: &App, area: Rect, number: usize) {
     let active = app.focus == Focus::Health;
@@ -89,6 +137,24 @@ pub(crate) fn render_health(frame: &mut Frame, app: &App, area: Rect, number: us
             ),
         ]));
     }
+    let update_vm = vm
+        .map(|vm| vm.name.clone())
+        .or_else(|| app.active_vm_name());
+    let (updates, updates_color) = updates_summary(
+        update_vm
+            .as_deref()
+            .and_then(|name| app.update_state_for(name)),
+    );
+    lines.push(Line::from(vec![
+        Span::styled(" updates  ", Style::default().fg(MUTED)),
+        Span::styled(truncate(&updates, 42), Style::default().fg(updates_color)),
+    ]));
+    let host_report = load_cached(&app.config);
+    let (host_tools, host_color) = host_tools_summary(host_report.as_ref());
+    lines.push(Line::from(vec![
+        Span::styled(" host tools ", Style::default().fg(MUTED)),
+        Span::styled(truncate(&host_tools, 42), Style::default().fg(host_color)),
+    ]));
     if app.screen == hegn_tui_app::app::Screen::Project {
         let template = app
             .project_meta
@@ -145,5 +211,83 @@ mod tests {
         app.pending_apply.clear();
         let (text, _) = render(&app);
         assert!(!text.contains("hegn vm apply rust"), "{text}");
+    }
+
+    #[test]
+    fn health_shows_vm_update_status() {
+        use hegn_agent::update::{PackageSummary, UpdateEntries, UpdateState};
+
+        let (_dir, mut app) = app_with_vm("rust");
+        app.update_states.insert(
+            "rust".into(),
+            UpdateState {
+                entries: UpdateEntries {
+                    packages: PackageSummary {
+                        security: 1,
+                        regular: 0,
+                        names: Vec::new(),
+                    },
+                    ..UpdateEntries::default()
+                },
+                checked_at: Some(chrono::Utc::now()),
+                ..UpdateState::default()
+            },
+        );
+        let (text, _) = render(&app);
+        assert!(text.contains("↑1 available"), "{text}");
+    }
+
+    #[test]
+    fn health_shows_cached_host_tool_updates_without_failing() {
+        use hegn_diagnostics::host_tools::{
+            HostToolStatus, HostToolsReport, REPORT_VERSION, save_cache,
+        };
+
+        let (_dir, app) = app_with_vm("rust");
+        let (text, _) = render(&app);
+        assert!(text.contains("host tools not checked"), "{text}");
+
+        let report = HostToolsReport {
+            version: REPORT_VERSION,
+            checked_at: chrono::Utc::now(),
+            package_manager: None,
+            tools: vec![HostToolStatus {
+                name: "cloud-hypervisor".into(),
+                installed: Some("1.2".into()),
+                available: Some("1.3".into()),
+                package: Some("cloud-hypervisor".into()),
+                manager: None,
+            }],
+        };
+        save_cache(&app.config, &report).unwrap();
+        let (text, _) = render(&app);
+        assert!(text.contains("cloud-hypervisor 1.2 -> 1.3"), "{text}");
+
+        let up_to_date = HostToolsReport {
+            version: REPORT_VERSION,
+            checked_at: chrono::Utc::now(),
+            package_manager: None,
+            tools: vec![HostToolStatus {
+                name: "cloud-hypervisor".into(),
+                installed: Some("1.3".into()),
+                available: None,
+                package: None,
+                manager: None,
+            }],
+        };
+        save_cache(&app.config, &up_to_date).unwrap();
+        let (text, _) = render(&app);
+        assert!(text.contains("host tools none"), "{text}");
+
+        std::fs::write(
+            hegn_diagnostics::host_tools::cache_path(&app.config),
+            b"{broken",
+        )
+        .unwrap();
+        let (text, _) = render(&app);
+        assert!(
+            text.contains("not checked"),
+            "a corrupt cache is ignored:\n{text}"
+        );
     }
 }
