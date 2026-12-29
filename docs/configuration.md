@@ -166,6 +166,9 @@ idle_cpu_percent       = 5                       # 1–99 CPU% counts as idle
 quit_action            = "ask"                   # "ask" | "leave" | "suspend"
 network_index          = 3                       # persistent TAP slot (all network modes)
 ssh_user               = "root"                  # "root" | "hegn" | "ubuntu"
+# [updates]                                      # optional per-VM overrides
+# mode                 = "security"              # "off" | "prompt" | "security"
+# check_interval_hours = 12                      # 1–720
 created_at             = "2026-11-24T10:00:00Z"
 ```
 
@@ -179,6 +182,9 @@ created_at             = "2026-11-24T10:00:00Z"
   `idle_cpu_percent` (`1..=99`), and `quit_action` are copied from `config.toml` at creation and
   can be overridden per VM. Older `vm.toml` files without these keys keep loading with the defaults
   (`false`, `900`, `5`, `"ask"`).
+- **Automatic updates:** an optional `[updates]` table overrides the global `mode` (`"off"`,
+  `"prompt"`, `"security"`) and `check_interval_hours` (`1..=720`) for this VM; omitted keys
+  inherit the global `[updates]` policy. Older `vm.toml` files without it keep loading unchanged.
 
 ### Toolchain configs (`profiles`)
 
