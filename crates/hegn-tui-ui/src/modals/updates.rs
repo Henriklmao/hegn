@@ -53,10 +53,12 @@ pub(crate) fn render_updates(
         .split(inner);
     let body = chunks[0];
     let width = body.width as usize;
-    let mut lines: Vec<Line<'static>> = Vec::new();
 
+    // Status lines are pinned below the scrollable rows so a small modal still
+    // shows errors, notes and progress while the cursor stays visible.
+    let mut status: Vec<Line<'static>> = Vec::new();
     if state.checking {
-        lines.push(Line::from(vec![
+        status.push(Line::from(vec![
             Span::styled(" ", Style::default()),
             Span::styled(
                 format!("{} checking for updates…", spinner(app.tick())),
@@ -64,14 +66,52 @@ pub(crate) fn render_updates(
             ),
         ]));
     } else if !state.loaded {
-        lines.push(Line::from(Span::styled(
+        status.push(Line::from(Span::styled(
             " no update status loaded yet",
             Style::default().fg(MUTED),
         )));
     }
+    if state.busy {
+        status.push(Line::from(Span::styled(
+            format!(" {} applying updates…", spinner(app.tick())),
+            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
+        )));
+    }
+    if let Some(note) = &state.note {
+        status.push(Line::from(Span::styled(
+            format!(" {}", truncate(note, width.saturating_sub(1))),
+            Style::default().fg(YELLOW),
+        )));
+    }
+    if let Some(progress) = &state.progress {
+        status.push(Line::from(Span::styled(
+            format!(" {}", truncate(progress, width.saturating_sub(1))),
+            Style::default().fg(MUTED),
+        )));
+    }
+    if let Some(error) = &state.error {
+        status.push(Line::from(Span::styled(
+            format!(" {}", truncate(error, width.saturating_sub(1))),
+            Style::default().fg(RED).add_modifier(Modifier::BOLD),
+        )));
+    }
 
+    let status_height = (status.len() as u16).min(body.height.saturating_sub(1));
+    let body_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(1), Constraint::Length(status_height)])
+        .split(body);
+    let rows_area = body_chunks[0];
+
+    let mut row_lines: Vec<Line<'static>> = Vec::new();
+    let mut row_starts = [0usize; UpdateModalState::ROWS];
+    let mut row_heights = [0usize; UpdateModalState::ROWS];
+    // On short terminals show only the selected row's detail so all four rows
+    // stay visible without scrolling; tall modals keep every detail line.
+    let compact = rows_area.height < (UpdateModalState::ROWS * 2) as u16;
     if state.loaded {
         for row in 0..UpdateModalState::ROWS {
+            row_starts[row] = row_lines.len();
             let selected = row == state.cursor;
             let marker = if selected { ">" } else { " " };
             let checkbox = if state.row_selected(row) {
@@ -100,53 +140,61 @@ pub(crate) fn render_updates(
             } else {
                 Style::default().fg(MUTED)
             };
-            lines.push(Line::from(vec![
+            let prefix_width = 7usize; // " > [x] "
+            let label = truncate(
+                &state.row_label(row),
+                rows_area.width.saturating_sub(prefix_width as u16) as usize,
+            );
+            row_lines.push(Line::from(vec![
                 Span::styled(format!(" {marker} "), marker_style),
                 Span::styled(checkbox.to_string(), check_style),
                 Span::styled(" ", Style::default()),
-                Span::styled(state.row_label(row), row_style),
+                Span::styled(label, row_style),
             ]));
+            let mut height = 1usize;
             let detail = state.row_detail(row);
-            if !detail.is_empty() {
+            if !detail.is_empty() && (!compact || selected) {
                 let indent = "     ";
-                let max = width.saturating_sub(indent.len()).max(1);
-                lines.push(Line::from(vec![
+                let max = rows_area.width.saturating_sub(indent.len() as u16) as usize;
+                row_lines.push(Line::from(vec![
                     Span::styled(indent, Style::default().fg(MUTED)),
                     Span::styled(
-                        truncate(&detail, max),
+                        truncate(&detail, max.max(1)),
                         Style::default().fg(if selected { CYAN } else { MUTED }),
                     ),
                 ]));
+                height += 1;
             }
+            row_heights[row] = height;
         }
+    } else if state.checking {
+        row_lines.push(Line::from(""));
     }
 
-    if state.busy {
-        lines.push(Line::from(Span::styled(
-            format!(" {} applying updates…", spinner(app.tick())),
-            Style::default().fg(YELLOW).add_modifier(Modifier::BOLD),
-        )));
+    let visible = rows_area.height as usize;
+    let offset = if state.loaded && visible > 0 {
+        let selected_start = row_starts[state.cursor];
+        let selected_end = selected_start + row_heights[state.cursor];
+        let min_offset = selected_end.saturating_sub(visible);
+        let max_offset = row_lines.len().saturating_sub(visible);
+        min_offset.min(max_offset)
+    } else {
+        0
+    };
+    let visible_lines: Vec<Line<'static>> =
+        row_lines.into_iter().skip(offset).take(visible).collect();
+    frame.render_widget(Paragraph::new(visible_lines), rows_area);
+    if !status.is_empty() && status_height > 0 {
+        frame.render_widget(
+            Paragraph::new(
+                status
+                    .into_iter()
+                    .take(status_height as usize)
+                    .collect::<Vec<_>>(),
+            ),
+            body_chunks[1],
+        );
     }
-    if let Some(note) = &state.note {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(note, width.saturating_sub(1))),
-            Style::default().fg(YELLOW),
-        )));
-    }
-    if let Some(progress) = &state.progress {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(progress, width.saturating_sub(1))),
-            Style::default().fg(MUTED),
-        )));
-    }
-    if let Some(error) = &state.error {
-        lines.push(Line::from(Span::styled(
-            format!(" {}", truncate(error, width.saturating_sub(1))),
-            Style::default().fg(RED).add_modifier(Modifier::BOLD),
-        )));
-    }
-
-    frame.render_widget(Paragraph::new(lines), body);
     let footer = hint_line(frame, app, chunks[1], &hints);
     ModalHits {
         footer,
@@ -293,6 +341,34 @@ mod tests {
                 "missing footer action {action:?}"
             );
         }
+    }
+
+    #[test]
+    fn update_modal_scrolls_to_the_cursor_and_ellipsizes_labels() {
+        let (_dir, mut app1) = app();
+        let mut modal = UpdateModalState::from_state("demo", &state(), false);
+        modal.cursor = UpdateModalState::ROW_MAJOR;
+        app1.modal = Some(Modal::Updates(modal));
+        let (text, _) = render_sized(&app1, 40, 12);
+        assert!(text.contains("Allow major updates: off"), "{text}");
+
+        let (_dir, mut app2) = app();
+        let modal = UpdateModalState::from_state("demo", &state(), false);
+        app2.modal = Some(Modal::Updates(modal));
+        let (text, _) = render_sized(&app2, 40, 12);
+        assert!(
+            text.contains("Packages (1 security"),
+            "narrow labels keep their prefix:\n{text}"
+        );
+        assert!(
+            text.contains('…'),
+            "clipped labels must use an ellipsis:\n{text}"
+        );
+        let (text16, _) = render_sized(&app2, 40, 16);
+        assert!(
+            text16.contains("Allow major updates: off"),
+            "all rows stay visible on a short but taller terminal:\n{text16}"
+        );
     }
 
     #[test]
