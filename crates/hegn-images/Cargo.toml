@@ -11,12 +11,14 @@ hegn-config = { workspace = true }
 hegn-shared = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
+dirs = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
 reqwest = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+toml = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
