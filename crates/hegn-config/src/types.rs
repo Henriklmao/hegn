@@ -203,13 +203,16 @@ impl Harness {
     pub fn install_commands(self) -> &'static [&'static str] {
         match self {
             Self::Shell => &[],
-            Self::Opencode => &["npm install --global --no-fund --no-audit opencode-ai"],
+            // `--force` makes a repeat run (e.g. after `hegn vm apply`
+            // re-provisions the existing rootfs) replace an already installed
+            // global binary instead of failing with npm's EEXIST error.
+            Self::Opencode => &["npm install --global --force --no-fund --no-audit opencode-ai"],
             Self::ClaudeCode => {
-                &["npm install --global --no-fund --no-audit @anthropic-ai/claude-code"]
+                &["npm install --global --force --no-fund --no-audit @anthropic-ai/claude-code"]
             }
-            Self::Codex => &["npm install --global --no-fund --no-audit @openai/codex"],
+            Self::Codex => &["npm install --global --force --no-fund --no-audit @openai/codex"],
             Self::Pi => &[
-                "npm install --global --no-fund --no-audit --ignore-scripts @earendil-works/pi-coding-agent",
+                "npm install --global --force --no-fund --no-audit --ignore-scripts @earendil-works/pi-coding-agent",
             ],
             Self::PrimeAgent => &[
                 "curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 https://app.primeintellect.ai/prime-agent/install.sh -o /tmp/hegn-prime-agent.sh",
@@ -219,7 +222,9 @@ impl Harness {
                 "python3 -m pip install --upgrade pip",
                 "python3 -m pip install --upgrade aider-chat",
             ],
-            Self::GeminiCli => &["npm install --global --no-fund --no-audit @google/gemini-cli"],
+            Self::GeminiCli => {
+                &["npm install --global --force --no-fund --no-audit @google/gemini-cli"]
+            }
         }
     }
 }
@@ -380,6 +385,23 @@ mod tests {
             assert!(!harness.command().is_empty());
             assert!(!harness.label().is_empty());
             assert!(!harness.packages().is_empty());
+        }
+    }
+
+    #[test]
+    fn npm_harness_installs_overwrite_an_existing_binary() {
+        // `hegn vm apply` bumps the seed generation and re-runs the harness
+        // installer on the existing rootfs. Without `--force`, npm aborts with
+        // EEXIST on the already installed /usr/bin/<harness> symlink.
+        for harness in Harness::ALL {
+            for command in harness.install_commands() {
+                if command.starts_with("npm install") {
+                    assert!(
+                        command.contains("--force"),
+                        "{harness:?} reinstall must be idempotent: {command}"
+                    );
+                }
+            }
         }
     }
 
