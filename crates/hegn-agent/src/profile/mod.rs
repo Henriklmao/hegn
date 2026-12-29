@@ -31,7 +31,7 @@ mod validate;
 pub use model::{
     Profile, ProfileFile, ProfilePlan, ProfileShare, ProfileSkill, SyncBackReport, SyncReport,
 };
-pub use store::{ConfigEntry, ProfileStore, ResolvedProfile};
+pub use store::{ConfigEntry, ProfileStore, ResolvedProfile, bundle_dir};
 pub use sync::{prepare_for_start, sync_skills, sync_skills_back};
 pub use template::apply_script;
 pub use validate::expand_home;
