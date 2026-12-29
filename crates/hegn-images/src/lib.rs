@@ -9,7 +9,9 @@
 
 mod assets;
 mod download;
+pub mod provenance;
 pub mod rootfs;
+pub mod update;
 mod verify;
 
 /// Refuse absurdly large downloads before they fill the disk. The official
@@ -19,4 +21,6 @@ pub const MAX_ASSET_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub use assets::*;
 pub use download::*;
 pub use hegn_config::pins::is_sha256;
+pub use provenance::{BaseImageFreshness, BaseImageProvenance};
+pub use update::{ConfigWriteOutcome, ImagePinUpdate, ImageUpdatePlan, PinState, plan, write_plan};
 pub use verify::*;

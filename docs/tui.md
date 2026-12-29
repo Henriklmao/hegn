@@ -93,6 +93,7 @@ VM and its state. Sections: projects (`1`), snapshots (`2`), tools (`3`) and hea
 | `↑`/`↓` or `j`/`k` | Move inside the section |
 | `Enter` | Projects: open the member project and attach. Snapshots: restore. Tools: attach over SSH |
 | `s` | Attach the VM over SSH, starting it if needed |
+| `u` | Check the VM for guest updates online and open the **Updates** modal |
 | `S` / `A` | Stop / apply (restart) the VM |
 | `a` | Assign an unassigned project to this VM |
 | `p` | Make the selected project the primary (default working directory) |
@@ -130,6 +131,63 @@ the palette item *Attach external console*. That opens an external SSH session a
 suspends the TUI until you exit. See [Sessions, attach and logs](sessions-and-logs.md).
 
 ## Dialogs
+
+### Updates
+
+hegn tracks guest updates for harness CLIs, apt packages and toolchains and
+surfaces them in the TUI:
+
+- **Settings:** the global settings editor (`,`) has an **Updates** page on key
+  `4` (or `]`) for update mode, check interval, attach prompt, backup mode,
+  backup retention and `allow_major`. The VM editor (`e`) shows **Update mode**
+  and **Update interval** as optional per-VM overrides: unset values display
+  **inherit** and follow the global policy.
+- **Badges:** the dashboard VM row shows `↑N` for pending guest updates
+  (harness, packages, toolchains) and `↻` while an apply is in flight. Host-only
+  notes (base image, host tools) do not create a badge.
+- **VM screen:** `u` runs a check (with progress) and opens the modal. The
+  **Tools** and **Health** sections show the update line (harness versions,
+  last check, last result) and a base-image hint; an outdated base image
+  recommends `hegn vm rebuild`, while unknown provenance is not flagged.
+- **Palette:** **Check for updates** (`u` on the VM screen), **Apply updates…**
+  and **Update status** (read-only view of the persisted state).
+
+The **Updates** modal lists the categories and versions:
+
+| Key | Action |
+| --- | --- |
+| `↑`/`↓` or `k`/`j` | Move between rows |
+| `Enter` or `Space` | Toggle the selected category (or major opt-in) |
+| `m` | Toggle **Allow major updates** (off by default unless `allow_major` is configured) |
+| `a` | Apply the selected categories |
+| `Esc` or `n` | Close the modal |
+
+Categories with available updates are preselected. Pressing `a` with no
+category selected shows an error and stays open. Manual applies cover all
+package updates; major harness upgrades require the `m` toggle (or `--major` /
+`allow_major`). A successful apply closes the modal and resumes any attach that
+was waiting; a failure keeps the modal open with the error. While an apply is
+running, toggles are ignored and progress is shown. Closing the modal records
+the current update fingerprint in `prompted_fingerprint`, so it does not reopen
+for the same set of updates; a new fingerprint opens it again.
+
+**Attach gating:** before an embedded/SSH attach or project VM start, if the
+effective mode is not `off`, `prompt_on_attach` is enabled, and the stored
+fingerprint differs from `prompted_fingerprint`, the TUI opens the modal first.
+A fresh stored check opens immediately; a stale or missing check opens with a
+spinner and requests a background check. If that check finds no new fingerprint
+(or the helper is missing/errors), the modal closes and the attach continues. A
+new fingerprint waits for your decision. Closing the modal resumes the held
+attach.
+
+**Background worker:** for a running VM whose effective mode is not `off`,
+`hegn` starts the detached `hegn __updatewatch --vm <vm>` worker. It checks at
+`check_interval_hours` (with backoff on failure) and, in `mode = "security"`,
+applies eligible security package and non-major harness patch updates only
+while the VM is idle. Stopped VMs are never booted for checks or updates, and
+the worker exits when the VM stops or is deleted. After upgrading hegn, restart
+a running VM (or `hegn vm apply <vm>`) so cloud-init installs the current guest
+helper.
 
 ### Quit prompt
 

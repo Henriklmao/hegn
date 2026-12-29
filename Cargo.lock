@@ -1313,6 +1313,7 @@ name = "hegn-agent"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "dirs",
  "hegn-config",
  "hegn-session",
@@ -1422,14 +1423,18 @@ name = "hegn-images"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
+ "dirs",
  "hegn-config",
  "hegn-shared",
  "hex",
  "libc",
  "reqwest 0.13.5",
  "serde",
+ "serde_json",
  "sha2 0.11.3",
  "tempfile",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]

@@ -79,6 +79,7 @@ pub fn sync_skills(config: &Config, vm: &VmConfig) -> Result<SyncReport> {
             .push(super::fs::repaired_warning(&layout.bundle_dir));
     }
     let bundle_fd = DirFd::open_source_root(&layout.bundle_dir)?;
+    bundle_fd.ensure_real_dir_at(OsStr::new(super::CONTROL_DIR))?;
     let skills_fd = bundle_fd.ensure_real_dir_at(OsStr::new("skills"))?;
     for skill in profile.skills.iter() {
         let source = expand_home(&skill.source);
@@ -485,6 +486,7 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
     // guest-created skills survive a reboot and can be synced back. All
     // destination operations stay descriptor-relative below `bundle_dir`.
     let bundle_fd = DirFd::open_source_root(&layout.bundle_dir)?;
+    bundle_fd.ensure_real_dir_at(OsStr::new(super::CONTROL_DIR))?;
     let skills_fd = bundle_fd.ensure_real_dir_at(OsStr::new("skills"))?;
     for skill in profile.skills.iter() {
         let source = expand_home(&skill.source);
@@ -528,13 +530,12 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
     plan.warnings.append(&mut layout.save(&state, &profile)?);
     let env = layout.env_contents(&profile);
     let manifest = layout.manifest_contents(&state)?;
-    let has_payload = !state.files.is_empty() || !state.skills.is_empty() || !env.is_empty();
-    if has_payload {
-        plan.share = Some(ProfileShare {
-            bundle_dir: layout.bundle_dir.clone(),
-            manifest_id: profile.manifest_id(&configs, &manifest, &env),
-        });
-    }
+    // The profile share is always attached so the guest update helper can
+    // expose its control channel even for an otherwise empty profile.
+    plan.share = Some(ProfileShare {
+        bundle_dir: layout.bundle_dir.clone(),
+        manifest_id: profile.manifest_id(&configs, &manifest, &env),
+    });
     Ok(plan)
 }
 
@@ -878,7 +879,70 @@ OPENAI_API_KEY = "sk-test"
         fs::write(store.path(Harness::Opencode), profile).unwrap();
         let plan = prepare_for_start(&config, &vm).unwrap();
         assert!(plan.warnings.iter().any(|w| w.contains("missing")));
-        assert!(plan.share.is_none());
+        let share = plan.share.expect("the profile share is always attached");
+        assert!(
+            fs::symlink_metadata(share.bundle_dir.join("control"))
+                .unwrap()
+                .is_dir()
+        );
+    }
+
+    #[test]
+    fn empty_profiles_still_attach_a_share_with_a_real_control_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let vm = vm(&config, Harness::Shell);
+        let plan = prepare_for_start(&config, &vm).unwrap();
+        let share = plan.share.expect("empty profiles still get a share");
+        let control = share.bundle_dir.join("control");
+        let metadata = fs::symlink_metadata(&control).unwrap();
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        assert!(share.bundle_dir.join("manifest").is_file());
+
+        // Starting again with files keeps the control directory intact.
+        let source = dir.path().join("opencode.json");
+        fs::write(&source, b"{}").unwrap();
+        let store = ProfileStore::new(&config);
+        fs::write(
+            store.path(Harness::Shell),
+            format!(
+                "version = 1\n[[files]]\nsource = {source:?}\ntarget = \"/root/.config/x\"\n",
+                source = source.to_string_lossy()
+            ),
+        )
+        .unwrap();
+        let plan = prepare_for_start(&config, &vm).unwrap();
+        let share = plan.share.expect("share after files");
+        assert!(
+            fs::symlink_metadata(share.bundle_dir.join("control"))
+                .unwrap()
+                .is_dir()
+        );
+        assert!(share.bundle_dir.join("files").is_dir());
+    }
+
+    #[test]
+    fn a_guest_planted_control_symlink_is_replaced_by_a_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let vm = vm(&config, Harness::Shell);
+        let plan = prepare_for_start(&config, &vm).unwrap();
+        let share = plan.share.unwrap();
+        let control = share.bundle_dir.join("control");
+        let trap = dir.path().join("trap");
+        fs::create_dir(&trap).unwrap();
+        fs::write(trap.join("victim"), b"host").unwrap();
+        fs::remove_dir_all(&control).unwrap();
+        std::os::unix::fs::symlink(&trap, &control).unwrap();
+
+        prepare_for_start(&config, &vm).unwrap();
+        let metadata = fs::symlink_metadata(&control).unwrap();
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(fs::read(trap.join("victim")).unwrap(), b"host");
+        assert!(!trap.join("request.json").exists());
     }
 
     fn make_fifo(path: &Path) {
@@ -1037,6 +1101,7 @@ OPENAI_API_KEY = "sk-test"
             share.bundle_dir.clone(),
             share.bundle_dir.join("files"),
             share.bundle_dir.join("skills"),
+            share.bundle_dir.join("control"),
         ] {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{} must be private", path.display());

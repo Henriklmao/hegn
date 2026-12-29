@@ -18,13 +18,13 @@ use anyhow::{Context, Result, bail};
 /// name could otherwise race a symlink replacement between `symlink_metadata`
 /// and `create_dir_all`/`File::create`. Every operation below is relative to a
 /// held descriptor and uses `O_NOFOLLOW`.
-pub(super) struct DirFd {
+pub(crate) struct DirFd {
     fd: OwnedFd,
     path: std::path::PathBuf,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EntryKind {
+pub(crate) enum EntryKind {
     File,
     Dir,
     Symlink,
@@ -48,7 +48,7 @@ impl DirFd {
     }
 
     /// Open a guest-controlled root without following a replacement symlink.
-    pub(super) fn open_source_root(path: &Path) -> Result<Self> {
+    pub(crate) fn open_source_root(path: &Path) -> Result<Self> {
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -72,7 +72,7 @@ impl DirFd {
         Ok(names)
     }
 
-    pub(super) fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
@@ -88,7 +88,7 @@ impl DirFd {
         self.open_dir_at(name)
     }
 
-    pub(super) fn open_dir_at(&self, name: &OsStr) -> Result<Self> {
+    pub(crate) fn open_dir_at(&self, name: &OsStr) -> Result<Self> {
         let c_name = c_name(name)?;
         let fd = unsafe {
             libc::openat(
@@ -107,7 +107,7 @@ impl DirFd {
         })
     }
 
-    pub(super) fn kind_at(&self, name: &OsStr) -> Result<Option<EntryKind>> {
+    pub(crate) fn kind_at(&self, name: &OsStr) -> Result<Option<EntryKind>> {
         let c_name = c_name(name)?;
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
         let rc = unsafe {
@@ -134,7 +134,7 @@ impl DirFd {
         Ok(Some(kind))
     }
 
-    pub(super) fn open_file_read_at(&self, name: &OsStr) -> Result<fs::File> {
+    pub(crate) fn open_file_read_at(&self, name: &OsStr) -> Result<fs::File> {
         let c_name = c_name(name)?;
         let fd = unsafe {
             libc::openat(
@@ -150,7 +150,7 @@ impl DirFd {
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
-    pub(super) fn create_file_at(&self, name: &OsStr) -> Result<fs::File> {
+    pub(crate) fn create_file_at(&self, name: &OsStr) -> Result<fs::File> {
         let c_name = c_name(name)?;
         let fd = unsafe {
             libc::openat(
@@ -167,7 +167,7 @@ impl DirFd {
         Ok(unsafe { fs::File::from_raw_fd(fd) })
     }
 
-    pub(super) fn rename_at(&self, from: &OsStr, to: &OsStr) -> Result<()> {
+    pub(crate) fn rename_at(&self, from: &OsStr, to: &OsStr) -> Result<()> {
         let from = c_name(from)?;
         let to = c_name(to)?;
         let rc = unsafe {
@@ -184,7 +184,7 @@ impl DirFd {
         Ok(())
     }
 
-    pub(super) fn unlink_at(&self, name: &OsStr) -> Result<()> {
+    pub(crate) fn unlink_at(&self, name: &OsStr) -> Result<()> {
         let name = c_name(name)?;
         let rc = unsafe { libc::unlinkat(self.fd.as_raw_fd(), name.as_ptr(), 0) };
         if rc != 0 {
@@ -202,15 +202,88 @@ impl DirFd {
         Ok(())
     }
 
+    /// Change the mode of a real directory below this descriptor without ever
+    /// following a symlink.
+    ///
+    /// `openat(O_RDONLY | O_DIRECTORY | O_NOFOLLOW)` pins the inode and
+    /// `fchmod` changes the mode on the descriptor itself, so a guest cannot
+    /// race a symlink replacement into the operation. A mode-`0000` directory
+    /// cannot be opened for reading; for that case resolve the name once with
+    /// `fchmodat2(AT_SYMLINK_NOFOLLOW)` and fail closed when the kernel does
+    /// not support it instead of falling back to a symlink-following chmod.
+    pub(crate) fn chmod_dir_at(&self, name: &OsStr, mode: u32) -> Result<()> {
+        let c_name = c_name(name)?;
+        let fd = unsafe {
+            libc::openat(
+                self.fd.as_raw_fd(),
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd >= 0 {
+            let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+            let rc = unsafe { libc::fchmod(owned.as_raw_fd(), mode) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error())
+                    .with_context(|| format!("failed to change permissions of {name:?}"));
+            }
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EACCES) {
+            return Err(err).with_context(|| format!("failed to open directory {name:?}"));
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let rc = unsafe {
+                libc::syscall(
+                    libc::SYS_fchmodat2,
+                    self.fd.as_raw_fd(),
+                    c_name.as_ptr(),
+                    mode,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc == 0 {
+                return Ok(());
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOSYS) {
+                return Err(err)
+                    .with_context(|| format!("failed to change permissions of {name:?}"));
+            }
+        }
+        bail!("refusing to change permissions of unreadable directory {name:?} without fchmodat2")
+    }
+
     /// Recursively remove `name` below this directory descriptor without ever
     /// following symlinks.
-    pub(super) fn remove_entry_at(&self, name: &OsStr) -> Result<()> {
+    pub(crate) fn remove_entry_at(&self, name: &OsStr) -> Result<()> {
+        let mut visited = 0usize;
+        self.remove_entry_at_inner(name, 0, &mut visited)
+    }
+
+    fn remove_entry_at_inner(&self, name: &OsStr, depth: usize, visited: &mut usize) -> Result<()> {
+        if depth > MAX_REMOVE_DEPTH {
+            bail!(
+                "refusing to remove guest directory tree: too deep (max depth {MAX_REMOVE_DEPTH})"
+            );
+        }
+        *visited += 1;
+        if *visited > MAX_REMOVE_ENTRIES {
+            bail!(
+                "refusing to remove guest directory tree: too many entries (max {MAX_REMOVE_ENTRIES})"
+            );
+        }
         match self.kind_at(name)? {
             None => Ok(()),
             Some(EntryKind::Dir) => {
+                // A guest can leave a mode 0000 directory behind; as the owner
+                // of the share we can restore access before opening it.
+                let _ = self.chmod_dir_at(name, 0o700);
                 let child = self.open_dir_at(name)?;
                 for entry in child.entries()? {
-                    child.remove_entry_at(&entry)?;
+                    child.remove_entry_at_inner(&entry, depth + 1, visited)?;
                 }
                 drop(child);
                 self.rmdir_at(name)
@@ -222,9 +295,13 @@ impl DirFd {
     /// Ensure `name` is a real `0700` directory directly below `self`,
     /// replacing any guest-planted symlink or non-directory without ever
     /// traversing it.
-    pub(super) fn ensure_real_dir_at(&self, name: &OsStr) -> Result<Self> {
+    pub(crate) fn ensure_real_dir_at(&self, name: &OsStr) -> Result<Self> {
         match self.kind_at(name)? {
-            Some(EntryKind::Dir) => {}
+            Some(EntryKind::Dir) => {
+                // Repair a mode-0000 directory before `open_dir_at` needs to
+                // traverse it; ignore errors and let the open report them.
+                let _ = self.chmod_dir_at(name, 0o700);
+            }
             Some(_) => self.unlink_at(name)?,
             None => {}
         }
@@ -269,7 +346,7 @@ impl DirFd {
         result
     }
 
-    pub(super) fn sync(&self) -> Result<()> {
+    pub(crate) fn sync(&self) -> Result<()> {
         let rc = unsafe { libc::fsync(self.fd.as_raw_fd()) };
         if rc != 0 {
             return Err(std::io::Error::last_os_error()).context("failed to sync directory");
@@ -278,12 +355,15 @@ impl DirFd {
     }
 }
 
-pub(super) fn temporary_name() -> String {
+pub(crate) fn temporary_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     format!(".hegn-sync-{}-{seq}", std::process::id())
 }
+
+const MAX_REMOVE_DEPTH: usize = 32;
+const MAX_REMOVE_ENTRIES: usize = 4096;
 
 fn c_name(name: &OsStr) -> Result<CString> {
     CString::new(name.as_bytes()).map_err(|_| anyhow::anyhow!("file name contains a NUL byte"))
@@ -497,6 +577,58 @@ pub(super) fn copy_open_source_to_file(
 mod tests {
     use super::*;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    #[test]
+    fn remove_entry_at_rejects_deep_trees() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut nested = dir.path().join("root");
+        fs::create_dir(&nested).unwrap();
+        for level in 0..40 {
+            nested = nested.join(format!("level-{level}"));
+            fs::create_dir(&nested).unwrap();
+        }
+        let root = DirFd::open_root(dir.path()).unwrap();
+        let err = root.remove_entry_at(OsStr::new("root")).unwrap_err();
+        assert!(format!("{err:#}").contains("too deep"), "{err:#}");
+        assert!(dir.path().join("root").is_dir());
+    }
+
+    #[test]
+    fn remove_entry_at_removes_mode_0000_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let outer = dir.path().join("outer");
+        let inner = outer.join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("file"), b"guest").unwrap();
+        fs::set_permissions(&inner, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&outer, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let root = DirFd::open_root(dir.path()).unwrap();
+        root.remove_entry_at(OsStr::new("outer")).unwrap();
+        assert!(!dir.path().join("outer").exists());
+    }
+
+    #[test]
+    fn chmod_dir_at_refuses_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        fs::write(&victim, b"host").unwrap();
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o644)).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+
+        let root = DirFd::open_root(dir.path()).unwrap();
+        assert!(root.chmod_dir_at(OsStr::new("link"), 0o700).is_err());
+        assert_eq!(
+            fs::metadata(&victim).unwrap().permissions().mode() & 0o777,
+            0o644,
+            "chmod must never follow a guest-planted symlink"
+        );
+        assert!(
+            root.chmod_dir_at(OsStr::new("missing"), 0o700).is_err(),
+            "missing entries report an error"
+        );
+    }
 
     #[test]
     fn write_private_creates_0600_files_and_refuses_symlinks() {

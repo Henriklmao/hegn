@@ -27,7 +27,16 @@ pub struct ToolchainPreset {
     pub environment: &'static [(&'static str, &'static str)],
     /// Hard dependencies on other presets, resolved before this one.
     pub requires: &'static [&'static str],
+    /// Shell commands that update this toolchain inside an existing VM.
+    pub update: &'static [&'static str],
 }
+
+const RUST_UPDATE: &[&str] =
+    &["RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo rustup update stable"];
+
+const UV_UPDATE: &[&str] = &["uv self update"];
+
+const SVELTE_UPDATE: &[&str] = &["npm install --global --force --no-fund --no-audit sv"];
 
 const RUST_INSTALL: &[&str] = &[
     "if ! command -v rustc >/dev/null 2>&1 || ! command -v cargo >/dev/null 2>&1; then \
@@ -66,6 +75,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
             ("CARGO_HOME", "/usr/local/cargo"),
         ],
         requires: &[],
+        update: RUST_UPDATE,
     },
     ToolchainPreset {
         slug: "python",
@@ -81,6 +91,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
         install: UV_INSTALL,
         environment: UV_ENVIRONMENT,
         requires: &[],
+        update: UV_UPDATE,
     },
     ToolchainPreset {
         slug: "node",
@@ -90,6 +101,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
         install: &["corepack enable"],
         environment: &[],
         requires: &[],
+        update: &[],
     },
     ToolchainPreset {
         slug: "svelte",
@@ -99,6 +111,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
         install: &["npm i -g sv"],
         environment: &[],
         requires: &["node"],
+        update: SVELTE_UPDATE,
     },
     ToolchainPreset {
         slug: "go",
@@ -108,6 +121,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
         install: &[],
         environment: &[("GOFLAGS", "-mod=mod")],
         requires: &[],
+        update: &[],
     },
     ToolchainPreset {
         slug: "cpp",
@@ -126,6 +140,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
         install: &[],
         environment: &[],
         requires: &[],
+        update: &[],
     },
     ToolchainPreset {
         slug: "java",
@@ -135,6 +150,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
         install: &[],
         environment: &[("JAVA_HOME", "/usr/lib/jvm/java-21-openjdk-amd64")],
         requires: &[],
+        update: &[],
     },
     ToolchainPreset {
         slug: "ml",
@@ -152,6 +168,7 @@ pub const PRESETS: &[ToolchainPreset] = &[
         install: UV_INSTALL,
         environment: UV_ENVIRONMENT,
         requires: &[],
+        update: UV_UPDATE,
     },
 ];
 
@@ -263,6 +280,35 @@ mod tests {
                 );
                 assert!(!value.is_empty(), "{}: empty value for {name}", preset.slug);
             }
+        }
+    }
+
+    #[test]
+    fn preset_update_commands_are_single_line_and_match_the_expected_tools() {
+        for preset in PRESETS {
+            for command in preset.update {
+                assert!(!command.trim().is_empty(), "{}", preset.slug);
+                assert!(!command.contains(['\n', '\r']), "{}", preset.slug);
+            }
+        }
+        assert!(
+            find("rust")
+                .unwrap()
+                .update
+                .iter()
+                .any(|c| c.contains("rustup update stable"))
+        );
+        assert_eq!(find("python").unwrap().update, &["uv self update"]);
+        assert_eq!(find("ml").unwrap().update, &["uv self update"]);
+        assert!(
+            find("svelte")
+                .unwrap()
+                .update
+                .iter()
+                .any(|c| c.contains("npm install --global"))
+        );
+        for slug in ["node", "go", "cpp", "java"] {
+            assert!(find(slug).unwrap().update.is_empty(), "{slug}");
         }
     }
 

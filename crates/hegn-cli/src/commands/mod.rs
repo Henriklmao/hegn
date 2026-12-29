@@ -14,4 +14,5 @@ pub(crate) mod profile;
 pub(crate) mod project;
 pub(crate) mod skill;
 pub(crate) mod snapshot;
+pub(crate) mod update;
 pub(crate) mod vm;

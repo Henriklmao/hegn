@@ -209,6 +209,12 @@ pub struct SnapshotBoot {
     /// Picker name of the VM's primary member.
     #[serde(default)]
     pub primary: Option<String>,
+    /// Epoch of the VM's update state. Missing in older files, which
+    /// deserialize as `0`; only values `> 0` are hashed into the fingerprint so
+    /// epoch `0` stays bit-identical to existing snapshots. After an update or
+    /// rollback advances the epoch, an old snapshot no longer matches.
+    #[serde(default)]
+    pub update_epoch: u64,
 }
 
 impl Default for SnapshotBoot {
@@ -226,6 +232,7 @@ impl Default for SnapshotBoot {
             ssh_public_key_hash: None,
             profile_share: false,
             primary: None,
+            update_epoch: 0,
         }
     }
 }
@@ -300,6 +307,9 @@ pub fn compute_fingerprint(membership: &[SnapshotMember], boot: &SnapshotBoot) -
         );
         hash_field(&mut hasher, "member_kind", kind_label(member.kind));
     }
+    if boot.update_epoch > 0 {
+        hash_field(&mut hasher, "update_epoch", &boot.update_epoch.to_string());
+    }
     hex::encode(hasher.finalize())
 }
 
@@ -371,6 +381,12 @@ pub fn describe_boot_changes(
         changes.push(format!(
             "seed generation {} -> {}",
             recorded.seed_generation, current.seed_generation
+        ));
+    }
+    if recorded.update_epoch != current.update_epoch {
+        changes.push(format!(
+            "update epoch {} -> {}",
+            recorded.update_epoch, current.update_epoch
         ));
     }
     if recorded.network_mode != current.network_mode {
@@ -548,6 +564,7 @@ mod tests {
             ssh_public_key_hash: Some(SSH_KEY_HASH.into()),
             profile_share: true,
             primary: Some("parser".into()),
+            update_epoch: 0,
         }
     }
 
@@ -660,11 +677,42 @@ mod tests {
                 primary: Some("cli".into()),
                 ..boot()
             },
+            SnapshotBoot {
+                update_epoch: 1,
+                ..boot()
+            },
         ];
         for variant in variants {
             let other = compute_fingerprint(&membership(), &variant);
             assert_ne!(base, other, "{variant:?}");
         }
+    }
+
+    #[test]
+    fn epoch_zero_keeps_the_old_fingerprint_and_a_nonzero_epoch_changes_it() {
+        // `boot()` records epoch 0, matching snapshots written before the field
+        // existed. The fingerprint must stay identical to an explicit zero.
+        let base = compute_fingerprint(&membership(), &boot());
+        let explicit_zero = SnapshotBoot {
+            update_epoch: 0,
+            ..boot()
+        };
+        assert_eq!(base, compute_fingerprint(&membership(), &explicit_zero));
+
+        let epoch_one = SnapshotBoot {
+            update_epoch: 1,
+            ..boot()
+        };
+        assert_ne!(base, compute_fingerprint(&membership(), &epoch_one));
+
+        let epoch_two = SnapshotBoot {
+            update_epoch: 2,
+            ..boot()
+        };
+        assert_ne!(
+            compute_fingerprint(&membership(), &epoch_one),
+            compute_fingerprint(&membership(), &epoch_two)
+        );
     }
 
     #[test]
@@ -728,6 +776,7 @@ mod tests {
             ssh_public_key_hash: Some("9".repeat(64)),
             profile_share: false,
             primary: Some("cli".into()),
+            update_epoch: 5,
         };
         let mut current_members = membership();
         current_members[0].tag = "hegn-prj-9".into();
@@ -750,6 +799,7 @@ mod tests {
             "network index 3 -> 5",
             "seed version 13 -> 12",
             "seed generation 0 -> 7",
+            "update epoch 0 -> 5",
             "network mode guarded -> off",
             "ssh user hegn -> root",
             &format!("ssh public key {SSH_KEY_HASH} -> {}", "9".repeat(64)),
@@ -768,6 +818,17 @@ mod tests {
             describe_boot_changes(&recorded, &membership(), &recorded, &membership()),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn an_update_epoch_change_is_named() {
+        let recorded = boot();
+        let current = SnapshotBoot {
+            update_epoch: 4,
+            ..boot()
+        };
+        let changes = describe_boot_changes(&recorded, &membership(), &current, &membership());
+        assert_eq!(changes, vec!["update epoch 0 -> 4"]);
     }
 
     #[test]
@@ -821,6 +882,40 @@ mod tests {
         let loaded: SnapshotMeta = serde_json::from_str(&legacy_named).unwrap();
         assert_eq!(loaded.vm(), Some("rust"));
         assert!(!loaded.is_legacy());
+    }
+
+    #[test]
+    fn update_epoch_defaults_to_zero_and_round_trips() {
+        let mut raw = serde_json::to_value(meta()).unwrap();
+        let boot_fields = raw["boot"].as_object_mut().unwrap();
+        boot_fields.remove("update_epoch");
+
+        let loaded: SnapshotMeta = serde_json::from_value(raw).unwrap();
+        let recorded = loaded.boot.as_ref().unwrap();
+        assert_eq!(recorded.update_epoch, 0);
+        assert!(
+            loaded.fingerprint_matches(&compute_fingerprint(&loaded.membership, recorded)),
+            "epoch 0 must keep the fingerprint compatible"
+        );
+
+        let mut epoch_meta = meta();
+        let mut epoch_boot = (**epoch_meta.boot.as_ref().unwrap()).clone();
+        epoch_boot.update_epoch = 7;
+        epoch_meta.boot_fingerprint =
+            Some(compute_fingerprint(&epoch_meta.membership, &epoch_boot));
+        epoch_meta.boot = Some(Box::new(epoch_boot));
+        let json = serde_json::to_string(&epoch_meta).unwrap();
+        let round_tripped: SnapshotMeta = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            round_tripped.boot.as_ref().unwrap().update_epoch,
+            7,
+            "{json}"
+        );
+        assert_eq!(round_tripped, epoch_meta);
+        assert!(round_tripped.fingerprint_matches(&compute_fingerprint(
+            &round_tripped.membership,
+            round_tripped.boot.as_ref().unwrap(),
+        )));
     }
 
     #[test]

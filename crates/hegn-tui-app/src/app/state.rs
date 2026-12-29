@@ -1,7 +1,7 @@
 //! Dashboard and VM state: loading project lists, filters, selection and the
 //! periodic poll.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -91,6 +91,9 @@ impl App {
             scroll: 0,
             toast: None,
             pending_apply: BTreeSet::new(),
+            update_states: BTreeMap::new(),
+            update_busy: BTreeSet::new(),
+            pending_update_attach: None,
             download: None,
             provision: None,
             pending_launch: None,
@@ -134,6 +137,7 @@ impl App {
         };
         app.rebuild_project_entry_index();
         app.refresh_guest_paths();
+        app.refresh_update_states();
         app
     }
 
@@ -810,6 +814,7 @@ impl App {
             self.vm.socket = None;
         }
         self.refresh_health();
+        self.refresh_update_states();
     }
 
     pub fn focus_next(&mut self) {
@@ -1155,6 +1160,15 @@ impl App {
         items
     }
 
+    /// Whether the open update modal is waiting on a background check or apply
+    /// and therefore shows a live spinner.
+    fn update_modal_animating(&self) -> bool {
+        matches!(
+            &self.modal,
+            Some(Modal::Updates(state)) if state.checking || state.busy
+        )
+    }
+
     /// Whether the UI has an active spinner, download, provisioning progress,
     /// attached console, or toast that requires regular tick wakeups.
     pub fn needs_animation_tick(&self) -> bool {
@@ -1169,6 +1183,7 @@ impl App {
             || self.clone_modal.is_some()
             || self.pending_launch.is_some()
             || !self.busy_jobs.is_empty()
+            || self.update_modal_animating()
     }
 
     /// Advance one tick. Returns `true` when visible state changed and the
@@ -1182,7 +1197,8 @@ impl App {
             || self.ssh_attach_in_flight.is_some()
             || self.clone_modal.is_some()
             || self.pending_launch.is_some()
-            || !self.busy_jobs.is_empty();
+            || !self.busy_jobs.is_empty()
+            || self.update_modal_animating();
         if self.tick.is_multiple_of(40) {
             self.refresh_vms();
             changed = true;
@@ -2012,5 +2028,36 @@ mod tests {
             false
         });
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn update_modal_check_and_apply_keep_animation_ticks_alive() {
+        let (_dir, mut app) = test_app();
+        app.finish_project_scan();
+        assert!(!app.needs_animation_tick());
+
+        let mut modal = UpdateModalState::from_state(
+            "demo",
+            &hegn_agent::update::UpdateState::default(),
+            false,
+        );
+        modal.checking = true;
+        modal.loaded = false;
+        app.modal = Some(Modal::Updates(modal));
+        assert!(app.needs_animation_tick());
+        assert!(app.poll());
+
+        if let Some(Modal::Updates(modal)) = app.modal.as_mut() {
+            modal.checking = false;
+            modal.loaded = true;
+            modal.busy = true;
+        }
+        assert!(app.needs_animation_tick(), "busy apply animates too");
+        assert!(app.poll());
+
+        if let Some(Modal::Updates(modal)) = app.modal.as_mut() {
+            modal.busy = false;
+        }
+        assert!(!app.needs_animation_tick());
     }
 }

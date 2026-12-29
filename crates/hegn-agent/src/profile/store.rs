@@ -331,6 +331,7 @@ impl ProfileStore {
                     .iter()
                     .map(|(name, value)| (name.to_string(), value.to_string()))
                     .collect(),
+                update: preset.update.iter().map(|c| c.to_string()).collect(),
                 ..Profile::default()
             },
             None => Profile::default(),
@@ -387,6 +388,11 @@ fn merge_profile(
     for (name, value) in source.environment {
         target.environment.insert(name, value);
     }
+    for command in source.update {
+        if !target.update.iter().any(|existing| existing == &command) {
+            target.update.push(command);
+        }
+    }
 
     let mut file_targets: HashSet<String> = target
         .files
@@ -427,6 +433,15 @@ fn is_regular_file(path: &Path) -> bool {
     fs::symlink_metadata(path)
         .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
         .unwrap_or(false)
+}
+
+/// Deterministic path of the per-VM profile bundle exported to the guest.
+///
+/// This resolves the layout without writing profile files or copying skills;
+/// callers that need the bundle contents use
+/// [`super::sync::prepare_for_start`].
+pub fn bundle_dir(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
+    Ok(ProfileLayout::new(config, vm)?.bundle_dir)
 }
 
 pub(super) struct ProfileLayout {
@@ -826,10 +841,67 @@ mod tests {
     }
 
     #[test]
+    fn presets_contribute_update_commands_and_user_overrides_append_deduped() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let store = ProfileStore::new(&config);
+        let rust = store.resolve(&config_vm(&["rust"])).unwrap();
+        assert_eq!(
+            rust.profile.update,
+            vec![
+                "RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo rustup update stable"
+                    .to_string()
+            ]
+        );
+
+        fs::create_dir_all(store.configs_dir()).unwrap();
+        fs::write(
+            store.config_path("rust"),
+            b"version = 1\nupdate = [\"rustup update stable\", \"cargo install-update -a\"]\n",
+        )
+        .unwrap();
+        let resolved = store.resolve(&config_vm(&["rust"])).unwrap();
+        assert_eq!(
+            resolved.profile.update.last().map(String::as_str),
+            Some("cargo install-update -a")
+        );
+        assert_eq!(
+            resolved
+                .profile
+                .update
+                .iter()
+                .filter(|c| c.as_str() == "rustup update stable")
+                .count(),
+            1,
+            "duplicate commands are merged once"
+        );
+
+        let python = store.resolve(&config_vm(&["python"])).unwrap();
+        assert_eq!(python.profile.update, vec!["uv self update".to_string()]);
+        let node = store.resolve(&config_vm(&["node"])).unwrap();
+        assert!(node.profile.update.is_empty());
+    }
+
+    #[test]
     fn old_state_files_without_profiles_still_load() {
         let state: ProfileState =
             serde_json::from_str(r#"{"version":1,"harness":"opencode","files":[],"skills":[]}"#)
                 .unwrap();
         assert!(state.profiles.is_empty());
+    }
+
+    #[test]
+    fn bundle_dir_is_the_deterministic_profile_bundle_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let vm = VmConfig {
+            name: "demo".into(),
+            ..VmConfig::default()
+        };
+
+        let path = bundle_dir(&config, &vm).unwrap();
+        assert_eq!(path, config.vms_dir.join("demo/profile/bundle"));
+        assert_eq!(path, bundle_dir(&config, &vm).unwrap());
+        assert!(!path.join("manifest").exists());
     }
 }

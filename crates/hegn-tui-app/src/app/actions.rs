@@ -76,6 +76,7 @@ impl App {
                             | Modal::ProjectConfig(_)
                             | Modal::AddProject(_)
                             | Modal::Quit(_)
+                            | Modal::Updates(_)
                     )
                 ) {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
@@ -416,10 +417,14 @@ impl App {
             ActionId::ToggleForkMode => self.fork_key(KeyCode::Tab),
             ActionId::ToggleReadOnly => self.assign_key(KeyCode::Char('r')),
             ActionId::Close => {
-                self.modal = None;
                 self.scroll_hover = false;
                 self.scroll_dragging = false;
-                Vec::new()
+                if matches!(self.modal, Some(Modal::Updates(_))) {
+                    self.close_update_modal()
+                } else {
+                    self.modal = None;
+                    Vec::new()
+                }
             }
             ActionId::Pane1 => {
                 self.focus_pane(1);
@@ -459,6 +464,88 @@ impl App {
                 Vec::new()
             }
             ActionId::GitCheckpoint => self.git_checkpoint(),
+            ActionId::CheckUpdates => self.check_updates_action(),
+            ActionId::ApplyUpdates => self.open_apply_updates_action(),
+            ActionId::UpdateStatus => self.open_update_status_action(),
+            ActionId::UpdateModalUp => {
+                if let Some(Modal::Updates(state)) = self.modal.as_mut() {
+                    state.move_cursor(-1);
+                }
+                Vec::new()
+            }
+            ActionId::UpdateModalDown => {
+                if let Some(Modal::Updates(state)) = self.modal.as_mut() {
+                    state.move_cursor(1);
+                }
+                Vec::new()
+            }
+            ActionId::UpdateModalToggle => {
+                if let Some(Modal::Updates(state)) = self.modal.as_mut()
+                    && !state.busy
+                {
+                    let row = state.cursor;
+                    state.toggle(row);
+                }
+                Vec::new()
+            }
+            ActionId::UpdateModalToggleMajor => {
+                if let Some(Modal::Updates(state)) = self.modal.as_mut()
+                    && !state.busy
+                {
+                    state.toggle(UpdateModalState::ROW_MAJOR);
+                }
+                Vec::new()
+            }
+            ActionId::UpdateModalApply => {
+                let Some(Modal::Updates(state)) = self.modal.as_mut() else {
+                    return Vec::new();
+                };
+                if state.busy {
+                    return Vec::new();
+                }
+                let selection = state.selected_categories();
+                if selection.is_empty() {
+                    state.error = Some("select at least one update category".to_string());
+                    return Vec::new();
+                }
+                let vm = state.vm.clone();
+                let package_scope = state.package_scope();
+                let allow_major = state.allow_major;
+                state.busy = true;
+                state.checking = false;
+                state.error = None;
+                self.update_busy.insert(vm.clone());
+                vec![Effect::ApplyUpdates {
+                    vm,
+                    selection,
+                    package_scope,
+                    allow_major,
+                }]
+            }
+            ActionId::UpdateModalClose => {
+                self.scroll_hover = false;
+                self.scroll_dragging = false;
+                if matches!(self.modal, Some(Modal::Updates(_))) {
+                    self.close_update_modal()
+                } else {
+                    Vec::new()
+                }
+            }
+            ActionId::UpdateModalRetry => {
+                if let Some(Modal::Updates(state)) = self.modal.as_mut()
+                    && !state.busy
+                    && !state.checking
+                {
+                    let vm = state.vm.clone();
+                    state.checking = true;
+                    state.loaded = false;
+                    state.error = None;
+                    state.note = None;
+                    vec![Effect::CheckUpdates { vm }]
+                } else {
+                    Vec::new()
+                }
+            }
         }
     }
 

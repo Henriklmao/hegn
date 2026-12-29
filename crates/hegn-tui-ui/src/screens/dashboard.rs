@@ -255,7 +255,8 @@ fn render_vm_list(frame: &mut Frame, app: &App, area: Rect) -> Vec<RowHit> {
             Style::default().fg(TEXT)
         };
         let state_color = if vm.state == "running" { GREEN } else { YELLOW };
-        lines.push(Line::from(vec![
+        let update_badge = app.update_badge(&vm.name);
+        let mut spans = vec![
             Span::styled(" ⬢ ", style),
             Span::styled(vm.name.clone(), style),
             Span::styled(
@@ -274,7 +275,21 @@ fn render_vm_list(frame: &mut Frame, app: &App, area: Rect) -> Vec<RowHit> {
                     Style::default().fg(MUTED)
                 },
             ),
-        ]));
+        ];
+        if let Some(badge) = update_badge {
+            let badge_color = if badge == "↻" { GREEN } else { YELLOW };
+            spans.push(Span::styled(
+                format!("  {badge}"),
+                if selected {
+                    style
+                } else {
+                    Style::default()
+                        .fg(badge_color)
+                        .add_modifier(Modifier::BOLD)
+                },
+            ));
+        }
+        lines.push(Line::from(spans));
         hits.push(RowHit {
             rect: Rect {
                 x: inner.x,
@@ -406,6 +421,41 @@ mod tests {
         assert!(text.contains("vms (1)"), "{text}");
         assert!(text.contains("⬢ rust"), "{text}");
         assert_eq!(hits.vms.len(), 1);
+    }
+
+    #[test]
+    fn dashboard_vm_rows_show_update_badges() {
+        use hegn_agent::update::{PackageSummary, UpdateEntries, UpdateState};
+
+        let (_dir, mut app) = app();
+        app.vms = vec![vm_summary(&app)];
+        app.focus = Focus::Vms;
+        let (text, _) = render(&app);
+        assert!(!text.contains('↑'), "{text}");
+        assert!(!text.contains('↻'), "{text}");
+
+        app.update_states.insert(
+            "rust".into(),
+            UpdateState {
+                entries: UpdateEntries {
+                    packages: PackageSummary {
+                        security: 1,
+                        regular: 2,
+                        names: Vec::new(),
+                    },
+                    ..UpdateEntries::default()
+                },
+                checked_at: Some(chrono::Utc::now()),
+                ..UpdateState::default()
+            },
+        );
+        let (text, _) = render(&app);
+        assert!(text.contains("↑3"), "{text}");
+
+        app.update_busy.insert("rust".into());
+        let (text, _) = render(&app);
+        assert!(text.contains('↻'), "{text}");
+        assert!(!text.contains("↑3"), "an in-flight apply wins the badge");
     }
 
     #[test]

@@ -13,10 +13,13 @@ use anyhow::{Context, Result, bail};
 use hegn_config::Config;
 use hegn_config::vm::VmConfig;
 
+use crate::provenance;
+
 /// Ensure the VM has a private root filesystem and return its path.
 ///
-/// The first start copies (or reflinks) the global image into the VM. A
-/// pre-existing explicit image is never copied; a missing one is an error.
+/// The first start copies (or reflinks) the global image into the VM and
+/// records its base image provenance. A pre-existing explicit image is never
+/// copied; a missing one is an error.
 pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     let dest = vm.rootfs_path(config);
     if crate::is_regular_file(&dest) {
@@ -65,6 +68,7 @@ pub fn prepare_rootfs(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
     }
     result?;
     grow_rootfs(config, &dest)?;
+    provenance::write(config, vm)?;
     Ok(dest)
 }
 
@@ -163,6 +167,7 @@ fn grow_rootfs(config: &Config, path: &Path) -> Result<()> {
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
+    use crate::provenance::{self, BASE_IMAGE_PROVENANCE_VERSION, BaseImageFreshness};
     use hegn_config::vm::VmConfig;
 
     fn config(dir: &Path) -> Config {
@@ -195,6 +200,82 @@ mod tests {
         assert_eq!(fs::read(&cfg.rootfs_image).unwrap(), b"rootfs-bytes");
         // A second call reuses the same private copy.
         assert_eq!(prepare_rootfs(&cfg, &vm("demo")).unwrap(), rootfs);
+    }
+
+    #[test]
+    fn prepare_rootfs_records_base_image_provenance_for_a_new_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.rootfs_image = dir.path().join("base.qcow2");
+        cfg.cloud_init = false;
+        fs::write(&cfg.rootfs_image, b"rootfs-bytes").unwrap();
+        let vm = vm("demo");
+
+        let rootfs = prepare_rootfs(&cfg, &vm).unwrap();
+
+        let record_path = provenance::path(&cfg, &vm);
+        assert!(record_path.is_file(), "{}", record_path.display());
+        let record = provenance::load(&cfg, &vm).unwrap().unwrap();
+        assert_eq!(record.version, BASE_IMAGE_PROVENANCE_VERSION);
+        assert_eq!(record.rootfs_url, cfg.rootfs_url);
+        assert_eq!(record.rootfs_sha256, cfg.rootfs_sha256);
+        assert_eq!(record.kernel_url, cfg.kernel_url);
+        assert_eq!(record.kernel_sha256, cfg.kernel_sha256);
+        assert_eq!(record.rootfs_artifact, "base.qcow2");
+        assert_eq!(
+            record.kernel_artifact,
+            cfg.kernel_image
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        );
+        assert_eq!(record.rootfs_format, cfg.rootfs_format);
+        assert_eq!(
+            provenance::freshness(Some(&record), &cfg),
+            BaseImageFreshness::Current
+        );
+
+        let raw_before = fs::read(&record_path).unwrap();
+        assert_eq!(prepare_rootfs(&cfg, &vm).unwrap(), rootfs);
+        assert_eq!(fs::read(&record_path).unwrap(), raw_before);
+        assert_eq!(provenance::load(&cfg, &vm).unwrap(), Some(record));
+    }
+
+    #[test]
+    fn prepare_rootfs_leaves_an_explicit_vm_image_without_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.rootfs_image = dir.path().join("base.qcow2");
+        cfg.cloud_init = false;
+        fs::write(&cfg.rootfs_image, b"base").unwrap();
+        let explicit = dir.path().join("custom.qcow2");
+        fs::write(&explicit, b"custom").unwrap();
+        let mut vm = vm("demo");
+        vm.rootfs_image = Some(explicit.clone());
+
+        let rootfs = prepare_rootfs(&cfg, &vm).unwrap();
+
+        assert_eq!(rootfs, explicit);
+        assert!(!provenance::path(&cfg, &vm).exists());
+        assert_eq!(provenance::load(&cfg, &vm).unwrap(), None);
+    }
+
+    #[test]
+    fn prepare_rootfs_keeps_an_existing_vm_without_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = config(dir.path());
+        cfg.cloud_init = false;
+        let vm = vm("demo");
+        let existing = vm.rootfs_path(&cfg);
+        fs::create_dir_all(existing.parent().unwrap()).unwrap();
+        fs::write(&existing, b"existing-rootfs").unwrap();
+
+        assert_eq!(prepare_rootfs(&cfg, &vm).unwrap(), existing);
+
+        assert!(!provenance::path(&cfg, &vm).exists());
+        assert_eq!(provenance::load(&cfg, &vm).unwrap(), None);
+        assert_eq!(fs::read(&existing).unwrap(), b"existing-rootfs");
     }
 
     #[test]

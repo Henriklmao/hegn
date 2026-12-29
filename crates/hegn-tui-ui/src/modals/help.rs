@@ -242,6 +242,12 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 cli: "hegn config edit vm <vm>",
             },
             HelpRow {
+                keys: "u",
+                mouse: "click “updates”",
+                action: "Check for guest updates",
+                cli: "hegn update check --vm <vm>",
+            },
+            HelpRow {
                 keys: "n",
                 mouse: "click “new”",
                 action: "New snapshot or VM",
@@ -281,6 +287,12 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 mouse: "wheel",
                 action: "Move in a candidate list",
                 cli: "—",
+            },
+            HelpRow {
+                keys: "↑/↓ Space m a",
+                mouse: "click hint",
+                action: "Update modal: select, toggle, major, apply",
+                cli: "hegn update apply",
             },
         ],
     },

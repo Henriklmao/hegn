@@ -8,7 +8,7 @@ use std::path::{Component, Path};
 
 use anyhow::{Result, bail};
 
-use super::{MAX_ENV_VALUE, MAX_TARGET_LEN};
+use super::{MAX_ENV_VALUE, MAX_TARGET_LEN, MAX_UPDATE_COMMAND_LEN};
 
 pub use hegn_shared::paths::expand_home;
 
@@ -111,6 +111,29 @@ pub(super) fn validate_env(name: &str, value: &str) -> Result<()> {
     }
     if value.contains(['\0', '\n', '\r']) {
         bail!("environment value for {name} must be a single line without NUL bytes");
+    }
+    Ok(())
+}
+
+pub(super) fn validate_update_command(command: &str) -> Result<()> {
+    if command.is_empty() {
+        bail!("update command cannot be empty");
+    }
+    if command.trim() != command {
+        bail!("update command must not have leading or trailing whitespace");
+    }
+    if command.len() > MAX_UPDATE_COMMAND_LEN {
+        bail!("update command is too long (max {MAX_UPDATE_COMMAND_LEN} bytes)");
+    }
+    if command.contains(['\n', '\r']) {
+        bail!("update command must be a single line");
+    }
+    if command.chars().any(|ch| {
+        (ch.is_control() && ch != '\t')
+            || matches!(ch, '\u{2028}' | '\u{2029}')
+            || (ch.is_whitespace() && !matches!(ch, ' ' | '\t'))
+    }) {
+        bail!("update command contains control characters or Unicode line separators");
     }
     Ok(())
 }
@@ -247,6 +270,57 @@ mod tests {
         std::fs::write(&real, b"x").unwrap();
         assert!(validate_source(&real).is_ok());
         assert!(validate_source(&dir.path().join("missing")).is_ok());
+    }
+
+    #[test]
+    fn update_commands_accept_single_line_commands() {
+        assert!(validate_update_command("rustup update stable").is_ok());
+        assert!(validate_update_command("npm install -g sv\t# tab is allowed").is_ok());
+        assert!(validate_update_command("echo normal space").is_ok());
+        let longest = "x".repeat(MAX_UPDATE_COMMAND_LEN);
+        assert!(validate_update_command(&longest).is_ok());
+    }
+
+    #[test]
+    fn update_commands_reject_empty_newlines_controls_and_long_values() {
+        for bad in [
+            "",
+            "   ",
+            " leading",
+            "trailing ",
+            "two\nlines",
+            "two\rlines",
+            "nul\u{0}byte",
+            "bell\u{7}",
+            "delete\u{7f}",
+            "line\u{2028}separator",
+            "paragraph\u{2029}separator",
+            "non\u{a0}breaking space",
+            "ideographic\u{3000}space",
+        ] {
+            assert!(
+                validate_update_command(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        let too_long = "x".repeat(MAX_UPDATE_COMMAND_LEN + 1);
+        assert!(validate_update_command(&too_long).is_err());
+    }
+
+    #[test]
+    fn profiles_validate_update_commands_and_the_count() {
+        let mut profile = Profile::default();
+        profile.update = vec!["uv self update".into()];
+        assert!(profile.validate().is_ok());
+
+        let too_long = "x".repeat(MAX_UPDATE_COMMAND_LEN + 1);
+        for bad in ["".to_string(), "multi\nline".to_string(), too_long] {
+            profile.update = vec![bad.clone()];
+            assert!(profile.validate().is_err(), "{bad:?} must be rejected");
+        }
+
+        profile.update = vec!["cmd".into(); super::super::MAX_UPDATE_COMMANDS + 1];
+        assert!(profile.validate().is_err());
     }
 
     #[test]

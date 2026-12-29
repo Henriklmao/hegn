@@ -36,6 +36,16 @@ fn main() -> ExitCode {
             }
         };
     }
+    // The detached automatic update worker checks and applies guest updates.
+    if hegn::vm::manager::update_worker::requested() {
+        return match hegn::vm::manager::update_worker::run_from_current_args() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("hegn updatewatch: {err:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     // The host-shutdown hook checkpoints running VMs without stopping them.
     if hegn::vm::manager::shutdown::requested() {
         return match hegn::vm::manager::shutdown::run_from_current_args() {

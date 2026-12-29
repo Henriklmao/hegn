@@ -10,6 +10,7 @@ pub mod constants;
 pub mod launch;
 pub mod pins;
 pub mod presets;
+pub mod updates;
 pub mod validate;
 pub mod vm;
 
@@ -34,6 +35,7 @@ pub use self::types::{
     BackendKind, Harness, LocalEndpoint, NetworkMode, QuitAction, RootfsFormat, SecurityMode,
     VirtiofsSandbox,
 };
+pub use self::updates::{BackupMode, EffectiveUpdates, UpdateConfig, UpdateMode, VmUpdates};
 pub use self::validate::{
     safe_mount, safe_package_name, safe_profile_name, safe_token, validate_local_endpoints,
     validate_project_name,
@@ -163,6 +165,8 @@ pub struct Config {
     /// What the TUI does when the user quits.
     pub quit_action: QuitAction,
     pub security: SecurityMode,
+    /// Automatic guest update policy.
+    pub updates: UpdateConfig,
 }
 
 impl Config {

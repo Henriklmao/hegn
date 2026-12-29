@@ -15,7 +15,8 @@ mod run;
 pub use self::args::{
     Cli, Commands, CompletionCommands, CompletionShell, CompletionValueKind, ConfigCommands,
     ForkModeArg, ImageCommands, LegacyMappingCommands, LogCommands, NetworkCommands,
-    ProfileCommands, ProjectCommands, SkillCommands, SnapshotCommands, VmCommands,
+    ProfileCommands, ProjectCommands, SkillCommands, SnapshotCommands, UpdateCategoryArg,
+    UpdateCommands, VmCommands,
 };
 pub use self::commands::doctor::check_command_for_test;
 pub use self::run::{load_config, run};

@@ -49,11 +49,10 @@ impl ConfigForm {
 mod tests {
     use super::*;
     use crate::form::ConfigForm;
-    use crate::form::test_support::{global_config, select};
-    use crate::form::{ConfigField, ConfigKind};
-    use hegn_config::Config;
-    use hegn_config::Harness;
+    use crate::form::test_support::{global_config, select, select_on_page};
+    use crate::form::{ConfigField, ConfigKind, ConfigPage};
     use hegn_config::vm::{VmConfig, VmStore};
+    use hegn_config::{BackupMode, Config, Harness, UpdateConfig, UpdateMode, VmUpdates};
 
     #[test]
     fn saving_writes_the_global_config_and_clears_dirty() {
@@ -118,5 +117,191 @@ mod tests {
             .load("demo")
             .unwrap();
         assert_eq!(reloaded.vcpus, 4);
+    }
+
+    #[test]
+    fn saving_persists_update_settings_and_roundtrips() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut form = ConfigForm::global(global_config(dir.path()), path.clone());
+        assert!(form.select_page_number(4));
+
+        select_on_page(&mut form, ConfigPage::Updates, ConfigField::UpdateMode);
+        form.adjust(1);
+        select_on_page(&mut form, ConfigPage::Updates, ConfigField::UpdateInterval);
+        form.adjust(1);
+        select_on_page(
+            &mut form,
+            ConfigPage::Updates,
+            ConfigField::UpdatePromptOnAttach,
+        );
+        form.activate();
+        select_on_page(&mut form, ConfigPage::Updates, ConfigField::UpdateBackup);
+        form.adjust(1);
+        select_on_page(
+            &mut form,
+            ConfigPage::Updates,
+            ConfigField::UpdateBackupKeep,
+        );
+        form.adjust(1);
+        select_on_page(
+            &mut form,
+            ConfigPage::Updates,
+            ConfigField::UpdateAllowMajor,
+        );
+        form.activate();
+        assert!(form.save().is_some());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("[updates]"), "{raw}");
+        assert!(raw.contains("mode = \"security\""), "{raw}");
+        assert!(raw.contains("check_interval_hours = 25"), "{raw}");
+        assert!(raw.contains("prompt_on_attach = false"), "{raw}");
+        assert!(raw.contains("backup = \"none\""), "{raw}");
+        assert!(raw.contains("backup_keep = 2"), "{raw}");
+        assert!(raw.contains("allow_major = true"), "{raw}");
+
+        let saved = Config::load_from(&path).unwrap();
+        assert_eq!(
+            saved.updates,
+            UpdateConfig {
+                mode: UpdateMode::Security,
+                check_interval_hours: 25,
+                prompt_on_attach: false,
+                backup: BackupMode::None,
+                backup_keep: 2,
+                allow_major: true,
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_update_values_are_rejected_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut form = ConfigForm::global(global_config(dir.path()), path.clone());
+        if let Draft::Global(config) = &mut form.draft {
+            config.updates.backup_keep = 6;
+        }
+        assert!(form.save().is_none());
+        assert!(
+            form.error
+                .as_ref()
+                .is_some_and(|error| error.contains("backup_keep")),
+            "{:?}",
+            form.error
+        );
+        assert!(!path.exists(), "an invalid policy must not be written");
+
+        if let Draft::Global(config) = &mut form.draft {
+            config.updates.backup_keep = 1;
+            config.updates.check_interval_hours = 0;
+        }
+        assert!(form.save().is_none());
+        assert!(
+            form.error
+                .as_ref()
+                .is_some_and(|error| error.contains("check_interval_hours")),
+            "{:?}",
+            form.error
+        );
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn vm_update_overrides_are_persisted_and_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = global_config(dir.path());
+        let vm = VmConfig::from_config(&config, "demo", None);
+        let mut form = ConfigForm::vm(vm, config.clone());
+        let path = form.path.clone();
+
+        select(&mut form, ConfigField::UpdateMode);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "Off");
+        select(&mut form, ConfigField::UpdateInterval);
+        form.adjust(1);
+        for _ in 0..23 {
+            form.adjust(1);
+        }
+        assert_eq!(form.value(ConfigField::UpdateInterval), "24");
+        assert!(form.save().is_some());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("[updates]"), "{raw}");
+        assert!(raw.contains("mode = \"off\""), "{raw}");
+        assert!(raw.contains("check_interval_hours = 24"), "{raw}");
+        let reloaded = VmStore::new(&config).load("demo").unwrap();
+        assert_eq!(
+            reloaded.updates,
+            Some(VmUpdates {
+                mode: Some(UpdateMode::Off),
+                check_interval_hours: Some(24),
+            })
+        );
+    }
+
+    #[test]
+    fn vm_without_update_overrides_writes_no_updates_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = global_config(dir.path());
+        let vm = VmConfig::from_config(&config, "demo", None);
+        let mut form = ConfigForm::vm(vm, config.clone());
+        let path = form.path.clone();
+        assert!(form.save().is_some());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("updates"), "{raw}");
+        let reloaded = VmStore::new(&config).load("demo").unwrap();
+        assert!(reloaded.updates.is_none());
+    }
+
+    #[test]
+    fn clearing_vm_update_overrides_omits_the_updates_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = global_config(dir.path());
+        let mut vm = VmConfig::from_config(&config, "demo", None);
+        vm.updates = Some(VmUpdates {
+            mode: Some(UpdateMode::Prompt),
+            check_interval_hours: Some(24),
+        });
+        let mut form = ConfigForm::vm(vm, config.clone());
+        let path = form.path.clone();
+
+        select(&mut form, ConfigField::UpdateMode);
+        form.adjust(1);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::UpdateMode), "inherit");
+        select(&mut form, ConfigField::UpdateInterval);
+        for _ in 0..24 {
+            form.adjust(-1);
+        }
+        assert_eq!(form.value(ConfigField::UpdateInterval), "inherit");
+        assert!(form.save().is_some());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(!raw.contains("updates"), "{raw}");
+        let reloaded = VmStore::new(&config).load("demo").unwrap();
+        assert!(reloaded.updates.is_none());
+    }
+
+    #[test]
+    fn invalid_vm_update_overrides_are_rejected_on_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = global_config(dir.path());
+        let mut vm = VmConfig::from_config(&config, "demo", None);
+        vm.updates = Some(VmUpdates {
+            mode: None,
+            check_interval_hours: Some(0),
+        });
+        let mut form = ConfigForm::vm(vm, config);
+        assert!(form.save().is_none());
+        assert!(
+            form.error
+                .as_ref()
+                .is_some_and(|error| error.contains("check_interval_hours")),
+            "{:?}",
+            form.error
+        );
     }
 }

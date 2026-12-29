@@ -48,6 +48,10 @@ On VM start with `auto_resume = true`, hegn restores the newest `autosave` check
 fingerprint** matches. If none matches (or restore fails), hegn cold-boots and logs the reason in
 `run/hegn.log`. Paused VMs are skipped by the autosave loop.
 
+While a guest update is running, the host holds `run/update.lock`. The autosave worker skips a
+checkpoint and logs `autosnapshot: skipped while an update is running` instead of snapshotting
+mid-update.
+
 ---
 
 ## Idle suspend
@@ -64,7 +68,9 @@ After `idle_timeout_secs` of continuous idle the worker checkpoints the guest, s
 `suspended.json` next to `vm.toml` with `reason = "idle"` and the checkpoint name. Any SSH
 connection, a CPU reading above the threshold, a paused/stopped VMM, an unreadable `/proc` probe or
 a missing guest IP resets the timer; uncertainty always counts as activity. The checkpoint and
-marker let a later start or attach resume the guest instead of cold-booting.
+marker let a later start or attach resume the guest instead of cold-booting. Idle workers skip
+their action and reset the idle timer while `run/update.lock` is held, so a VM is never suspended
+during an update or rollback.
 
 ## Checkpoint on host shutdown
 
@@ -131,6 +137,13 @@ Each snapshot hashes the exact VMM device tree under fingerprint domain `hegn-sn
 - `network_index`, `network_mode` (`off` vs `guarded`), profile-share presence
 - `seed_version`, `seed_generation` (advanced by `hegn vm apply`), `ssh_user`, and client public
   key SHA-256
+- `update_epoch` from `<vm>/updates.json`, but only when greater than `0` (see below)
+
+The profile share is now always attached at `/run/hegn/profile` (the guest update helper needs its
+`control/` channel even when no profile files are configured). This flips profile-share presence
+for VMs that previously had no profile payload, invalidating their snapshots once after the
+upgrade. Seed version `17` also changes every VM's seed identity so existing VMs install the update
+helper on their next cold boot or `hegn vm apply`; old snapshots cold-boot once.
 
 **What happens on mismatch:**
 
@@ -141,6 +154,23 @@ Each snapshot hashes the exact VMM device tree under fingerprint domain `hegn-sn
 Assigning/unassigning projects, changing `primary`, editing vCPU/RAM/network mode/SSH user, or
 running `hegn vm apply` invalidates prior snapshots. Take a fresh manual snapshot after `apply` if
 needed.
+
+### Update epoch
+
+`updates.json` carries `update_epoch` (initially `0`). It is copied into the snapshot boot metadata
+and hashed into the fingerprint only when it is greater than zero. That keeps epoch `0` snapshots
+bit-identical to snapshots from before update support, so the epoch field itself does not
+invalidate old snapshots; the one-time profile-share and seed-version change described above is
+separate. After any update or rollback the epoch is greater than zero and older snapshots no
+longer match.
+
+Every real update apply attempt and every rollback advances the epoch: a successful apply, a guest
+harness rollback, a host restore of the pre-update backup (or failure without a backup), and
+`hegn update rollback <vm>`. Dry runs do not. Once the epoch changes, older snapshots no longer
+match the current fingerprint: automatic resume skips them and cold-boots, and manual
+`hegn snapshot restore` refuses with the changed field `update epoch <old> -> <new>`. The update
+lock (`run/update.lock`) is held across apply and rollback — including a stop/restore/restart
+rollback — so neither the idle worker nor autosave takes a checkpoint while an update is active.
 
 ### Legacy v1 & pre-SSH snapshots
 
