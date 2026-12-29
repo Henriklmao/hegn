@@ -5,6 +5,7 @@ Code. A **profile** gives it your API keys, config files and skills. A **launch
 command** starts it in a terminal.
 
 - [Harness presets](#harness-presets)
+- [Updating harnesses and toolchains](#updating-harnesses-and-toolchains)
 - [Profiles and API keys](#profiles-and-api-keys)
 - [Skill sync](#skill-sync)
 - [Launch commands](#launch-commands)
@@ -47,6 +48,80 @@ with commas. `hegn vm profiles` lists the built-in and your own.
   configs or the install commands change. A package-only change does not
   re-download the toolchains.
 - Provisioning needs working DNS and the guarded network.
+
+---
+
+## Updating harnesses and toolchains
+
+The guest update helper checks and updates installed harnesses and declared
+toolchains. Checks and applies happen only on request (`hegn update` or the TUI
+update modal) unless `[updates] mode = "security"` enables automatic security
+updates while the VM is idle; see [Configuration](configuration.md#automatic-updates).
+A missing helper (for example after upgrading hegn) requires a VM restart or
+`hegn vm apply <vm>` to install the new seed.
+
+### Harnesses
+
+| Harness | Update mechanism | Notes |
+| --- | --- | --- |
+| `opencode` | npm `opencode-ai` | Version read from `npm list -g`, latest from npm, applied with `npm install --global` and verified with `--version`. |
+| `claude-code` | npm `@anthropic-ai/claude-code` | Same npm path. |
+| `codex` | npm `@openai/codex` | Same npm path. |
+| `pi` | npm `@earendil-works/pi-coding-agent` | Same npm path. |
+| `gemini-cli` | npm `@google/gemini-cli` | Same npm path. |
+| `aider` | pip `aider-chat` | Version from `pip show`, latest from PyPI, applied with `pip install --upgrade`, verified with `--version`. |
+| `prime-agent` | Installer script (manual) | Reported with `manual_only = true` and `available = "installer"`; never applied automatically. A manual harness apply reruns the installer. |
+| `shell` | — | No harness update. |
+
+For npm and pip harnesses, a failed verification reinstalls the previous
+version and reports `rolled_back` instead of claiming success.
+
+### Semver and major gating
+
+Versions are parsed as `major.minor.patch` (optional leading `v`; `-pre`/`+build`
+suffixes are ignored). Upgrades that change the major version, and versions that
+cannot be parsed, require an explicit opt-in: `--major` on `hegn update apply`,
+`allow_major = true` in `[updates]`, or the modal's major toggle (`m`). Major
+upgrades are **never** applied automatically. In `mode = "security"` only
+harness **patch** updates (same major.minor, higher patch) are eligible, in
+addition to apt security packages; minor/major harness updates wait for a
+manual apply.
+
+### Toolchains
+
+Built-in toolchain configs carry fixed update commands:
+
+| Config | Update command |
+| --- | --- |
+| `rust` | `RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo rustup update stable` |
+| `python`, `ml` | `uv self update` |
+| `svelte` | `npm install --global --force --no-fund --no-audit sv` |
+| `node`, `go`, `cpp`, `java` | — (their packages are covered by apt package updates) |
+
+The helper checks Rust via `rustup check`, `uv` against the latest GitHub
+release, and Svelte via `sv --version`/npm. Toolchains are never applied by
+automatic security updates; they are applied only by a manual update.
+
+Custom or overridden toolchain configs in `~/.config/hegn/profiles/configs/<slug>.toml`
+can opt in with the same optional `update = [...]` field:
+
+```toml
+version = 1
+update  = ["cargo install-update -a"]
+```
+
+Each entry must be one static shell command: non-empty, no leading/trailing
+whitespace, at most 1024 bytes, no newlines, and no control characters except
+tabs. There are at most 64 commands. Commands are validated on the host when the
+profile is loaded and inserted verbatim into the root-run helper script; runtime
+requests never contribute command text. When a user config extends a built-in
+preset, its commands are appended to the preset's commands (deduplicated).
+
+A custom config **without** `update` (and no built-in commands) is not updated by
+the helper and never appears as an available toolchain update or automatic
+prompt. A custom config with `update` is included in the plan; its version check
+is generic (the helper reports it as available) and applies the declared
+commands.
 
 ---
 
@@ -94,6 +169,7 @@ sync_back = true
 | `[environment]` | Environment variables for guest login shells. |
 | `[[files]]` | A file or directory copied into the guest on every start. `mode` is optional. |
 | `[[skills]]` | A skill directory copied into the guest. `sync_back` allows `skills sync-back`. |
+| `update` | Optional list of static, one-line update commands for this profile's toolchain (max 64, at most 1024 bytes each); without it there is no automatic update or prompt for that config. |
 
 - Host `source` paths may start with `~`.
 - Guest `target` paths must be absolute and under `/root`, `/home`, `/etc`,

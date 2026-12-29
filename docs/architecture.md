@@ -16,8 +16,9 @@ must keep, and how it fails. User documentation starts at
 - **Processes:** `hegn` (UI and orchestration, may exit while the VM keeps
   running), `cloud-hypervisor` (one per VM), `virtiofsd` (one per exported
   project), `hegn __console-relay` (one per VM, owns the serial log),
-  optional checkpoint/idle/shutdown workers (`__autosnapshot`, `__idlewatch`,
-  `__shutdown-checkpoint`) and `ssh` (one per interactive session).
+  optional checkpoint/idle/shutdown/update workers (`__autosnapshot`,
+  `__idlewatch`, `__shutdown-checkpoint`, `__updatewatch`) and `ssh` (one per
+  interactive session).
 - **State:** config in `~/.config/hegn/`; private project registry and serial
   logs in `~/.local/state/hegn/`; VMs, snapshots and images in
   `~/.local/share/hegn/`. Runtime sockets live in `<vm>/run/` (mode `0700`).
@@ -46,6 +47,12 @@ must keep, and how it fails. User documentation starts at
 | Serial relay, logs, attach bar, console | `crates/hegn-session/src/relay/`, `crates/hegn-session/src/logs/`, `crates/hegn-session/src/attach_bar/`, `crates/hegn-vm/src/console/` |
 | Harness profiles and skills | `crates/hegn-agent/src/profile/` |
 | Guest provisioning script | `crates/hegn-agent/src/provision/` |
+| Guest update plan, protocol, helper script | `crates/hegn-agent/src/update/` (`model.rs`, `protocol.rs`, `control.rs`, `plan.rs`, `script.rs`) |
+| Update policy schema | `crates/hegn-config/src/updates.rs` |
+| Host update orchestration, state, backups, lock, worker | `crates/hegn-vm/src/manager/` (`update.rs`, `update_state.rs`, `backup.rs`, `update_lock.rs`, `update_worker.rs`) |
+| Base image provenance and pin updates | `crates/hegn-images/src/provenance.rs`, `crates/hegn-images/src/update.rs` |
+| Host tool update inspection | `crates/hegn-diagnostics/src/host_tools.rs` |
+| TUI update state and modal | `crates/hegn-tui-app/src/app/updates.rs` |
 | Launch commands, tmux/herdr | `crates/hegn-agent/src/launch/` |
 | Command guardrails (tirith-core) | `crates/hegn-security/src/` |
 | Image pins, downloads, rootfs growth | `crates/hegn-config/src/pins.rs`, `crates/hegn-images/src/`, `crates/hegn-images/src/rootfs/` |
@@ -103,8 +110,9 @@ HOST (Linux, KVM)
 ```
 
 **Guest view.** One virtio-fs mount per exported project below `/projects`
-(`guest_projects_base`), one of them the VM's primary. An optional share at
-`/run/hegn/profile` carries the VM's private profile and skill copy.
+(`guest_projects_base`), one of them the VM's primary. The share at
+`/run/hegn/profile` is always attached and carries the VM's private profile and
+skill copy plus the `control/` directory for the guest update helper.
 
 **Network.** Every VM has a control TAP `hegnc<i>` (SSH only). It has no default
 route, DNS, forwarding or masquerade. With `network = "guarded"` the guest also
@@ -144,6 +152,7 @@ never gets write access to completed checkpoints.
 | `hegn __console-relay` | Sole client of the serial socket; appends the log; serves attach | Until VMM exit or stop |
 | `hegn __autosnapshot` | Periodic checkpoint worker | Until stop or VMM exit |
 | `hegn __idlewatch` | Idle-VM detector that checkpoints and stops the VM | Until stopped or disabled |
+| `hegn __updatewatch` | Detached per-VM update checker and idle security updater | Until VM stops/exits or updates disabled |
 | `hegn __shutdown-checkpoint` | Host-shutdown hook that checkpoints running VMs | One-shot at host shutdown |
 
 One `virtiofsd` per exported member, one VMM and one relay per VM. Worktrees
@@ -160,13 +169,14 @@ lets the children outlive it. It forgets the `Child` handles only after
 | `cloud-hypervisor.sock`, `serial.sock` | VMM REST API and guest serial sockets |
 | `console.sock` | Relay socket used by the TUI and `--serial` attach |
 | `virtiofs-<i>.sock`, `profile-virtiofs.sock` | vhost-user sockets per member and for the profile |
-| `*.pid` | Last known pids: VMM, relay, each virtiofsd, profile daemon, autosave |
+| `*.pid` | Last known pids: VMM, relay, each virtiofsd, profile daemon, autosave, idle, update worker (`updatewatch.pid`) |
 | `session.json` | Session record (`guest_ip`, `ssh_user`, pids, start time) |
 | `membership.json` | Members exported by this boot (tag, path, guest path, read-only, kind) |
 | `cloud-init.img` | NoCloud seed; public boot configuration only |
-| `cloud-hypervisor.log`, `console-relay.log`, `autosave.log` | Process stderr and VMM log |
+| `cloud-hypervisor.log`, `console-relay.log`, `autosave.log`, `updatewatch.log` | Process stderr and VMM log |
 | `hegn.log` | Timestamped lifecycle diagnostics (`0600`) |
 | `hegn.lock` | `flock` for lifecycle operations |
+| `update.lock` | `flock` serializing host update operations (`0600`); held across apply/rollback and kept across a rollback stop/start |
 | `stale-<timestamp>/` | Archived runtime files from an unreadable or older session |
 
 `membership.json` is written atomically. `stop` kills daemons from that manifest,
@@ -194,8 +204,13 @@ after `vm stop`.
 | `~/.local/state/hegn/projects.toml` | Private project registry (membership, read-only, kind, lineage) | `0600`, lock beside it |
 | `~/.local/state/hegn/logs/` | Serial logs | `0700`, files `0600` |
 | `~/.local/state/hegn/state.json` | Recent and hidden projects | user default |
+| `~/.local/state/hegn/host-tools.json` | Cached read-only host tool update report | `0600`, read up to 256 KiB |
 | `~/.local/share/hegn/snapshots/` | Completed snapshots; `.staging/` is the only VMM write path | `0700`, files `0600` |
-| `~/.local/share/hegn/vms/<vm>/` | `vm.toml`, `run/`, `ssh/`, private rootfs, `workspaces/` | `0700` |
+| `~/.local/share/hegn/vms/<vm>/` | `vm.toml`, `run/`, `ssh/`, private rootfs, `backups/`, `updates.json`, `base-image.json`, `profile/bundle/`, `workspaces/` | `0700` |
+| `~/.local/share/hegn/vms/<vm>/backups/` | Pre-update reflink rootfs backups | dir `0700`, files `0600` |
+| `~/.local/share/hegn/vms/<vm>/updates.json` | Persisted update state, fingerprint, epoch and last apply | `0600`, read up to 256 KiB |
+| `~/.local/share/hegn/vms/<vm>/base-image.json` | Base image provenance record | `0600`, read up to 32 KiB |
+| `~/.local/share/hegn/vms/<vm>/profile/bundle/control/` | Guest update control files | dir `0700` |
 | `~/.local/share/hegn/vms/<vm>/ssh/` | Client key, public key, `known_hosts`; never exported | dir `0700`, key `0600` |
 | `~/.local/share/hegn/images/` | Kernel and rootfs | files `0600` |
 | `~/Projects/hegn/` | Projects and import symlinks | user default |
@@ -212,19 +227,19 @@ Every path can be overridden in `config.toml` or by environment variables
 | `crates/hegn/` | Binary entry point and thin facade over the domain crates | Keeps the `hegn` binary and historic facade re-exports stable |
 | `crates/hegn-cli/` | Clap surface, per-command handlers, text/JSON output, completion script generation | Every TUI operation has a CLI form; hidden `instance` only prints the v2 mapping |
 | `crates/hegn-completions/` | Shell detection, install paths and completion install helpers | Script generation stays in `hegn-cli`; `hegn-tui` does not depend on the CLI |
-| `crates/hegn-config/` | Schema, defaults, env overrides, validation, presets, launch schema, pins, constants; the settings editor lives in `hegn-tui-app` | Unknown keys rejected; HTTPS URLs and 64-hex SHA-256 only; `form/` edits a working copy and writes only on `Ctrl-S` |
+| `crates/hegn-config/` | Schema, defaults, env overrides, validation, presets, launch schema, update policy (`updates.rs`), pins + `PIN_HISTORY`, constants; the settings editor lives in `hegn-tui-app` | Unknown keys rejected; HTTPS URLs and 64-hex SHA-256 only; `updates.rs` validates `1..=720` intervals and `1..=5` backup retention; per-VM overrides inherit global values |
 | `crates/hegn-project/` | Discovery, create, import, clone, fork, assign, delete, resolve, git summaries, session state | Registry is authoritative; import only creates a symlink; dangerous targets refused |
 | `crates/hegn-project/src/registry.rs` | Private `projects.toml` (version 2) | `0600`, `O_NOFOLLOW`, atomic writes, `flock`; unique names and paths; no nesting except a named worktree |
 | `crates/hegn-project/src/workspace.rs` | Clone and worktree forks | Clone is `git clone --local` under `vms/<vm>/workspaces/`; worktree must be a real member of its writable parent |
 | `crates/hegn-security/` | `tirith-core` integration and workspace guardrails | Every exported member mount is a workspace root; scanner fails closed beyond its depth and size budget |
 | `crates/hegn-network/` | Control and data TAP pools, nftables, marker, boot unit | Root-owned marker v3; anti-spoof; control TAP has no egress; data TAP is public HTTP(S)/DNS only |
 | `crates/hegn-config/src/vm/` | `vm.toml` model (version 2) and `VmStore` | Name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes |
-| `crates/hegn-vm/src/manager/` | Lifecycle, lock, boot plan, membership manifest, session record, autosave, repair | One lock per VM; preflight before spawn; every error path kills all daemons |
+| `crates/hegn-vm/src/manager/` | Lifecycle, lock, boot plan, membership manifest, session record, autosave, idle, repair, update orchestration/state/backups/worker | One lifecycle lock per VM plus separate `run/update.lock`; preflight before spawn; every error path kills all daemons; backups are reflink-only and private |
 | `crates/hegn-vm/src/hypervisor/` | Typed REST client over `/api/v1` | Frames by `Content-Length` or chunked encoding; bounded responses; pause, resume, info, snapshot only |
-| `crates/hegn-cloud-init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud |
+| `crates/hegn-cloud-init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block, guest update helper install | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud; `SEED_VERSION` 17 binds update plan/helper into seed identity |
 | `crates/hegn-vm/src/virtiofs/` | virtiofsd argv and process construction | One daemon per member; directory canonicalized; always sandboxed; `--cache never` |
-| `crates/hegn-images/src/rootfs/` | Per-VM disk growth | Sparse raw growth; qcow2 virtual size grown in place; floor of 16 GiB |
-| `crates/hegn-images/` | Streaming download, SHA-256 verify, install and asset status | Pins live in `hegn-config`; HTTPS only; checksum before rename; 4 GiB cap; no overwrite without `--force` |
+| `crates/hegn-images/src/rootfs/` | Per-VM disk growth and provenance recording | Sparse raw growth; qcow2 virtual size grown in place; floor of 16 GiB; new copy writes `base-image.json` |
+| `crates/hegn-images/` | Streaming download, SHA-256 verify, install, asset status, provenance and pin-update planning | Pins live in `hegn-config`; HTTPS only; checksum before rename; 4 GiB cap; no overwrite without `--force`; pin update never touches customized values; config backups `0600` |
 | `crates/hegn-session/src/ssh/` | Per-VM OpenSSH identity and fixed client argv | `-F /dev/null`, `IdentitiesOnly`, per-VM `known_hosts`, `BatchMode`, no agent or TCP forwarding; no serial fallback |
 | `crates/hegn-vm/src/console/` | Serial transport over the relay socket, attach bar wiring | Verifies VMM and relay before attaching; `--no-bar` for full-screen guests |
 | `crates/hegn-session/src/attach_bar/` | Status-bar overlay and output gate | Clamps DECSTBM; never splits an escape sequence or UTF-8 character |
@@ -233,12 +248,14 @@ Every path can be overridden in `config.toml` or by environment variables
 | `crates/hegn-session/src/snapshot/` | Snapshot metadata, boot fingerprint, restore selection | Sanitized names; atomic metadata; legacy snapshots never restored or pruned |
 | `crates/hegn-project/src/state/` | Recent and hidden-project persistence | Atomic tmp + rename |
 | `crates/hegn-session/src/terminal/` | ANSI-aware scrollback for the embedded view | Strips CSI/OSC; caps line bytes and scrollback |
-| `crates/hegn-agent/src/profile/` | Harness profiles, toolchain configs, bundle, skill sync | Source, target, mode and env validated; skills seeded once per VM; sync-back skips symlinks and special files |
-| `crates/hegn-agent/src/provision/` | First-boot install plan and script | Static install commands; package names validated; versioned fingerprints gate re-provisioning |
+| `crates/hegn-agent/src/profile/` | Harness profiles, toolchain configs, `update` command lists, always-attached bundle, skill sync | Source, target, mode, env and update commands validated (`<=64`, single line, `<=1024` bytes); skills seeded once per VM; sync-back skips symlinks; bundle always has real `0700` `control/` |
+| `crates/hegn-agent/src/update/` | Guest update model, wire protocol, host `DirFd` control channel, deterministic plan and generated helper script/unit | Only static plan values enter the script; requests carry enums/ids only; results bounded to 64 KiB and strictly deserialized; stale ids ignored |
+| `crates/hegn-agent/src/provision/` | First-boot install plan, script, shared apt helpers (`helpers.rs`) | Static install commands; package names validated; versioned fingerprints gate re-provisioning; provisioning and update helper share DNS/apt/IPv4/lock functions |
 | `crates/hegn-agent/src/launch/` | Named agent commands and terminal integrations | External commands run in the guest over SSH; `auto` prefers herdr, then tmux |
 | `crates/hegn-diagnostics/src/doctor/` | Host checks and automatic setup plan (CLI and TUI) | Required vs optional checks; setup is idempotent and touches only hegn-owned state |
+| `crates/hegn-diagnostics/src/host_tools.rs` | Read-only local host tool version/package update inspection and cache (`host-tools.json`) | No root, no network sync, no installs; doctor reports cached updates as informational only |
 | `crates/hegn-diagnostics/src/benchmark/` | Measured host cost (RSS, disk, snapshot estimate) | Deletes only its own `hegn-benchmark-*` projects |
-| `crates/hegn-tui-app/src/app/` | State machine, modals, keys, mouse, effects; `form/` is the settings editor | Pure state transitions; side effects returned as `Effect` |
+| `crates/hegn-tui-app/src/app/` | State machine, modals, keys, mouse, effects, update modal/badges (`updates.rs`); `form/` is the settings editor | Pure state transitions; side effects returned as `Effect`; update modal closes record `prompted_fingerprint` |
 | `crates/hegn-tui-ui/` | Ratatui renderer | Pure; returns hit rectangles; modals tested with `TestBackend` |
 | `crates/hegn-tui/` | Terminal guard, event loop, background jobs | Restores the terminal on every exit path; scans and downloads run off the UI thread |
 | `crates/hegn-shared/` | fs, process, path, text and numeric helpers | No domain imports, so there are no cycles |
@@ -267,7 +284,8 @@ Every path can be overridden in `config.toml` or by environment variables
    stops and reports their pid.
 6. Create the session log, then give the VM a private rootfs (reflink or copy),
    grown to the 16 GiB floor.
-7. Materialize the harness profile into `<vm>/profile/bundle/` (see §5.6).
+7. Materialize the harness profile into `<vm>/profile/bundle/`, including a real
+   `0700` `control/` directory; the profile share is always attached (see §5.6).
 8. If the newest autosave's boot fingerprint matches, restore it; otherwise log
    why and cold boot.
 9. Ensure the per-VM SSH identity (`ssh/id_ed25519`, regenerated if corrupt).
@@ -276,10 +294,12 @@ Every path can be overridden in `config.toml` or by environment variables
     slot index `network_index` is stored so restores keep the same devices.
 11. Write the NoCloud seed (`cloud_init = true`): serial autologin for
     recovery, one mount per member below `guest_projects_base`, the profile mount,
-    the harness preset oneshot, control and data netplan (static, by MAC), the
-    public-key-only sshd drop-in, and the authorized key for `ssh_user`.
-    Member mounts sit in one marked `/etc/fstab` block that `hegn-mounts.service`
-    rewrites on every boot.
+    the harness preset oneshot, the generated `/usr/local/sbin/hegn-update`
+    helper and `hegn-update.service` unit, control and data netplan (static, by
+    MAC), the public-key-only sshd drop-in, and the authorized key for
+    `ssh_user`. The update plan id and helper script are part of the seed
+    identity (`SEED_VERSION` 17). Member mounts sit in one marked `/etc/fstab`
+    block that `hegn-mounts.service` rewrites on every boot.
 12. Spawn one sandboxed `virtiofsd` per member plus the optional profile daemon,
     and wait for each socket.
 13. Spawn Cloud Hypervisor with an explicit argv: API and serial sockets, kernel,
@@ -289,8 +309,9 @@ Every path can be overridden in `config.toml` or by environment variables
     sysfs rule per TAP.
 14. Start the detached relay. Its stderr goes to `run/console-relay.log`.
 15. Wait until `vm.info` reports `Running`. Write pid files, `membership.json`
-    and `session.json` (with `guest_ip` and `ssh_user`), start the autosave
-    worker, release the lock.
+    and `session.json` (with `guest_ip` and `ssh_user`), spawn the autosave,
+    idle and update workers, release the lock. The update worker performs the
+    first due check asynchronously; `vm start` never waits for it.
 
 On any failure every daemon and the VMM are killed and run links removed. The
 serial log is **kept** and `run/hegn.log` gets a diagnostic line. If the session
@@ -325,6 +346,11 @@ record cannot be written, the VM is torn down rather than left unmanageable.
 - An SSH refusal, an authentication failure or a missing `guest_ip`/`ssh_user`
   is a hard error that names `--serial` and `hegn vm apply`. It never drops to
   the serial relay.
+- On a TTY without `--json`, `open`/`attach`/`launch`/`vm shell` print one
+  stderr hint line when stored state has pending guest updates and the effective
+  mode is not `"off"`. It is local only and never triggers a check or boot.
+- In the TUI, attach paths are gated by the update modal (§8) when the policy
+  allows prompting and a new guest update fingerprint is pending.
 
 ### 5.3 Stop (`hegn vm stop`)
 
@@ -353,11 +379,17 @@ automatic checkpoints beyond `snapshot_keep`. It exits when the VMM disappears.
 changes the VMM device tree: ordered membership (tag, canonical path, slug,
 read-only, kind), vCPUs, memory, rootfs path and format, `network_index`, profile
 share presence, `seed_version`, `network_mode`, `seed_generation`, `ssh_user`,
-and a hash of the client public key.
+a hash of the client public key, and `update_epoch` from `updates.json` **only
+when greater than zero** (epoch `0` stays bit-identical to legacy snapshots).
+The profile share is always present, and `SEED_VERSION` 17 changes seed identity,
+so upgrades may invalidate pre-update snapshots once (cold boot).
 
 **Automatic resume** selects the newest autosave whose fingerprint matches. Any
 mismatch, a missing member, a changed resource or identity, or an older domain
 is logged and the VM cold boots. Manual and legacy snapshots are never selected.
+A manual restore refuses with changed fields (including `update epoch`).
+Autosave and idle workers skip their action while `run/update.lock` is held, so
+no snapshot is taken during an update or rollback.
 
 **Restore** (`hegn snapshot restore`):
 
@@ -444,18 +476,20 @@ NTP.
 2. On start, `crates/hegn-agent/src/profile/` loads `profiles/<harness>.toml`,
    resolves `vm.profiles` (built-in presets plus `profiles/configs/<slug>.toml`,
    with `requires` ordered topologically), validates every package, source, target,
-   mode and env entry, and materializes `<vm>/profile/bundle/`. Packages union;
-   environment keys override; file and skill targets that conflict keep the
-   earlier source and warn.
+   mode, env and `update` command, and materializes `<vm>/profile/bundle/`.
+   Packages union; environment keys override; update commands append deduplicated;
+   file and skill targets that conflict keep the earlier source and warn. The
+   bundle always carries a real `0700` `control/` directory.
 3. Config files are copied fresh on every start. A skill directory is seeded only
    when its per-VM copy does not exist, so guest-created skills survive reboots.
    A root-owned leftover bundle from `sudo` is replaced when empty; otherwise the
    error names the exact `sudo rm -rf` to run.
 4. The bundle has a tab-separated `manifest`, an `env.sh` and the copies. The
    host-side mapping stays outside the exported directory.
-5. A second `virtiofsd` exports only `bundle/` at `/run/hegn/profile`. The guest
-   script `/usr/local/sbin/hegn-apply-profile` runs on every boot, before the
-   install marker check.
+5. A second `virtiofsd` exports only `bundle/` at `/run/hegn/profile` and is
+   always started, even for an empty profile, so the update control channel is
+   reachable. The guest script `/usr/local/sbin/hegn-apply-profile` runs on
+   every boot, before the install marker check.
 6. The provisioner (`crates/hegn-agent/src/provision/`) grows the root
    filesystem, waits for DNS, retries `apt-get`, installs toolchain configs in a
    `toolchains` stage, and emits `hegn-progress:` JSON lines on the serial
@@ -479,6 +513,21 @@ hashing it, with a 4 GiB cap and connect/overall timeouts; delete the temporary
 on mismatch or I/O error; fsync, rename over the destination, and set `0600`.
 `hegn images verify` re-hashes installed files and exits 1 on mismatch.
 
+When `prepare_rootfs` creates a VM's private rootfs copy, it writes
+`<vm>/base-image.json` (`0600`, atomic, symlink-safe) with the source rootfs and
+kernel URLs/SHA-256 values, artifact names, format and timestamp. Freshness
+compares rootfs/kernel URL+SHA-256 and rootfs format with current config; a
+missing record is `unknown`, not outdated.
+
+`hegn images update` classifies configured kernel/rootfs pairs against the
+compiled-in pin and `PIN_HISTORY`: current, outdated (matches a historical
+default, advanced to the current URL/SHA-256/format and default artifact path),
+or customized (never rewritten). A changing plan writes a `0600`
+`config.toml.bak-<timestamp>` (counter on collision), refuses symlinked or
+non-regular configs, rewrites atomically, and prints that comments may be lost;
+`--check` writes nothing. Missing images are downloaded/verified unless
+`--no-download`. It never rebuilds VMs; provenance makes them report outdated.
+
 ### 5.8 Doctor
 
 `doctor::run` performs cheap, blocking checks and returns required and optional
@@ -497,6 +546,11 @@ the legacy-state reports. Other checks:
 - **legacy:** `legacy instance dirs`, `legacy snapshots`, `legacy project keys`
   and `deprecated config keys` are informational (`!`). They never change the
   exit code and never delete anything.
+- **host tool updates:** reads the cached `state_dir/host-tools.json` from the
+  last `hegn update check` and reports available updates as informational (`!`)
+  only; it never fails doctor and never installs anything. Host tool probing is
+  read-only and local (binary `--version`, package owner, local upgrade list)
+  for `cloud-hypervisor`, `virtiofsd` and `hegn` across pacman/apt/dnf.
 
 The TUI opens the doctor on first launch when a required check fails, on VM
 start or attach failure, and from `!`. `s` (setup) runs `hegn doctor --fix`
@@ -505,6 +559,100 @@ download and verify images, and configure the network through `pkexec` (or
 `sudo`). Setup also installs `hegn-network.service` so the guard returns after
 reboot. Repairs refuse system trees (`/etc`, `/usr`, `/var/lib`, `/root`, …) and
 any ancestor that is not owned by the user or root.
+
+### 5.9 Automatic updates
+
+**Policy and state.** `hegn-config/src/updates.rs` defines the global
+`[updates]` table (`mode`, `check_interval_hours`, `prompt_on_attach`, `backup`,
+`backup_keep`, `allow_major`) and `VmUpdates` overrides (`mode`,
+`check_interval_hours`) stored in `vm.toml`. `hegn-vm/src/manager/update_state.rs`
+persists `<vm>/updates.json` (`0600`, atomic, 256 KiB read cap) with the check
+result, guest-only `fingerprint` (hash of harness/package/toolchain updates;
+base image and host tools excluded), `prompted_fingerprint`,
+`auto_blocked_fingerprint`, `last_apply`, `update_epoch` and `reason`. The host
+merges guest-returned entries with base-image freshness and cached host tools
+at check time.
+
+**Plan and guest helper.** `hegn-agent/src/update/plan.rs` builds a
+deterministic plan for the VM's harness and every resolved profile with
+non-empty `update` commands; a stable `plan_id` hashes the plan. `plan.rs` /
+`script.rs` render static `/usr/local/sbin/hegn-update` (`0700`) and
+`hegn-update.service` (`0644`, enabled after provisioning, poll every 2 s,
+`Restart=always`). Only validated plan values are interpolated. Cloud-init
+installs them and binds the plan id/script into the seed identity
+(`SEED_VERSION` 17), so changing the plan or updating hegn makes the next cold
+boot / `vm apply` re-provision the helper. `hegn-agent/src/provision/helpers.rs`
+shares DNS/IPv4/apt lock/retry helpers between provisioning and updates. The
+helper keeps state in `/var/lib/hegn/`, guards requests with `flock`, suppresses
+replayed ids, and emits `hegn-update:` JSON progress lines on the serial console.
+
+**Control channel.** The profile bundle's `control/` directory
+(`/run/hegn/profile/control`, `0700`) is always created and repaired through
+descriptor-relative helpers. Host writes `request.json` atomically via `DirFd`
+and `O_NOFOLLOW`: version, random 32-hex `id`, operation enum
+(`check|apply|sync|thaw`), category enums, package scope and `allow_major` —
+never package names or shell fragments. The guest writes `helper.json`
+(version + `plan_id`) and `result.json` with the same id. The host reads results
+via `DirFd`/`O_NOFOLLOW`, bounded to 64 KiB (helper 4 KiB), strictly
+deserialized, ignores stale ids/versions, and removes request/result only on a
+fresh matching result. Guest text is displayed, never executed. A missing or
+mismatched helper reports `helper_ready: false` with a restart / `hegn vm apply`
+hint; a running VM upgraded from an older seed must be restarted once.
+
+**Apply, backups and rollback.** `hegn-vm/src/manager/update.rs` requires a
+running VM, takes `run/update.lock`, verifies the helper plan id, and for
+`backup = "reflink"` sends `sync`/`fsfreeze --freeze /` (with a 60 s auto-thaw
+watchdog), `FICLONE`s the rootfs to `<vm>/backups/rootfs-<timestamp>-<id>.<ext>`
+(`0600`, `0700` dir), then sends `thaw` before applying. A reflink failure
+aborts before any change; there is no full-copy fallback. `backup = "none"` is
+the explicit opt-out. Apply sends the selected categories in fixed order
+(harness → packages → toolchains), with apt `--only-upgrade`, kernel/grub/shim
+exclusions, no `autoremove`, and harness verification; a failed npm/pip harness
+verification reinstalls the previous version and reports `rolled_back`.
+Successful apply prunes backups to `backup_keep` and increments `update_epoch`.
+On a non-rolled-back failure or timeout with a backup, the host stops the VM
+without a snapshot, restores the backup atomically, increments the epoch,
+restarts it, and records `update_epoch`/`last_apply`; the lock stays held across
+that stop/restart. A
+failed/rolled-back attempt sets `auto_blocked_fingerprint` so the worker does
+not retry the same fingerprint automatically. `hegn update rollback <vm>`
+restores the newest backup (stopping/restarting a running VM), keeps the
+backup, increments the epoch, clears the error and blocks that fingerprint.
+`backup.rs` only lists regular `rootfs-*.{qcow2,raw}` files and refuses paths
+outside `<vm>/backups/`.
+
+**Triggers and workers.** `start` spawns `hegn __updatewatch --vm <name>`
+unless the effective mode is `off` or cloud-init is disabled; the worker runs
+detached, with `run/updatewatch.pid`/`updatewatch.log`, and exits when the VM
+is stopped/deleted or updates are disabled. It wakes every 15 s, checks when
+`check_interval_hours` has elapsed, and uses exponential backoff starting at
+10 minutes, capped at 30 minutes, after failures; a missing/stale helper is
+deferred rather than retried tightly. In `mode = "security"` it auto-applies
+only apt security packages and non-major, non-manual harness patch updates, and
+only while the VM is idle: no established SSH connection to the guest IP on
+port 22 and VMM CPU at or below `idle_cpu_percent` for a 30 s grace period
+(probe errors count as activity). Toolchains and major upgrades are never
+auto-applied, and a completed auto-apply (including rollback) waits 30 minutes.
+Stopped VMs are never booted for checks or updates; CLI and TUI report them
+from local state. `start.rs`/`stop.rs`/`cleanup.rs` terminate verified worker
+pids so leftovers never affect the next boot. `autosave.rs`/`idle.rs` skip
+while `update.lock` is held; the lock file is deliberately kept across runtime
+cleanup during rollback.
+
+**CLI, TUI and reporting.** `hegn update status` is local-only (policy, state,
+backups, base image, cached host tools); `check` refreshes host tools and asks
+running VMs via the helper; `apply` / `rollback` implement the flows above;
+`hegn images update` advances old default pins and records provenance freshness;
+CLI attach paths print one stderr hint on a TTY (not with `--json`, not when
+mode is `off`). The TUI loads persisted state for badges (`↑N` pending, `↻`
+applying), gates attach on a new fingerprint when `prompt_on_attach` is enabled,
+runs due checks with a spinner, and opens the `Updates` modal (category toggles,
+`m` major, `a` apply, `Esc`/`n` closes and records `prompted_fingerprint`);
+successful apply resumes a held attach. Settings gains the global **Updates**
+page (`4`) and per-VM override fields with `inherit`. Rebuild removes
+`backups/`, `updates.json` and `base-image.json` (refusing directories at those
+paths); delete always removes backups, even when it keeps the VM directory for
+workspaces.
 
 ---
 
@@ -566,6 +714,16 @@ These are product requirements, not implementation details.
     `0700`, key `0600`) with its own `known_hosts`. sshd accepts public keys only,
     for `ssh_user` only, with agent, TCP and X11 forwarding disabled and
     `MaxSessions` bounded.
+22. **Updates cross the guest boundary only through a fixed channel.** Requests
+    carry enums/ids only; the root helper is a static script built from
+    validated plan values; host reads results bounded (64 KiB) via `DirFd`/
+    `O_NOFOLLOW` with strict deserialization and stale-id rejection; guest text
+    is display-only. Pre-update backups are reflink-only (no full-copy fallback)
+    and major upgrades are never automatic.
+23. **Update workers and snapshots respect each other.** `run/update.lock` is
+    held for the whole apply/rollback (including stop/restart) and idle/autosave
+    workers skip while it is held; `update_epoch` invalidates pre-update
+    snapshots without changing epoch-0 fingerprints.
 
 ### 6.1 Network guard
 
@@ -609,8 +767,12 @@ These are product requirements, not implementation details.
 ## 7. Image pinning and the weekly CI job
 
 - `crates/hegn-config/src/pins.rs` holds per-architecture pins: version, artifact,
-  URL and SHA-256 for the kernel and the rootfs. Defaults are the official Cloud
-  Hypervisor kernel and cloud image (qcow2 on x86_64, raw on aarch64).
+  URL and SHA-256 for the kernel and the rootfs, plus `PIN_HISTORY` of
+  superseded defaults. Defaults are the official Cloud Hypervisor kernel and
+  cloud image (qcow2 on x86_64, raw on aarch64). `hegn images update` uses the
+  current pin and history to advance old default configs without touching
+  customized values; `scripts/update_vm_images.py` appends the replaced pair to
+  the history whenever it refreshes pins.
 - `config.toml` may override URLs and digests (for a mirror). URLs must be
   `https://`, and digests must be 64 hex characters.
 - `.github/workflows/vm-images.yml` runs on a weekly cron (`17 4 * * 1`) and on
@@ -665,6 +827,21 @@ qcow2 image uses `/dev/vda1`).
 - **Cached paths.** Guest mount paths come from the VM config and membership
   manifest and are cached when the VM or assignment changes. The renderer never
   builds a boot plan or reads the disk while drawing.
+- **Updates.** `crates/hegn-tui-app/src/app/updates.rs` holds the `Updates`
+  modal state (category toggles, major opt-in, busy/checking/error), loads
+  persisted `UpdateState` for badges (`↑N` pending, `↻` applying), and emits
+  `Effect::CheckUpdates` / `Effect::ApplyUpdates` so checks/applies run off the
+  UI thread. Attach paths gate on a new fingerprint when `prompt_on_attach` is
+  on: stale state opens the modal with a spinner and requests a check; no new
+  fingerprint (or helper missing/error) resumes the attach; closing marks
+  `prompted_fingerprint`. Palette entries: **Check for updates** (`u` on the VM
+  screen), **Apply updates…**, **Update status**. The VM Tools/Health views and
+  dashboard show update status/badges and base-image rebuild hints; the settings
+  editor adds the **Updates** page and VM override rows.
+- **Background workers.** Besides autosave and idle, start spawns the detached
+  `hegn __updatewatch --vm <name>` worker for non-`off` modes when cloud-init is
+  enabled; it exits on stop/delete/off and uses the serial `hegn-update:`
+  progress lines for the modal/toasts.
 - **Generation guards.** Only one SSH attach runs at a time. A repeated `Enter` for
   the same VM reports that one is in progress. A result for a superseded target is
   dropped. Moving to another project or VM cancels the queued attach.
@@ -709,6 +886,9 @@ qcow2 image uses `/dev/vda1`).
 | Logs | — | `hegn logs list/path/show/prune` |
 | Doctor and setup | `!`; setup `s` | `hegn doctor`, `hegn doctor --fix` |
 | Image download and verify | doctor `d` | `hegn images download`, `hegn images verify` |
+| Update check / apply / status | VM screen `u`, modal/palette | `hegn update check`, `hegn update apply`, `hegn update status` |
+| Update rollback | — | `hegn update rollback <vm>` |
+| Image pin update | — | `hegn images update` |
 | Network guard | doctor setup | `hegn network setup/reload/teardown/status` |
 | Benchmark | — | `hegn benchmark` |
 
@@ -740,6 +920,14 @@ session has a CLI form.
 | Session record lacks `guest_ip` or `ssh_user` | Attach refused with a `--serial` hint; no guessing |
 | Download checksum mismatch | Temporary file removed; no final image |
 | Empty checksum, or existing image | Refused unless `--allow-unverified` or `--force` |
+| Update helper missing or stale | `check` returns `helper_ready: false` with restart / `hegn vm apply` hint; `apply` fails before changing anything; worker defers with backoff |
+| Reflink unavailable for pre-update backup | Apply aborts before any change; message names `[updates] backup = "none"`; no full-copy fallback |
+| Concurrent update operation | Second operation fails with "an update is already in progress"; idle/autosave workers skip snapshots while locked |
+| Guest update fails | npm/pip harness verification failure rolls back that harness; hard failure or timeout restores reflink backup, restarts VM, increments `update_epoch`; without backup records failed and auto-blocks fingerprint |
+| Manual rollback without backup | Fails with `no update backup available` |
+| `network = "off"` update check | Records reason `network is off`, no guest entries/fingerprint, no helper contact |
+| Update applied or rolled back | `update_epoch` advances; older snapshots skip on auto-resume and are refused on manual restore (`update epoch` change) |
+| Rebuild/delete with update state | Rebuild removes backups, `updates.json`, `base-image.json`; delete always removes backups; directories at state-file paths are refused |
 | Import target unsafe | Error; no symlink created |
 | Log symlink | Listing skips it; resolving or reading refuses it |
 | Terminal too small for attach bar | Refuse before raw mode; suggest `--no-bar` or resize |
@@ -951,6 +1139,19 @@ the history stays readable.
 - **Membership changes need a restart.** There is no virtio-fs hot-plug.
 - **No guest manifest reconciler.** Tool changes after first boot are manual in
   the guest, or need `hegn vm rebuild`.
+- **Reflink requirement.** Default pre-update backups need a reflink-capable
+  filesystem; there is no full-copy fallback, so ext4 users must opt out with
+  `backup = "none"` or move `vms_dir` to btrfs/XFS.
+- **Update helper upgrade.** Existing running VMs have the old seed and no
+  current helper; they need a restart or `hegn vm apply <vm>` once after
+  upgrading hegn. Status/check reports the missing/stale helper.
+- **No auto-boot for updates.** Stopped VMs are reported from stored state only;
+  automatic checks and security updates run only in running VMs.
+- **Update limits.** Major harness upgrades are never automatic; `prime-agent`
+  is manual-only; custom toolchains without `update` commands are not updated
+  (and custom configs with `update` have only a generic availability check, not
+  a version comparison). Host tool updates are report-only from local package
+  metadata.
 - **Worktrees share mutable git state** with their parent. This is documented and
   opt-in.
 - **N daemons cost N processes.** `max_projects_per_vm` bounds it.
@@ -979,12 +1180,13 @@ Cargo.toml            virtual workspace: crates/* members, workspace deps, patch
 .cargo/config.toml    sccache wrapper, mold linker (GNU targets), cargo aliases
 crates/
   hegn/               thin binary (main.rs; dispatches hidden __console-relay, __autosnapshot,
-                      __idlewatch and __shutdown-checkpoint)
+                      __idlewatch, __updatewatch and __shutdown-checkpoint)
                       plus a facade library (lib.rs) re-exporting the domain crates
   hegn-shared/        lightweight fs, process, path, text and numeric helpers (std, dirs, libc)
   hegn-config/        schema, defaults, env, validate, presets (toolchains), deprecated keys,
-                      launch schema (launch.rs), pins.rs, constants.rs
-                      vm/ vm.toml model and store
+                      launch schema (launch.rs), updates.rs (update policy), pins.rs (current
+                      pins + PIN_HISTORY), constants.rs
+                      vm/ vm.toml model and store (optional [updates] overrides)
   hegn-security/      tirith-core integration, workspace guardrails, shell scanner
   hegn-project/       create, import, clone, discovery, scan, assign, delete, fork, resolve
                       registry.rs (private membership), workspace.rs (clone/worktree)
@@ -996,26 +1198,33 @@ crates/
                       attach_bar/ status bar and output gate
                       terminal/ ANSI-aware scrollback and key encoding
   hegn-agent/         launch/ named commands and integrations (tmux, herdr)
-                      profile/ harness profiles, toolchain configs, bundle, skill sync
-                      provision/ install plans, first-boot script, progress watcher
+                      profile/ harness profiles, toolchain configs (incl. update), bundle,
+                               skill sync, control dir
+                      provision/ install plans, first-boot script, helpers.rs (shared apt)
+                      update/ model, protocol, control (DirFd), plan, generated helper script
   hegn-network/       control and data TAP pools, addressing, firewall, marker,
                       privilege, script, service (boot unit)
-  hegn-images/        asset status, download, verify; rootfs/ sparse raw and qcow2 growth
-  hegn-cloud-init/    NoCloud seed, user-data, netplan, network config
+  hegn-images/        asset status, download, verify; provenance.rs (base-image.json),
+                      update.rs (pin planning/rewrite); rootfs/ sparse raw and qcow2 growth
+  hegn-cloud-init/    NoCloud seed (SEED_VERSION 17, update helper + plan binding),
+                      user-data, netplan, network config
   hegn-vm/            manager/ lifecycle: start, stop, plan, args, session, membership,
-                      snapshot, autosave, repair, cleanup, paths, process
-                      registry.rs VM listing and lookup
+                      snapshot, autosave, idle, repair, cleanup, paths, process,
+                      update, update_state, backup, update_lock, update_worker
+                      registry.rs VM listing and lookup, rebuild/delete cleanup
                       hypervisor/ Cloud Hypervisor REST client
                       virtiofs/ virtiofsd argv and process construction
                       console/ serial transport and attach
-  hegn-diagnostics/   doctor/ host checks, permissions, setup plan
+  hegn-diagnostics/   doctor/ host checks (incl. cached host tool updates), permissions,
+                      setup plan; host_tools.rs read-only local inspection
                       benchmark/ measured host cost
   hegn-completions/   shell detection, install paths and completion install helpers
-  hegn-tui-app/       app/ state machine, keys, mouse, modals, effects handlers
-                      form/ settings editor model
+  hegn-tui-app/       app/ state machine, keys, mouse, modals, effects handlers, updates.rs
+                      form/ settings editor model (Updates page, VM overrides)
   hegn-tui-ui/        ratatui renderer (screens, modals, widgets)
   hegn-tui/           terminal loop; effects.rs, messages.rs, jobs.rs, launch.rs, terminal.rs
-  hegn-cli/           clap surface (args.rs), commands/, output, completion script generation
+  hegn-cli/           clap surface (args.rs), commands/ (update.rs, image.rs), output,
+                      completion script generation
 scripts/
   update_vm_images.py   refresh upstream pins (used by CI)
 .github/workflows/
