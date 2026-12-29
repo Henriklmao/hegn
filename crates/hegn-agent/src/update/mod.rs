@@ -7,7 +7,9 @@
 
 pub mod control;
 pub mod model;
+pub mod plan;
 pub mod protocol;
+mod script;
 
 pub use control::{
     CONTROL_DIR, HELPER_FILE, REQUEST_FILE, RESULT_FILE, clear, ensure_control_dir, read_helper,
@@ -18,6 +20,10 @@ pub use model::{
     LastApply, PackageScope, PackageSummary, ToolchainUpdate, UPDATE_STATE_VERSION, UpdateCategory,
     UpdateEntries, UpdateState, compute_fingerprint, is_patch_update, parse_version,
     requires_major_opt_in,
+};
+pub use plan::{
+    HarnessManager, HarnessRecipe, ToolchainCheck, ToolchainRecipe, UPDATE_SCRIPT_PATH,
+    UPDATE_SERVICE_NAME, UPDATE_SERVICE_PATH, UpdatePlan,
 };
 pub use protocol::{
     HelperReady, MAX_HELPER_BYTES, MAX_RESULT_BYTES, UPDATE_PROTOCOL_VERSION, UpdateOp,
