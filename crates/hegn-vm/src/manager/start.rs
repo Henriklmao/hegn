@@ -16,6 +16,7 @@ use crate::manager::idle;
 use crate::virtiofs::VirtiofsProcess;
 use hegn_agent::profile::{self, ProfilePlan};
 use hegn_agent::provision::ProvisionPlan;
+use hegn_agent::update::UpdatePlan;
 use hegn_cloud_init as cloud_init;
 #[cfg(test)]
 use hegn_config::vm::VmStore;
@@ -350,6 +351,7 @@ impl VmManager {
             }
         }
         let provision = ProvisionPlan::for_vm(&self.config, &self.vm)?;
+        let update = UpdatePlan::for_vm(&self.config, &self.vm)?;
         // Reserve the network slot before any process is spawned. `acquire`
         // also verifies that the host firewall marker is present in guarded
         // mode, so an unconfigured guard fails before virtiofsd or the VMM can
@@ -454,6 +456,7 @@ impl VmManager {
                 &mounts,
                 primary_guest,
                 &provision,
+                &update,
                 profile_plan.share.as_ref(),
                 Some(&network_lease),
                 &self.config.local_endpoints,
@@ -467,6 +470,7 @@ impl VmManager {
                 primary_guest,
                 &instance_id,
                 &provision,
+                &update,
                 profile_plan.share.as_ref(),
                 Some(&network_lease),
                 &self.config.local_endpoints,
