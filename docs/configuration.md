@@ -131,33 +131,43 @@ allow_major          = false                # true: allow major guest upgrades
   checkbox writes the chosen action to that VM's `vm.toml` and never to `config.toml`.
 - `network = "off"` still attaches the SSH control TAP (`hegnc<i>`); only the data NIC, default
   route, and DNS are omitted.
-- **Automatic updates (`[updates]`):** controls the guest update helper. `mode` is `"prompt"` by
-  default:
-  - `"off"` disables automatic checks, the per-VM `hegn __updatewatch` worker and TUI attach
-    prompts. Manual `hegn update` commands still work.
+- **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →
+  `share_tag_prefix`, `guest_mount` → `guest_projects_base`) still parse with a stderr/doctor
+  warning; rewrite them to the modern names.
+
+### Automatic updates
+
+The `[updates]` table controls the guest update helper. All keys are optional; the defaults are
+shown in the example above.
+
+- `mode` (`"prompt"` default):
+  - `"off"` disables automatic checks, the per-VM `hegn __updatewatch` worker and attach
+    prompts/hints. Manual `hegn update` commands still work.
   - `"prompt"` checks automatically and prompts before applying (TUI update modal on attach,
     stderr hint on CLI attach, confirmation for `hegn update apply`).
   - `"security"` additionally applies eligible security package updates and non-major harness
     patch updates automatically, but only while the VM is idle. It never applies toolchains or
     major upgrades.
-
-  `check_interval_hours` (default `24`, range `1..=720`) is the minimum interval between
-  automatic checks. `prompt_on_attach` (default `true`) gates the TUI update modal when attaching;
-  the CLI attach hint is controlled by `mode` alone. `allow_major` (default `false`) permits
-  manual harness major upgrades without passing `--major`; major upgrades are never automatic.
-
-  `backup` is `"reflink"` (default) or `"none"`. The default takes a reflink (`FICLONE`) copy of
+- `check_interval_hours` (default `24`, range `1..=720`) is the minimum interval between
+  automatic checks.
+- `prompt_on_attach` (default `true`) gates the TUI update modal when attaching; the CLI attach
+  hint is controlled by `mode` alone.
+- `allow_major` (default `false`) permits manual harness major upgrades without passing
+  `--major`; major upgrades are never automatic.
+- `backup` is `"reflink"` (default) or `"none"`. The default takes a reflink (`FICLONE`) copy of
   the rootfs before every applied update, briefly freezing the guest via the helper. It requires a
   reflink-capable filesystem (for example btrfs or XFS); there is **no full-copy fallback**. If
   reflink fails, the apply aborts before changing anything and names `backup = "none"` as the
-  explicit opt-out. Backups live in `<vms_dir>/<vm>/backups/`, are pruned to `backup_keep` after a
-  successful apply (default `1`, range `1..=5`), and the newest one is restored by
-  `hegn update rollback <vm>`. `hegn vm rebuild` removes backups, update state and base-image
-  provenance; `hegn vm delete` removes backups even when it keeps the VM directory for workspaces.
-  See [Projects, VMs and workspaces](projects-and-vms.md#on-disk-layout).
-- **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →
-  `share_tag_prefix`, `guest_mount` → `guest_projects_base`) still parse with a stderr/doctor
-  warning; rewrite them to the modern names.
+  explicit opt-out.
+- `backup_keep` (default `1`, range `1..=5`) is the number of pre-update backups kept per VM;
+  older backups are pruned after a successful apply, and the newest one is restored by
+  `hegn update rollback <vm>`. Backups live in `<vms_dir>/<vm>/backups/`. `hegn vm rebuild` removes
+  backups, update state and base-image provenance; `hegn vm delete` removes backups even when it
+  keeps the VM directory for workspaces.
+
+Guest update state lives in `<vms_dir>/<vm>/updates.json` and base image provenance in
+`<vms_dir>/<vm>/base-image.json`; see
+[Projects, VMs and workspaces](projects-and-vms.md#on-disk-layout).
 
 ---
 

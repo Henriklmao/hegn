@@ -624,9 +624,10 @@ outside `<vm>/backups/`.
 **Triggers and workers.** `start` spawns `hegn __updatewatch --vm <name>`
 unless the effective mode is `off` or cloud-init is disabled; the worker runs
 detached, with `run/updatewatch.pid`/`updatewatch.log`, and exits when the VM
-is stopped/deleted or updates are disabled. It wakes every 15 s, checks when
-`check_interval_hours` has elapsed, and uses exponential backoff starting at
-10 minutes, capped at 30 minutes, after failures; a missing/stale helper is
+is stopped/deleted or updates are disabled. It performs the first due check
+asynchronously (start never waits for it), wakes every 15 s, checks periodically
+when `check_interval_hours` has elapsed, and uses exponential backoff starting
+at 10 minutes, capped at 30 minutes, after failures; a missing/stale helper is
 deferred rather than retried tightly. In `mode = "security"` it auto-applies
 only apt security packages and non-major, non-manual harness patch updates, and
 only while the VM is idle: no established SSH connection to the guest IP on
