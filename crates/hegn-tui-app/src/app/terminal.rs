@@ -559,6 +559,11 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::test_support::*;
+    use chrono::Utc;
+    use hegn_agent::update::UpdateState;
+    use hegn_config::updates::UpdateMode;
+    use hegn_config::vm::VmConfig;
+    use hegn_vm::manager::update::UpdateCheckOutcome;
 
     #[test]
     fn f2_requests_the_real_attach_client() {
@@ -764,5 +769,277 @@ mod tests {
         assert!(app.session.is_none());
         assert_eq!(app.vm.state, VmUiState::Failed);
         assert!(!app.session_active());
+    }
+
+    fn save_update_vm(app: &App, name: &str, mode: Option<hegn_config::updates::UpdateMode>) {
+        let updates = mode.map(|mode| hegn_config::updates::VmUpdates {
+            mode: Some(mode),
+            ..hegn_config::updates::VmUpdates::default()
+        });
+        VmStore::new(&app.config)
+            .save(&VmConfig {
+                name: name.into(),
+                updates,
+                ..VmConfig::default()
+            })
+            .unwrap();
+    }
+
+    fn save_update_state_file(app: &App, name: &str, state: &UpdateState) {
+        let vm_cfg = VmStore::new(&app.config).load(name).unwrap();
+        update_state::save(&app.config, &vm_cfg, state).unwrap();
+    }
+
+    fn gated_update_state(
+        fingerprint: &str,
+        prompted: Option<&str>,
+        checked_at: Option<chrono::DateTime<Utc>>,
+    ) -> UpdateState {
+        UpdateState {
+            fingerprint: Some(fingerprint.into()),
+            prompted_fingerprint: prompted.map(str::to_string),
+            checked_at,
+            ..UpdateState::default()
+        }
+    }
+
+    #[test]
+    fn stale_fingerprint_gates_embedded_attach_and_requests_check() {
+        let (_dir, mut app) = test_app();
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:fp", None, None));
+
+        let effects = app.attach_vm("demo");
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckUpdates { vm }] if vm == "demo"),
+            "{effects:?}"
+        );
+        assert_eq!(app.vm.state, VmUiState::Stopped);
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected update modal, got {:?}", app.modal);
+        };
+        assert!(modal.checking);
+        assert!(!modal.loaded);
+        let pending = app
+            .pending_update_attach
+            .as_ref()
+            .expect("expected pending attach");
+        assert_eq!(pending.vm, "demo");
+        assert_eq!(pending.kind, PendingAttachKind::Attach);
+    }
+
+    #[test]
+    fn fresh_fingerprint_gates_attach_without_check_and_close_attaches() {
+        let (_dir, mut app) = test_app();
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(
+            &app,
+            "demo",
+            &gated_update_state("sha256:fp", None, Some(Utc::now())),
+        );
+
+        let effects = app.attach_vm("demo");
+        assert!(effects.is_empty());
+        let Some(Modal::Updates(modal)) = &app.modal else {
+            panic!("expected update modal, got {:?}", app.modal);
+        };
+        assert!(!modal.checking);
+        assert!(modal.loaded);
+        assert_eq!(
+            app.pending_update_attach.as_ref().map(|p| p.kind),
+            Some(PendingAttachKind::Attach)
+        );
+
+        let effects = app.handle_action(ActionId::UpdateModalClose);
+        assert!(
+            matches!(effects.as_slice(), [Effect::AttachVm { vm }] if vm == "demo"),
+            "{effects:?}"
+        );
+        assert!(app.modal.is_none());
+        assert!(app.pending_update_attach.is_none());
+        let vm_cfg = VmStore::new(&app.config).load("demo").unwrap();
+        let loaded = update_state::load(&app.config, &vm_cfg).unwrap();
+        assert_eq!(loaded.prompted_fingerprint.as_deref(), Some("sha256:fp"));
+    }
+
+    #[test]
+    fn gate_skips_prompted_fingerprint_and_disabled_policies() {
+        let (_dir, mut app) = test_app();
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(
+            &app,
+            "demo",
+            &gated_update_state("sha256:fp", Some("sha256:fp"), None),
+        );
+        let effects = app.attach_vm("demo");
+        assert!(matches!(effects.as_slice(), [Effect::AttachVm { .. }]));
+        assert!(app.modal.is_none());
+        assert!(app.pending_update_attach.is_none());
+
+        let (_dir, mut app) = test_app();
+        app.config.updates.mode = UpdateMode::Off;
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:fp", None, None));
+        let effects = app.attach_vm("demo");
+        assert!(matches!(effects.as_slice(), [Effect::AttachVm { .. }]));
+        assert!(app.modal.is_none());
+
+        let (_dir, mut app) = test_app();
+        save_update_vm(&app, "demo", Some(UpdateMode::Off));
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:fp", None, None));
+        let effects = app.attach_vm("demo");
+        assert!(matches!(effects.as_slice(), [Effect::AttachVm { .. }]));
+        assert!(app.modal.is_none());
+
+        let (_dir, mut app) = test_app();
+        app.config.updates.prompt_on_attach = false;
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:fp", None, None));
+        let effects = app.attach_vm("demo");
+        assert!(matches!(effects.as_slice(), [Effect::AttachVm { .. }]));
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn gated_check_with_new_fingerprint_waits_for_modal_close() {
+        let (_dir, mut app) = test_app();
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:old", None, None));
+
+        let effects = app.attach_vm("demo");
+        assert!(matches!(effects.as_slice(), [Effect::CheckUpdates { .. }]));
+        let checked = UpdateState {
+            fingerprint: Some("sha256:new".into()),
+            checked_at: Some(Utc::now()),
+            ..UpdateState::default()
+        };
+        let effects = app.handle_update_check_finished(
+            "demo",
+            Ok(UpdateCheckOutcome {
+                state: checked.clone(),
+                helper_ready: true,
+                message: None,
+            }),
+        );
+        assert!(effects.is_empty(), "modal stays open for the user");
+        assert!(app.pending_update_attach.is_some());
+        assert!(matches!(
+            &app.modal,
+            Some(Modal::Updates(modal)) if !modal.checking && modal.loaded
+        ));
+
+        let effects = app.handle_action(ActionId::UpdateModalClose);
+        assert!(matches!(effects.as_slice(), [Effect::AttachVm { .. }]));
+        let vm_cfg = VmStore::new(&app.config).load("demo").unwrap();
+        let loaded = update_state::load(&app.config, &vm_cfg).unwrap();
+        assert_eq!(loaded.prompted_fingerprint.as_deref(), Some("sha256:new"));
+    }
+
+    #[test]
+    fn gated_check_without_updates_resumes_attach() {
+        let (_dir, mut app) = test_app();
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:old", None, None));
+
+        let effects = app.attach_vm("demo");
+        assert!(matches!(effects.as_slice(), [Effect::CheckUpdates { .. }]));
+        let checked = UpdateState {
+            fingerprint: None,
+            checked_at: Some(Utc::now()),
+            ..UpdateState::default()
+        };
+        let effects = app.handle_update_check_finished(
+            "demo",
+            Ok(UpdateCheckOutcome {
+                state: checked,
+                helper_ready: true,
+                message: None,
+            }),
+        );
+        assert!(
+            matches!(effects.as_slice(), [Effect::AttachVm { vm }] if vm == "demo"),
+            "{effects:?}"
+        );
+        assert!(app.modal.is_none());
+        assert!(app.pending_update_attach.is_none());
+    }
+
+    fn setup_demo_project(app: &mut App) -> PathBuf {
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        let vm = fake_vm(app, "demo", project.clone());
+        app.vms = vec![vm];
+        assign_fake_project(app, &project, "demo");
+        app.projects = vec![Project {
+            name: "demo".into(),
+            path: project.clone(),
+            git: GitSummary::default(),
+            last_opened: None,
+        }];
+        app.visible = vec![0];
+        app.selected = 0;
+        app.screen = Screen::Project;
+        app.open_project = Some(project.clone());
+        project
+    }
+
+    #[test]
+    fn ssh_attach_gate_resumes_ssh_effect_on_close() {
+        let (_dir, mut app) = test_app();
+        let project = setup_demo_project(&mut app);
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:fp", None, None));
+
+        let effects = app.request_ssh_attach("demo".into());
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckUpdates { vm }] if vm == "demo"),
+            "{effects:?}"
+        );
+        assert!(app.ssh_attach_in_flight.is_none());
+        let pending = app.pending_update_attach.as_ref().unwrap();
+        assert_eq!(pending.kind, PendingAttachKind::Ssh);
+        assert_eq!(pending.project, Some(project.clone()));
+
+        let effects = app.handle_action(ActionId::UpdateModalClose);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::AttachSsh { vm, project: p, .. }]
+                    if vm == "demo" && *p == Some(project.clone())
+            ),
+            "{effects:?}"
+        );
+        assert!(app.ssh_attach_in_flight.is_some());
+        assert!(app.pending_update_attach.is_none());
+    }
+
+    #[test]
+    fn start_project_vm_gate_resumes_start_effect_on_close() {
+        let (_dir, mut app) = test_app();
+        let project = setup_demo_project(&mut app);
+        save_update_vm(&app, "demo", None);
+        save_update_state_file(&app, "demo", &gated_update_state("sha256:fp", None, None));
+
+        let effects = app.start_project_vm();
+        assert!(
+            matches!(effects.as_slice(), [Effect::CheckUpdates { vm }] if vm == "demo"),
+            "{effects:?}"
+        );
+        let pending = app.pending_update_attach.as_ref().unwrap();
+        assert_eq!(pending.kind, PendingAttachKind::Start);
+        assert_eq!(pending.project, Some(project.clone()));
+        assert_eq!(app.vm.state, VmUiState::Stopped);
+
+        let effects = app.handle_action(ActionId::UpdateModalClose);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::StartVm { vm, project: p }]
+                    if vm == "demo" && *p == Some(project.clone())
+            ),
+            "{effects:?}"
+        );
+        assert_eq!(app.vm.state, VmUiState::Starting);
+        assert_eq!(app.screen, Screen::Project);
     }
 }
