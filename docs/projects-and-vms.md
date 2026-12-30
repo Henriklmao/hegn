@@ -97,11 +97,14 @@ The profile share is always exported, even for a VM with no profile files or ski
 `/run/hegn-update/` holds the update helper's volatile lock/watchdog/replay
 state (tmpfs, so freeze/thaw never blocks on the frozen root), `/var/lib/hegn/`
 is the helper's installer workspace, and `/usr/local/sbin/hegn-update` plus
-`hegn-update.service` are installed by cloud-init (`SEED_VERSION` 17).
+`hegn-update.service` are installed by cloud-init (`SEED_VERSION` 18).
 
 - **Mount management:** Guest mounts live in one marked `/etc/fstab` block rewritten on every boot;
-  detached projects are unmounted. Failed mounts log `hegn:` lines and lower `mounts=<ok>/<total>`
-  in `hegn-health`.
+  every virtiofs row below the guest projects base is replaced by that block, and every existing
+  virtiofs mount below the base is unmounted before the planned members are mounted afresh, so a
+  stale tag or read-only flag cannot leave one project showing another project's files. Detached
+  projects are unmounted. Failed mounts log `hegn:` lines and lower `mounts=<ok>/<total>` in
+  `hegn-health`, which also checks the mounted tag.
 - **Missing host directory:** `vm start` / `vm apply` refuse to boot if any member directory is
   missing, duplicated, nested (other than a worktree in its parent), over `max_projects_per_vm`, or
   already exported by another running VM. `hegn attach --vm <vm>` skips a vanished member with a

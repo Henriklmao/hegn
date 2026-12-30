@@ -142,8 +142,8 @@ Each snapshot hashes the exact VMM device tree under fingerprint domain `hegn-sn
 The profile share is now always attached at `/run/hegn/profile` (the guest update helper needs its
 `control/` channel even when no profile files are configured). This flips profile-share presence
 for VMs that previously had no profile payload, invalidating their snapshots once after the
-upgrade. Seed version `17` also changes every VM's seed identity so existing VMs install the update
-helper on their next cold boot or `hegn vm apply`; old snapshots cold-boot once.
+upgrade. Seed version `18` also changes every VM's seed identity so existing VMs install the
+corrected mount helper on their next cold boot or `hegn vm apply`; old snapshots cold-boot once.
 
 **What happens on mismatch:**
 
