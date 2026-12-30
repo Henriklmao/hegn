@@ -319,7 +319,7 @@ struct MountInfoEntry {
 /// unescaping (`\040` space, `\011` tab, `\012` newline, `\134` backslash).
 fn parse_mountinfo_line(line: &[u8]) -> Option<MountInfoEntry> {
     let mut fields = line
-        .split(|byte| byte.is_ascii_whitespace())
+        .split(|byte| *byte == b' ')
         .filter(|field| !field.is_empty());
     let _mount_id = fields.next()?;
     let _parent_id = fields.next()?;
@@ -1166,6 +1166,20 @@ mod tests {
         let overflow = parse_mountinfo_line(b"1 2 8:1 / /bad\\777x rw - ext4 /dev x")
             .expect("overflowing escape stays literal");
         assert_eq!(overflow.mountpoint, b"/bad\\777x");
+    }
+
+    #[test]
+    fn mountinfo_parser_keeps_carriage_returns_inside_mountpoints() {
+        // Linux mountinfo only escapes space/tab/newline/backslash and uses
+        // single spaces as field separators, so a raw '\r' must stay intact.
+        let line = b"1 2 8:1 / /mnt/cr\rpath rw - fuse.sshfs host:/ rw";
+        let entry = parse_mountinfo_line(line).unwrap();
+        assert_eq!(entry.mountpoint, b"/mnt/cr\rpath");
+        assert_eq!(entry.fs_type, b"fuse.sshfs");
+        assert!(path_matches_sshfs_mount(
+            b"1 2 8:1 / /mnt/cr\rpath rw - fuse.sshfs host:/ rw\n",
+            Path::new("/mnt/cr\rpath")
+        ));
     }
 
     #[test]
