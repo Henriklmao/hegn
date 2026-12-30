@@ -18,7 +18,7 @@ use crossterm::terminal::SetTitle;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::effects::handle_effects;
+use crate::effects::{handle_effects, launch_vm_file_manager};
 use crate::jobs::spawn_apply_vm;
 use crate::messages::ScanMessage;
 use crate::{App, CompletionInstaller};
@@ -140,6 +140,10 @@ pub(super) fn run_loop(
         for vm in auto_apply {
             let job = app.start_busy(format!("applying VM {vm}"));
             spawn_apply_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
+            dirty = true;
+        }
+        if let Some(ready) = app.take_pending_file_manager() {
+            launch_vm_file_manager(terminal, app, ready);
             dirty = true;
         }
         if let Some(attach) = app.take_pending_attach() {
@@ -346,6 +350,19 @@ fn drain_scan_tracking(
             ScanMessage::UpdateApplyFinished { vm, result } => {
                 effects.extend(app.handle_update_apply_finished(&vm, result));
                 app.refresh_update_states();
+            }
+            ScanMessage::FileManagerReady {
+                vm,
+                mountpoint,
+                target_path,
+            } => {
+                app.queue_file_manager(vm, mountpoint, target_path);
+            }
+            ScanMessage::FileManagerFailed { vm, error } => {
+                app.refresh_vms();
+                let message = format!("file manager failed for {vm}: {error}");
+                app.toast(message.clone(), ToastLevel::Error);
+                app.show_error("File manager failed", message);
             }
         }
     }
@@ -1200,6 +1217,56 @@ mod tests {
             toast(&app),
             ("updates applied to demo: updated 1 item", ToastLevel::Info)
         );
+    }
+
+    #[test]
+    fn drain_scan_queues_a_ready_file_manager_mount_for_the_event_loop() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ScanMessage::FileManagerReady {
+            vm: "rust".into(),
+            mountpoint: PathBuf::from("/run/user/1000/hegn/mnt/rust"),
+            target_path: PathBuf::from("/run/user/1000/hegn/mnt/rust/projects/demo"),
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        let ready = app
+            .take_pending_file_manager()
+            .expect("a ready mount must be queued for the event loop");
+        assert_eq!(ready.vm, "rust");
+        assert_eq!(
+            ready.mountpoint,
+            PathBuf::from("/run/user/1000/hegn/mnt/rust")
+        );
+        assert_eq!(
+            ready.target_path,
+            PathBuf::from("/run/user/1000/hegn/mnt/rust/projects/demo")
+        );
+        assert!(app.take_pending_file_manager().is_none());
+    }
+
+    #[test]
+    fn drain_scan_reports_a_file_manager_failure_with_an_error_modal() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ScanMessage::FileManagerFailed {
+            vm: "rust".into(),
+            error: "sshfs failed to mount".into(),
+        })
+        .unwrap();
+        drain_scan(&mut app, &rx);
+        assert_eq!(
+            toast(&app),
+            (
+                "file manager failed for rust: sshfs failed to mount",
+                ToastLevel::Error
+            )
+        );
+        assert!(matches!(
+            app.modal,
+            Some(Modal::Error { ref title, ref message, .. })
+                if title == "File manager failed" && message.contains("sshfs failed to mount")
+        ));
     }
 
     #[test]

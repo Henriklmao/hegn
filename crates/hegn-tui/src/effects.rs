@@ -23,8 +23,9 @@ use crate::App;
 use crate::jobs::{
     CreateVmRequest, spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm,
     spawn_clone, spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
-    spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm, spawn_stop_vm,
-    spawn_suspend_vm, spawn_unassign_project, spawn_update_apply, spawn_update_check,
+    spawn_mount_vm, spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm,
+    spawn_stop_vm, spawn_suspend_vm, spawn_unassign_project, spawn_update_apply,
+    spawn_update_check,
 };
 use crate::launch::launch_agent;
 use crate::messages::ScanMessage;
@@ -32,7 +33,7 @@ use crate::terminal::with_suspended_terminal;
 use hegn_config::vm::{SshUser, VmConfig, VmStore};
 use hegn_project::{ProjectKind, ProjectRegistry};
 use hegn_session::ssh::{SshIdentity, SshTarget, TitleGuard};
-use hegn_tui_app::app::{Effect, ToastLevel};
+use hegn_tui_app::app::{Effect, PendingFileManager, ToastLevel};
 
 /// Delete one dashboard project, routing registry-only External projects through
 /// the domain helper and leaving clone/worktree removal to the VM surfaces.
@@ -453,6 +454,9 @@ pub(super) fn handle_effects(
                     app.toast(format!("lazygit failed: {err}"), ToastLevel::Error);
                 }
             }
+            Effect::OpenVmFileManager { vm, guest_path } => {
+                spawn_mount_vm(app.config.clone(), vm, guest_path, scan_tx.clone());
+            }
             Effect::StartVm { vm, project } => {
                 spawn_start_vm(app.config.clone(), vm, project, scan_tx.clone());
             }
@@ -690,6 +694,44 @@ pub(super) fn handle_effects(
         }
     }
     Ok(())
+}
+
+/// Open an already mounted VM path in the configured file manager.
+///
+/// Terminal file managers take over the terminal inside
+/// [`with_suspended_terminal`] and always restore it afterwards; GUI managers
+/// are spawned detached. Both outcomes surface as a toast, and failures also
+/// open the error modal with the full chain.
+pub(super) fn launch_vm_file_manager(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    ready: PendingFileManager,
+) {
+    let manager = match hegn_vm::file_manager::FileManager::resolve(&app.config) {
+        Ok(manager) => manager,
+        Err(err) => {
+            let message = format!("file manager failed for {}: {err:#}", ready.vm);
+            app.toast(message.clone(), ToastLevel::Error);
+            app.show_error("File manager failed", message);
+            return;
+        }
+    };
+    let result = if manager.is_tui {
+        with_suspended_terminal(terminal, || manager.open(&ready.target_path))
+    } else {
+        manager.open(&ready.target_path)
+    };
+    match result {
+        Ok(()) => app.toast(
+            format!("opened {} in the file manager", ready.vm),
+            ToastLevel::Info,
+        ),
+        Err(err) => {
+            let message = format!("file manager failed for {}: {err:#}", ready.vm);
+            app.toast(message.clone(), ToastLevel::Error);
+            app.show_error("File manager failed", message);
+        }
+    }
 }
 
 fn open_editor(path: &Path) -> Result<()> {

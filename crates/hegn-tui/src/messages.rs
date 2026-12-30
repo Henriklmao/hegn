@@ -107,6 +107,16 @@ pub(super) enum ScanMessage {
         vm: String,
         line: String,
     },
+    /// The SSHFS mount is ready; the event loop opens the configured file manager.
+    FileManagerReady {
+        vm: String,
+        mountpoint: PathBuf,
+        target_path: PathBuf,
+    },
+    FileManagerFailed {
+        vm: String,
+        error: String,
+    },
     Error(String),
 }
 
@@ -245,8 +255,17 @@ mod tests {
                 vm: "rust".into(),
                 line: "hegn-update: checking packages".into(),
             },
+            ScanMessage::FileManagerReady {
+                vm: "rust".into(),
+                mountpoint: PathBuf::from("/run/user/1000/hegn/mnt/rust"),
+                target_path: PathBuf::from("/run/user/1000/hegn/mnt/rust/projects"),
+            },
+            ScanMessage::FileManagerFailed {
+                vm: "rust".into(),
+                error: "sshfs failed to mount".into(),
+            },
         ];
-        assert_eq!(messages.len(), 26);
+        assert_eq!(messages.len(), 28);
 
         if let ScanMessage::Started {
             console,
@@ -291,6 +310,8 @@ mod tests {
             matches!(&messages[23], ScanMessage::UpdateCheckFinished { .. }),
             matches!(&messages[24], ScanMessage::UpdateApplyFinished { .. }),
             matches!(&messages[25], ScanMessage::UpdateProgress { .. }),
+            matches!(&messages[26], ScanMessage::FileManagerReady { .. }),
+            matches!(&messages[27], ScanMessage::FileManagerFailed { .. }),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }

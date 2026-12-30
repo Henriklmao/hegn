@@ -285,6 +285,67 @@ pub(super) fn spawn_attach_ssh(
     }
 }
 
+/// Mount a running VM's guest filesystem over SSHFS in a worker.
+///
+/// Reports [`ScanMessage::FileManagerReady`] with the resolved host target path
+/// or [`ScanMessage::FileManagerFailed`] when the VM is stopped, not mounted or
+/// the mount fails. The event loop owns launching the configured file manager
+/// so terminal handoff never happens on a worker thread.
+pub(super) fn spawn_mount_vm(
+    config: Config,
+    vm: String,
+    guest_path: Option<String>,
+    tx: mpsc::Sender<ScanMessage>,
+) {
+    let thread_tx = tx.clone();
+    let thread_vm = vm.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-mount-vm".into())
+        .spawn(move || {
+            let mut guard = CompletionGuard::new(
+                ScanMessage::FileManagerFailed {
+                    vm: thread_vm.clone(),
+                    error: "file manager worker stopped unexpectedly before reporting a result"
+                        .into(),
+                },
+                thread_tx.clone(),
+            );
+            let result = (|| -> anyhow::Result<_> {
+                let store = VmStore::new(&config);
+                let vm_config = store.load(&thread_vm)?;
+                let manager = VmRegistry::new(config.clone()).manager(vm_config.clone())?;
+                if !manager.is_running() {
+                    anyhow::bail!("VM '{thread_vm}' is not running; start it first");
+                }
+                let mountpoint = hegn_vm::manager::mount::mount_vm(&config, &vm_config)?;
+                let target_path =
+                    hegn_vm::manager::resolve_open_path(&mountpoint, guest_path.as_deref())?;
+                Ok((mountpoint, target_path))
+            })();
+            match result {
+                Ok((mountpoint, target_path)) => {
+                    guard.finish(ScanMessage::FileManagerReady {
+                        vm: thread_vm,
+                        mountpoint,
+                        target_path,
+                    });
+                }
+                Err(err) => {
+                    guard.finish(ScanMessage::FileManagerFailed {
+                        vm: thread_vm,
+                        error: format!("{err:#}"),
+                    });
+                }
+            }
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::FileManagerFailed {
+            vm,
+            error: format!("could not start the file manager thread: {err}"),
+        });
+    }
+}
+
 /// Check `vm` for guest updates in a worker.
 ///
 /// Progress lines are forwarded as [`ScanMessage::UpdateProgress`] and the
@@ -1091,6 +1152,39 @@ mod tests {
             matches!(message, ScanMessage::VmStopFailed { ref vm, .. } if vm == "missing"),
             "a failed suspend must clear the pending quit like a failed stop"
         );
+    }
+
+    #[test]
+    fn mount_vm_reports_a_failure_for_a_missing_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (tx, rx) = mpsc::channel();
+        spawn_mount_vm(config, "missing".into(), None, tx);
+        let message = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not report a result");
+        let ScanMessage::FileManagerFailed { vm, error } = message else {
+            panic!("expected FileManagerFailed");
+        };
+        assert_eq!(vm, "missing");
+        assert!(!error.is_empty(), "a missing VM must report an error");
+    }
+
+    #[test]
+    fn mount_vm_requires_a_running_vm_before_mounting() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        save_vm(&config, "rust", None);
+        let (tx, rx) = mpsc::channel();
+        spawn_mount_vm(config, "rust".into(), None, tx);
+        let message = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not report a result");
+        let ScanMessage::FileManagerFailed { vm, error } = message else {
+            panic!("expected FileManagerFailed");
+        };
+        assert_eq!(vm, "rust");
+        assert!(error.contains("is not running"), "{error}");
     }
 
     #[test]

@@ -188,6 +188,12 @@ pub enum Effect {
     /// Open a harness profile template; missing templates are created first.
     OpenProfileEditor(Harness),
     OpenLazygit(PathBuf),
+    /// Mount a running VM over SSHFS and open the path in the configured file
+    /// manager. The optional guest path selects the directory inside the mount.
+    OpenVmFileManager {
+        vm: String,
+        guest_path: Option<String>,
+    },
     RefreshProjects,
     RestoreSnapshot(SnapshotMeta),
     DownloadImages,
@@ -314,6 +320,14 @@ impl Toast {
     pub fn expired(&self, now: Instant) -> bool {
         now.duration_since(self.created) > TOAST_TTL
     }
+}
+
+/// A mounted VM path waiting for the event loop to launch the file manager.
+#[derive(Debug, Clone)]
+pub struct PendingFileManager {
+    pub vm: String,
+    pub mountpoint: PathBuf,
+    pub target_path: PathBuf,
 }
 
 /// A launch request held back until the first-boot provisioner is done.
@@ -1580,6 +1594,8 @@ pub struct App {
     pub pending_attach: Option<PendingAttach>,
     /// SSH attach worker that is still waiting for sshd.
     pub(super) ssh_attach_in_flight: Option<SshAttachRequest>,
+    /// Mounted VM path waiting for the event loop to start the file manager.
+    pub(super) pending_file_manager: Option<PendingFileManager>,
     /// Monotonic generation for [`App::ssh_attach_in_flight`].
     pub(super) ssh_attach_sequence: u64,
     /// Provisioning progress arrived before the console was attached.
