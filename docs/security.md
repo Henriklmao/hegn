@@ -178,7 +178,9 @@ sideband rides the existing SSH PTY and works with `network = "off"`.
   enforces a 512-byte bound, and deserializes a strict tagged JSON enum with unknown fields
   rejected. Agent names and states are a hard allowlist; the host always reports with its own
   `HERDR_PANE_ID` and monotonic `--seq`, never a guest-supplied pane/source id, and releases the
-  agent on disconnect. Malformed, oversized or unknown sequences are stripped and ignored.
+  agent with a fresh `--seq` on disconnect. Display metadata is built only from the fixed `hegn`
+  prefix, the validated VM name and the allowlisted agent id, guarded by the host source and
+  agent label. Malformed, oversized or unknown sequences are stripped and ignored.
 - **Kill switch.** Setting `launch.herdr_agent_bridge = false` keeps the host in normal
   `Stdio::inherit` mode and stops sending `HEGN_HERDR_BRIDGE`; every guest hook then no-ops.
   A compromised guest can print arbitrary bytes to its own PTY regardless, but cannot reach the
