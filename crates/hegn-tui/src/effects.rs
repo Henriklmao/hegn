@@ -132,6 +132,7 @@ pub(super) fn ssh_session_from_record(
             .unwrap_or_default(),
         harness: record.harness.label().to_string(),
         workspace: project.display().to_string(),
+        herdr_bridge: false,
     };
     let target = SshTarget::new(
         vm,
