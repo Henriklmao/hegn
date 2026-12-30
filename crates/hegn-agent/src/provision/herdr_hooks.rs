@@ -472,7 +472,13 @@ except BaseException:
         pass
     raise
 HEGN_CLAUDE_HOOKS_PY
-  exit $?
+  status=$?
+  if [ "$status" -eq 0 ]; then
+    if [ "$(id -u)" -eq 0 ]; then
+      chown --reference="$TARGET_HOME" "$CLAUDE_DIR" "$SETTINGS" 2>/dev/null || true
+    fi
+  fi
+  exit "$status"
 fi
 
 if command -v jq >/dev/null 2>&1; then
@@ -528,6 +534,9 @@ HEGN_CLAUDE_HOOKS_JQ
     rm -f -- "$tmp"
     exit 1
   }
+  if [ "$(id -u)" -eq 0 ]; then
+    chown --reference="$TARGET_HOME" "$CLAUDE_DIR" "$SETTINGS" 2>/dev/null || true
+  fi
   exit 0
 fi
 
@@ -836,6 +845,44 @@ mod tests {
     }
 
     #[test]
+    fn claude_hook_installer_restores_home_ownership_in_both_backends() {
+        let script = claude_hooks_installer("/home/hegn");
+        let chown =
+            "chown --reference=\"$TARGET_HOME\" \"$CLAUDE_DIR\" \"$SETTINGS\" 2>/dev/null || true";
+        let guard = "if [ \"$(id -u)\" -eq 0 ]; then";
+        assert_eq!(
+            script.matches(chown).count(),
+            2,
+            "both merge backends must restore ownership: {script}"
+        );
+        let python_branch = script
+            .find("if command -v python3")
+            .expect("python backend");
+        let jq_branch = script.find("if command -v jq").expect("jq backend");
+        let python_end = script
+            .find("\nfi\n\nif command -v jq")
+            .expect("python backend end");
+        let first_chown = script.find(chown).expect("python chown");
+        let second_chown = script.rfind(chown).expect("jq chown");
+        assert!(
+            python_branch < first_chown && first_chown < python_end,
+            "python backend must restore ownership after merging: {script}"
+        );
+        assert!(
+            jq_branch < second_chown,
+            "jq backend must restore ownership after merging: {script}"
+        );
+        assert!(
+            script[python_branch..python_end].contains(guard),
+            "python backend must gate ownership restoration on euid 0: {script}"
+        );
+        assert!(
+            script[jq_branch..].contains(guard),
+            "jq backend must gate ownership restoration on euid 0: {script}"
+        );
+    }
+
+    #[test]
     fn claude_hooks_merge_is_idempotent_and_preserves_existing_settings() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("home");
@@ -854,6 +901,11 @@ mod tests {
             serde_json::to_string_pretty(&initial).unwrap(),
         )
         .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o640)).unwrap();
+        }
 
         let script_path = dir.path().join("install-hooks");
         fs::write(&script_path, claude_hooks_installer("/root")).unwrap();
@@ -863,6 +915,15 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&output.stderr)
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "existing settings permissions must be preserved"
+            );
+        }
         let first = fs::read_to_string(&settings_path).unwrap();
         let settings: Value = serde_json::from_str(&first).unwrap();
         assert_eq!(settings["model"], "sonnet");
@@ -910,6 +971,15 @@ mod tests {
         );
         let second = fs::read_to_string(&settings_path).unwrap();
         assert_eq!(first, second, "a repeat run must be byte-identical");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&settings_path).unwrap().permissions().mode() & 0o777,
+                0o640,
+                "a repeat run must keep the existing permissions"
+            );
+        }
     }
 
     #[test]
@@ -951,5 +1021,48 @@ mod tests {
             !target.join("settings.json").exists(),
             "a symlinked .claude directory must not be followed"
         );
+    }
+
+    #[test]
+    fn claude_hooks_merge_keeps_files_owned_by_the_home_owner() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("home");
+            fs::create_dir_all(&home).unwrap();
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
+            let script_path = dir.path().join("install-hooks");
+            fs::write(&script_path, claude_hooks_installer("/root")).unwrap();
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            let root = unsafe { libc::geteuid() } == 0;
+            if root {
+                chown(&home, Some(65534), Some(65534)).unwrap();
+            }
+            let output = run_installer(&script_path, &home);
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let home_meta = fs::metadata(&home).unwrap();
+            let dir_meta = fs::metadata(home.join(".claude")).unwrap();
+            let settings_meta = fs::metadata(home.join(".claude/settings.json")).unwrap();
+            if root {
+                assert_eq!(home_meta.uid(), 65534);
+            }
+            for meta in [&dir_meta, &settings_meta] {
+                assert_eq!(
+                    meta.uid(),
+                    home_meta.uid(),
+                    "ownership must match the home owner"
+                );
+                assert_eq!(
+                    meta.gid(),
+                    home_meta.gid(),
+                    "group ownership must match the home owner"
+                );
+            }
+        }
     }
 }
