@@ -126,7 +126,7 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
             HelpRow {
                 keys: "F",
                 mouse: "click “files”",
-                action: "Open the project's or selected VM's files",
+                action: "Open the project or selected VM's files",
                 cli: "hegn vm files <vm>",
             },
         ],
