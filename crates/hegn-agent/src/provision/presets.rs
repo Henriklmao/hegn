@@ -19,7 +19,7 @@ use hegn_config::{Config, Harness, presets, safe_package_name};
 /// stale package set or toolchain. Bump this constant whenever the hashed input
 /// or the meaning of a marker changes: the new digest then makes every existing
 /// VM re-run the provisioner exactly once.
-pub const PROVISION_STATE_VERSION: u32 = 2;
+pub const PROVISION_STATE_VERSION: u32 = 3;
 
 /// Domain separator, so a provisioning digest cannot collide with a hash from
 /// another part of hegn.
