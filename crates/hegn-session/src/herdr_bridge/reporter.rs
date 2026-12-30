@@ -1,0 +1,511 @@
+//! Asynchronous host-side Herdr CLI reporter.
+//!
+//! The PTY proxy feeds validated bridge messages into [`HerdrReporter`]. The
+//! reporter never runs `herdr` on the PTY thread: it deduplicates transitions,
+//! coalesces pending reports into a bounded queue and lets a background worker
+//! invoke the CLI. Dropping the reporter releases every agent it reported from
+//! the pane before returning (or detaches after a short bounded wait so a slow
+//! `herdr` can never hang `hegn attach`).
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::protocol::{AgentState, KnownHerdrAgent};
+
+const DEFAULT_HERDR_BIN: &str = "herdr";
+const MAX_QUEUED_JOBS: usize = 64;
+const DROP_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Resolved context of an active Herdr pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HerdrPaneContext {
+    /// Binary used for `pane report-agent` / `release-agent`.
+    pub program: PathBuf,
+    /// Host-side pane id (`HERDR_PANE_ID`).
+    pub pane_id: String,
+}
+
+/// Resolve the active Herdr pane from the current process environment.
+///
+/// Returns `None` unless `HERDR_ENV=1` and `HERDR_PANE_ID` is non-empty.
+/// `HERDR_BIN_PATH` overrides the `herdr` binary when set and non-empty.
+pub fn herdr_pane_context() -> Option<HerdrPaneContext> {
+    resolve_pane_context(|name| std::env::var(name).ok())
+}
+
+fn resolve_pane_context(get: impl Fn(&str) -> Option<String>) -> Option<HerdrPaneContext> {
+    if get("HERDR_ENV").as_deref() != Some("1") {
+        return None;
+    }
+    let pane_id = get("HERDR_PANE_ID")?;
+    if pane_id.is_empty() {
+        return None;
+    }
+    let program = get("HERDR_BIN_PATH")
+        .filter(|path| !path.is_empty())
+        .unwrap_or_else(|| DEFAULT_HERDR_BIN.to_string());
+    Some(HerdrPaneContext {
+        program: PathBuf::from(program),
+        pane_id,
+    })
+}
+
+enum Job {
+    Report {
+        agent: KnownHerdrAgent,
+        state: AgentState,
+    },
+    Release {
+        agent: KnownHerdrAgent,
+    },
+}
+
+struct Inner {
+    jobs: VecDeque<Job>,
+    last_states: BTreeMap<KnownHerdrAgent, AgentState>,
+    active_agents: BTreeSet<KnownHerdrAgent>,
+    closed: bool,
+    worker_done: bool,
+}
+
+/// Asynchronous `herdr pane report-agent` / `release-agent` reporter.
+pub struct HerdrReporter {
+    shared: Arc<(Mutex<Inner>, Condvar)>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl HerdrReporter {
+    /// Create a reporter for `program` and `pane_id`, starting its worker.
+    pub fn new(program: impl Into<PathBuf>, pane_id: impl Into<String>) -> Self {
+        let shared = Arc::new((
+            Mutex::new(Inner {
+                jobs: VecDeque::new(),
+                last_states: BTreeMap::new(),
+                active_agents: BTreeSet::new(),
+                closed: false,
+                worker_done: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let worker = {
+            let program = program.into();
+            let pane_id = pane_id.into();
+            let source = source_id();
+            thread::Builder::new()
+                .name("hegn-herdr-reporter".to_string())
+                .spawn(move || worker_loop(worker_shared, program, pane_id, source))
+                .ok()
+        };
+        if worker.is_none() {
+            let mut inner = shared.0.lock().unwrap_or_else(|p| p.into_inner());
+            inner.closed = true;
+            inner.worker_done = true;
+        }
+        Self { shared, worker }
+    }
+
+    /// Create a reporter from `HERDR_ENV`, `HERDR_PANE_ID` and
+    /// `HERDR_BIN_PATH`, or `None` when not running inside a Herdr pane.
+    pub fn from_env() -> Option<Self> {
+        let context = herdr_pane_context()?;
+        Some(Self::new(context.program, context.pane_id))
+    }
+
+    /// Report an agent state transition.
+    ///
+    /// Consecutive identical states for the same agent are dropped. Queued
+    /// reports for an agent are coalesced so only the latest pending state is
+    /// sent. This never blocks on `herdr` execution.
+    pub fn report(&self, agent: KnownHerdrAgent, state: AgentState) {
+        let (mutex, condvar) = &*self.shared;
+        let mut inner = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+        if inner.closed || inner.last_states.get(&agent) == Some(&state) {
+            return;
+        }
+        if enqueue_report(&mut inner.jobs, agent, state) {
+            inner.last_states.insert(agent, state);
+            inner.active_agents.insert(agent);
+            condvar.notify_one();
+        }
+    }
+
+    /// Release an agent from the pane if it was previously reported.
+    pub fn release(&self, agent: KnownHerdrAgent) {
+        let (mutex, condvar) = &*self.shared;
+        let mut inner = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+        if inner.closed || !inner.active_agents.remove(&agent) {
+            return;
+        }
+        inner.last_states.remove(&agent);
+        inner.jobs.push_back(Job::Release { agent });
+        condvar.notify_one();
+    }
+}
+
+impl Drop for HerdrReporter {
+    fn drop(&mut self) {
+        let (mutex, condvar) = &*self.shared;
+        let mut inner = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+        inner.closed = true;
+        let active: Vec<KnownHerdrAgent> = inner.active_agents.iter().copied().collect();
+        inner.active_agents.clear();
+        inner.last_states.clear();
+        for agent in active {
+            inner.jobs.push_back(Job::Release { agent });
+        }
+        condvar.notify_all();
+
+        let deadline = Instant::now() + DROP_TIMEOUT;
+        while !inner.worker_done && self.worker.is_some() {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, _) = condvar
+                .wait_timeout(inner, remaining)
+                .unwrap_or_else(|poison| poison.into_inner());
+            inner = guard;
+        }
+        let worker_done = inner.worker_done;
+        drop(inner);
+        if worker_done && let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+        // Otherwise the bounded wait elapsed; dropping the JoinHandle detaches
+        // the worker so attach never hangs on a stuck `herdr` binary.
+    }
+}
+
+fn source_id() -> String {
+    format!("hegn:{}", std::process::id())
+}
+
+/// Enqueue a report, coalescing a pending report for the same agent.
+///
+/// Returns whether the report was accepted into the bounded queue.
+fn enqueue_report(jobs: &mut VecDeque<Job>, agent: KnownHerdrAgent, state: AgentState) -> bool {
+    // Only coalesce a report that comes after any queued release for the same
+    // agent; a release followed by a report must keep that order.
+    let search_start = jobs
+        .iter()
+        .rposition(|job| matches!(job, Job::Release { agent: released } if *released == agent))
+        .map_or(0, |index| index + 1);
+    if let Some(offset) = jobs
+        .iter()
+        .skip(search_start)
+        .position(|job| matches!(job, Job::Report { agent: queued, .. } if *queued == agent))
+    {
+        jobs[search_start + offset] = Job::Report { agent, state };
+        return true;
+    }
+    if jobs.len() < MAX_QUEUED_JOBS {
+        jobs.push_back(Job::Report { agent, state });
+        return true;
+    }
+    // Bounded queue: evict the oldest report if one is queued. If only
+    // releases are pending, drop this report instead of growing the queue.
+    if let Some(index) = jobs
+        .iter()
+        .position(|job| matches!(job, Job::Report { .. }))
+    {
+        jobs.remove(index);
+        jobs.push_back(Job::Report { agent, state });
+        return true;
+    }
+    false
+}
+
+fn worker_loop(
+    shared: Arc<(Mutex<Inner>, Condvar)>,
+    program: PathBuf,
+    pane_id: String,
+    source: String,
+) {
+    let (mutex, condvar) = &*shared;
+    loop {
+        let job = {
+            let mut inner = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+            loop {
+                if let Some(job) = inner.jobs.pop_front() {
+                    break job;
+                }
+                if inner.closed {
+                    inner.worker_done = true;
+                    condvar.notify_all();
+                    return;
+                }
+                inner = condvar
+                    .wait(inner)
+                    .unwrap_or_else(|poison| poison.into_inner());
+            }
+        };
+        execute_job(&program, &pane_id, &source, job);
+    }
+}
+
+fn execute_job(program: &Path, pane_id: &str, source: &str, job: Job) {
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    match job {
+        Job::Report { agent, state } => {
+            let seq = next_seq();
+            command
+                .arg("pane")
+                .arg("report-agent")
+                .arg(pane_id)
+                .arg("--source")
+                .arg(source)
+                .arg("--agent")
+                .arg(agent.as_str())
+                .arg("--state")
+                .arg(state.herdr_state())
+                .arg("--seq")
+                .arg(seq.to_string());
+        }
+        Job::Release { agent } => {
+            command
+                .arg("pane")
+                .arg("release-agent")
+                .arg(pane_id)
+                .arg("--source")
+                .arg(source)
+                .arg("--agent")
+                .arg(agent.as_str());
+        }
+    }
+    // Herdr failures (missing binary, rejected pane, ...) are ignored so the
+    // agent session and PTY never break.
+    let _ = command.status();
+}
+
+/// Next strictly monotonic sequence number, seeded from Unix milliseconds.
+fn next_seq() -> u64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or(1)
+        .max(1);
+    let mut current = LAST.load(Ordering::Relaxed);
+    loop {
+        let next = if current == 0 { now } else { current + 1 };
+        match LAST.compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn fake_herdr(dir: &Path, log: &Path) -> PathBuf {
+        let escaped = log.display().to_string().replace('\'', "'\\''");
+        write_script(
+            dir,
+            "fake-herdr",
+            &format!("printf '%s\\n' \"$*\" >> '{escaped}'\n"),
+        )
+    }
+
+    fn wait_for_lines(path: &Path, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let count = std::fs::read_to_string(path)
+                .map(|text| text.lines().count())
+                .unwrap_or(0);
+            if count >= expected {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {expected} herdr calls, saw {count}"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn env_from(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: BTreeMap<String, String> = pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_string(), (*value).to_string()))
+            .collect();
+        move |name: &str| map.get(name).cloned()
+    }
+
+    #[test]
+    fn pane_context_requires_herdr_env_and_non_empty_pane_id() {
+        assert!(resolve_pane_context(env_from(&[])).is_none());
+        assert!(resolve_pane_context(env_from(&[("HERDR_ENV", "1")])).is_none());
+        assert!(
+            resolve_pane_context(env_from(&[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "")])).is_none()
+        );
+        assert!(
+            resolve_pane_context(env_from(&[("HERDR_ENV", "0"), ("HERDR_PANE_ID", "pane")]))
+                .is_none()
+        );
+
+        let default =
+            resolve_pane_context(env_from(&[("HERDR_ENV", "1"), ("HERDR_PANE_ID", "pane-1")]))
+                .expect("active pane");
+        assert_eq!(default.pane_id, "pane-1");
+        assert_eq!(default.program, PathBuf::from("herdr"));
+
+        let custom = resolve_pane_context(env_from(&[
+            ("HERDR_ENV", "1"),
+            ("HERDR_PANE_ID", "pane-2"),
+            ("HERDR_BIN_PATH", "/opt/herdr/bin/herdr"),
+        ]))
+        .expect("active pane");
+        assert_eq!(custom.program, PathBuf::from("/opt/herdr/bin/herdr"));
+    }
+
+    #[test]
+    fn reports_monotonic_seq_dedupes_and_releases_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herdr.log");
+        let herdr = fake_herdr(dir.path(), &log);
+        let source = source_id();
+
+        let reporter = HerdrReporter::new(&herdr, "pane-42");
+        reporter.report(KnownHerdrAgent::Claude, AgentState::Working);
+        wait_for_lines(&log, 1);
+        // Identical consecutive transitions are deduplicated.
+        reporter.report(KnownHerdrAgent::Claude, AgentState::Working);
+        reporter.report(KnownHerdrAgent::Claude, AgentState::Working);
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 1);
+        reporter.report(KnownHerdrAgent::Claude, AgentState::Blocked);
+        wait_for_lines(&log, 2);
+        drop(reporter);
+
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!(
+                "pane report-agent pane-42 --source {source} --agent claude --state working --seq "
+            )),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].starts_with(&format!(
+                "pane report-agent pane-42 --source {source} --agent claude --state blocked --seq "
+            )),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2],
+            format!("pane release-agent pane-42 --source {source} --agent claude")
+        );
+
+        let seq0: u64 = lines[0].rsplit(' ').next().unwrap().parse().unwrap();
+        let seq1: u64 = lines[1].rsplit(' ').next().unwrap().parse().unwrap();
+        assert!(seq0 > 0);
+        assert!(seq1 > seq0, "{seq1} !> {seq0}");
+    }
+
+    #[test]
+    fn done_is_reported_to_herdr_as_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herdr.log");
+        let herdr = fake_herdr(dir.path(), &log);
+        let source = source_id();
+
+        let reporter = HerdrReporter::new(&herdr, "pane-7");
+        reporter.report(KnownHerdrAgent::Codex, AgentState::Done);
+        drop(reporter);
+
+        let text = std::fs::read_to_string(&log).unwrap();
+        let first = text.lines().next().unwrap();
+        assert!(
+            first.starts_with(&format!(
+                "pane report-agent pane-7 --source {source} --agent codex --state idle --seq "
+            )),
+            "{first}"
+        );
+        assert_eq!(
+            text.lines().nth(1).unwrap(),
+            format!("pane release-agent pane-7 --source {source} --agent codex")
+        );
+    }
+
+    #[test]
+    fn drop_without_reports_does_not_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herdr.log");
+        let herdr = fake_herdr(dir.path(), &log);
+        let reporter = HerdrReporter::new(&herdr, "pane-1");
+        drop(reporter);
+        assert!(!log.exists());
+    }
+
+    #[test]
+    fn explicit_release_is_not_duplicated_on_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herdr.log");
+        let herdr = fake_herdr(dir.path(), &log);
+        let source = source_id();
+
+        let reporter = HerdrReporter::new(&herdr, "pane-3");
+        reporter.report(KnownHerdrAgent::Pi, AgentState::Idle);
+        reporter.release(KnownHerdrAgent::Pi);
+        reporter.release(KnownHerdrAgent::Pi);
+        drop(reporter);
+
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].contains("report-agent pane-3"));
+        assert_eq!(
+            lines[1],
+            format!("pane release-agent pane-3 --source {source} --agent pi")
+        );
+    }
+
+    #[test]
+    fn missing_herdr_binary_is_ignored() {
+        let reporter = HerdrReporter::new("/nonexistent/herdr", "pane-1");
+        reporter.report(KnownHerdrAgent::Claude, AgentState::Working);
+        reporter.release(KnownHerdrAgent::Claude);
+        drop(reporter);
+    }
+
+    #[test]
+    fn sequence_numbers_are_strictly_increasing() {
+        let mut previous = next_seq();
+        for _ in 0..100 {
+            let next = next_seq();
+            assert!(next > previous, "{next} !> {previous}");
+            previous = next;
+        }
+    }
+}
