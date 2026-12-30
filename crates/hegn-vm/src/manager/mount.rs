@@ -782,7 +782,15 @@ fn sshfs_args(target: &SshTarget, mountpoint: &Path) -> Vec<OsString> {
         args.push(fuse_escape_option(option));
     };
 
-    push_option(&mut args, OsString::from("ssh_command=ssh -F /dev/null"));
+    // `ForwardAgent` and `ClearAllForwardings` are not sshfs options; pass
+    // them through `ssh_command` where sshfs forwards the whole command line
+    // to ssh instead of rejecting them as unknown FUSE options.
+    push_option(
+        &mut args,
+        OsString::from(
+            "ssh_command=ssh -F /dev/null -o ForwardAgent=no -o ClearAllForwardings=yes",
+        ),
+    );
     push_option(
         &mut args,
         format_ssh_path_option("IdentityFile", &target.key),
@@ -804,8 +812,6 @@ fn sshfs_args(target: &SshTarget, mountpoint: &Path) -> Vec<OsString> {
         OsString::from("PreferredAuthentications=publickey"),
     );
     push_option(&mut args, OsString::from("BatchMode=yes"));
-    push_option(&mut args, OsString::from("ForwardAgent=no"));
-    push_option(&mut args, OsString::from("ClearAllForwardings=yes"));
     push_option(&mut args, OsString::from("ConnectTimeout=5"));
     push_option(&mut args, OsString::from("ServerAliveInterval=15"));
     push_option(&mut args, OsString::from("ServerAliveCountMax=3"));
@@ -1450,7 +1456,7 @@ mod tests {
             .collect();
         let options: Vec<&str> = pairs.iter().map(|(_, value)| *value).collect();
         for required in [
-            "ssh_command=ssh -F /dev/null",
+            "ssh_command=ssh -F /dev/null -o ForwardAgent=no -o ClearAllForwardings=yes",
             "IdentityFile=\"/tmp/a b\\,c/key\"",
             "IdentitiesOnly=yes",
             "UserKnownHostsFile=\"/tmp/known hosts\\,50%%/known_hosts\"",
@@ -1460,8 +1466,6 @@ mod tests {
             "KbdInteractiveAuthentication=no",
             "PreferredAuthentications=publickey",
             "BatchMode=yes",
-            "ForwardAgent=no",
-            "ClearAllForwardings=yes",
             "ConnectTimeout=5",
             "ServerAliveInterval=15",
             "ServerAliveCountMax=3",
@@ -1545,9 +1549,12 @@ mod tests {
         );
         let logged = fs::read_to_string(&log).unwrap();
         let lines: Vec<&str> = logged.lines().collect();
-        assert!(lines.contains(&"ssh_command=ssh -F /dev/null"), "{logged}");
-        assert!(lines.contains(&"ForwardAgent=no"), "{logged}");
-        assert!(lines.contains(&"ClearAllForwardings=yes"), "{logged}");
+        assert!(
+            lines.contains(
+                &"ssh_command=ssh -F /dev/null -o ForwardAgent=no -o ClearAllForwardings=yes"
+            ),
+            "{logged}"
+        );
         assert!(lines.contains(&"noexec"), "{logged}");
         assert!(lines.contains(&"nosuid"), "{logged}");
         assert!(lines.contains(&"nodev"), "{logged}");
