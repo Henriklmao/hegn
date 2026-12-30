@@ -69,6 +69,10 @@ pub(super) fn validate_guest_mount(text: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn validate_file_manager(text: &str) -> Result<()> {
+    hegn_config::validate_file_manager(text)
+}
+
 pub(super) fn parse_packages(text: &str) -> Result<Vec<String>> {
     let mut packages = Vec::new();
     for package in text.split([',', ' ', '\t']).map(str::trim) {
@@ -274,6 +278,16 @@ mod tests {
         assert!(validate_guest_mount("workspace").is_err());
         assert!(validate_guest_mount("/").is_err());
         assert!(validate_guest_mount("/work space").is_err());
+    }
+
+    #[test]
+    fn file_manager_validator_matches_the_schema_limits() {
+        assert!(validate_file_manager("auto").is_ok());
+        assert!(validate_file_manager("yazi --hidden").is_ok());
+        assert!(validate_file_manager("").is_err());
+        assert!(validate_file_manager("   ").is_err());
+        assert!(validate_file_manager("yazi\nid").is_err());
+        assert!(validate_file_manager(&"x".repeat(513)).is_err());
     }
 
     #[test]
