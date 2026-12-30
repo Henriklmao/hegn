@@ -302,6 +302,11 @@ mod tests {
         assert!(
             plan.commands
                 .iter()
+                .any(|command| command.contains("@opencode/cli"))
+        );
+        assert!(
+            plan.commands
+                .iter()
                 .any(|command| command.contains("opencode-ai"))
         );
     }
@@ -401,9 +406,9 @@ mod tests {
     #[test]
     fn harness_command_bodies_change_the_provision_fingerprint() {
         let mut plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
-        plan.commands = vec!["npm install -g opencode-ai@1.0.0".into()];
+        plan.commands = vec!["npm install -g @opencode/cli@1.0.0".into()];
         let before = plan.package_hash();
-        plan.commands = vec!["npm install -g opencode-ai@2.0.0".into()];
+        plan.commands = vec!["npm install -g @opencode/cli@2.0.0".into()];
         assert_ne!(before, plan.package_hash());
     }
 

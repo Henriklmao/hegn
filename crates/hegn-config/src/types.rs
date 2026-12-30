@@ -206,7 +206,11 @@ impl Harness {
             // `--force` makes a repeat run (e.g. after `hegn vm apply`
             // re-provisions the existing rootfs) replace an already installed
             // global binary instead of failing with npm's EEXIST error.
-            Self::Opencode => &["npm install --global --force --no-fund --no-audit opencode-ai"],
+            Self::Opencode => &[
+                "npm install --global --force --no-fund --no-audit @opencode/cli",
+                "npm uninstall --global --no-fund --no-audit opencode-ai",
+                "npm rebuild --global @opencode/cli",
+            ],
             Self::ClaudeCode => {
                 &["npm install --global --force --no-fund --no-audit @anthropic-ai/claude-code"]
             }

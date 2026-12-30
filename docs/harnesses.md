@@ -24,7 +24,7 @@ hegn vm create my-app --harness claude-code --profile rust,python
 | `--harness` | Installs | Command started |
 | --- | --- | --- |
 | `shell` (default) | Base tools only. No agent. | login shell |
-| `opencode` | Node.js 22, `opencode-ai` | `opencode` |
+| `opencode` | Node.js 22, `@opencode/cli` | `opencode` |
 | `claude-code` | Node.js 22, `@anthropic-ai/claude-code` | `claude` |
 | `codex` | Node.js 22, `@openai/codex` | `codex` |
 | `pi` | Node.js 22, `@earendil-works/pi-coding-agent` | `pi` |
@@ -64,7 +64,7 @@ A missing helper (for example after upgrading hegn) requires a VM restart or
 
 | Harness | Update mechanism | Notes |
 | --- | --- | --- |
-| `opencode` | npm `opencode-ai` | Version read from `npm list -g`, latest from npm, applied with `npm install --global` and verified with `--version`. |
+| `opencode` | npm `@opencode/cli` | Version read from `npm list -g` (falling back to the legacy `opencode-ai` package while migrating), latest from npm, applied with `npm install --global` and verified with `--version`. |
 | `claude-code` | npm `@anthropic-ai/claude-code` | Same npm path. |
 | `codex` | npm `@openai/codex` | Same npm path. |
 | `pi` | npm `@earendil-works/pi-coding-agent` | Same npm path. |
