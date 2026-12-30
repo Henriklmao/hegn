@@ -98,14 +98,17 @@ state from the guest to herdr without giving the guest access to the host herdr 
 - **Shell hook.** `/etc/profile.d/hegn-herdr.sh` watches interactive bash/zsh sessions for
   manually started agents (`opencode`, `claude`, `codex`, ...). It reports `idle` when the agent
   starts and `release` when control returns to the prompt.
-- **OpenCode plugin.** `<ssh_home>/.config/opencode/plugins/hegn-herdr.js` maps OpenCode events to
-  `working` (`session.status` busy/retry, `permission.replied`), `blocked`
+- **OpenCode plugin.** The root-owned template `/usr/local/share/hegn/opencode-herdr.js` is installed
+  as the SSH user into `<ssh_home>/.config/opencode/plugins/hegn-herdr.js` on first boot. It maps
+  OpenCode events to `working` (`session.status` busy/retry, `permission.replied`), `blocked`
   (`permission.updated`/`permission.ask`) and `idle` (`session.status` idle, `session.idle`).
 - **Claude Code hooks.** `/usr/local/libexec/hegn-install-claude-hooks` merges hooks into
-  `<ssh_home>/.claude/settings.json` idempotently, preserving existing user hooks. It runs during
-  provisioning and again after every profile apply, so synced user hooks are kept. Mapping:
-  `UserPromptSubmit`/`PreToolUse` → `working`, `PermissionRequest`/`Notification`
-  (permission/elicitation) → `blocked`, `Stop` → `idle`, `SessionEnd` → `release`.
+  `<ssh_home>/.claude/settings.json` idempotently, preserving existing user hooks. When run as root
+  against a home not owned by root, it drops privileges to the home's owner before touching
+  `.claude`. It runs during provisioning and again after every profile apply, so synced user hooks
+  are kept. Mapping: `UserPromptSubmit`/`PreToolUse` → `working`,
+  `PermissionRequest`/`Notification` (permission/elicitation) → `blocked`, `Stop` → `idle`,
+  `SessionEnd` → `release`.
 
 The guest hooks are gated on `HEGN_HERDR_BRIDGE=1` and are no-ops without it. Set
 `[launch] herdr_agent_bridge = false` in `config.toml` to disable the bridge and the guest-side
