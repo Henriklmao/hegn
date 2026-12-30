@@ -20,8 +20,8 @@ mod watcher;
 
 pub use herdr_hooks::{
     CLAUDE_HOOKS_INSTALLER_PATH, HERDR_AGENT_IDS, HERDR_NOTIFY_PATH, HERDR_SHELL_HOOK_PATH,
-    OPENCODE_PLUGIN_RELATIVE_PATH, claude_hooks_installer, herdr_notify_script, herdr_shell_hook,
-    opencode_herdr_plugin,
+    OPENCODE_PLUGIN_RELATIVE_PATH, OPENCODE_PLUGIN_TEMPLATE_PATH, claude_hooks_installer,
+    herdr_notify_script, herdr_shell_hook, opencode_herdr_plugin,
 };
 pub use presets::{PROVISION_STATE_VERSION, ProvisionPlan, Stage};
 pub use watcher::{
