@@ -143,7 +143,7 @@ impl HerdrReporter {
             return;
         }
         inner.last_states.remove(&agent);
-        inner.jobs.push_back(Job::Release { agent });
+        enqueue_release(&mut inner.jobs, agent);
         condvar.notify_one();
     }
 }
@@ -157,7 +157,7 @@ impl Drop for HerdrReporter {
         inner.active_agents.clear();
         inner.last_states.clear();
         for agent in active {
-            inner.jobs.push_back(Job::Release { agent });
+            enqueue_release(&mut inner.jobs, agent);
         }
         condvar.notify_all();
 
@@ -196,29 +196,59 @@ fn enqueue_report(jobs: &mut VecDeque<Job>, agent: KnownHerdrAgent, state: Agent
         .iter()
         .rposition(|job| matches!(job, Job::Release { agent: released } if *released == agent))
         .map_or(0, |index| index + 1);
-    if let Some(offset) = jobs
+    let accepted = if let Some(offset) = jobs
         .iter()
         .skip(search_start)
         .position(|job| matches!(job, Job::Report { agent: queued, .. } if *queued == agent))
     {
         jobs[search_start + offset] = Job::Report { agent, state };
-        return true;
-    }
-    if jobs.len() < MAX_QUEUED_JOBS {
+        true
+    } else if jobs.len() < MAX_QUEUED_JOBS {
         jobs.push_back(Job::Report { agent, state });
-        return true;
-    }
-    // Bounded queue: evict the oldest report if one is queued. If only
-    // releases are pending, drop this report instead of growing the queue.
-    if let Some(index) = jobs
+        true
+    } else if let Some(index) = jobs
         .iter()
         .position(|job| matches!(job, Job::Report { .. }))
     {
+        // Bounded queue: evict the oldest report if one is queued. If only
+        // releases are pending, drop this report instead of growing the queue.
         jobs.remove(index);
         jobs.push_back(Job::Report { agent, state });
-        return true;
+        true
+    } else {
+        false
+    };
+    debug_assert!(jobs.len() <= MAX_QUEUED_JOBS);
+    accepted
+}
+
+/// Enqueue a release, coalescing pending releases for the same agent.
+///
+/// Older pending releases for the agent are dropped and at most the earliest
+/// pending report is kept (so the first report still precedes the final
+/// release), keeping repeated report/release cycles strictly bounded. The
+/// oldest queued job is evicted if the queue is full.
+fn enqueue_release(jobs: &mut VecDeque<Job>, agent: KnownHerdrAgent) {
+    jobs.retain(|job| !matches!(job, Job::Release { agent: released } if *released == agent));
+    let mut kept_report = false;
+    jobs.retain(|job| match job {
+        Job::Report {
+            agent: reported, ..
+        } if *reported == agent => {
+            if kept_report {
+                false
+            } else {
+                kept_report = true;
+                true
+            }
+        }
+        _ => true,
+    });
+    while jobs.len() >= MAX_QUEUED_JOBS {
+        jobs.pop_front();
     }
-    false
+    jobs.push_back(Job::Release { agent });
+    debug_assert!(jobs.len() <= MAX_QUEUED_JOBS);
 }
 
 fn worker_loop(
@@ -489,6 +519,89 @@ mod tests {
             lines[1],
             format!("pane release-agent pane-3 --source {source} --agent pi")
         );
+    }
+
+    #[test]
+    fn repeated_report_release_cycles_stay_bounded() {
+        let mut jobs = VecDeque::new();
+        let agent = KnownHerdrAgent::Claude;
+        for iteration in 0..10_000 {
+            let state = if iteration % 2 == 0 {
+                AgentState::Working
+            } else {
+                AgentState::Blocked
+            };
+            assert!(enqueue_report(&mut jobs, agent, state));
+            enqueue_release(&mut jobs, agent);
+            assert!(jobs.len() <= MAX_QUEUED_JOBS, "{}", jobs.len());
+            assert!(jobs.len() <= 2, "{}", jobs.len());
+        }
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(
+            jobs.front(),
+            Some(Job::Report {
+                agent: reported,
+                state: AgentState::Working,
+            }) if *reported == agent
+        ));
+        assert!(matches!(
+            jobs.back(),
+            Some(Job::Release { agent: released }) if *released == agent
+        ));
+    }
+
+    #[test]
+    fn releases_coalesce_and_keep_earliest_report_first() {
+        let mut jobs = VecDeque::new();
+        let agent = KnownHerdrAgent::Codex;
+        assert!(enqueue_report(&mut jobs, agent, AgentState::Working));
+        enqueue_release(&mut jobs, agent);
+        assert!(enqueue_report(&mut jobs, agent, AgentState::Blocked));
+        enqueue_release(&mut jobs, agent);
+
+        assert_eq!(jobs.len(), 2);
+        assert!(matches!(
+            jobs.front(),
+            Some(Job::Report {
+                agent: reported,
+                state: AgentState::Working,
+            }) if *reported == agent
+        ));
+        assert!(matches!(
+            jobs.back(),
+            Some(Job::Release { agent: released }) if *released == agent
+        ));
+    }
+
+    #[test]
+    fn multi_agent_cycles_and_full_queue_release_stay_bounded() {
+        let mut jobs = VecDeque::new();
+        for _ in 0..1_000 {
+            for agent in KnownHerdrAgent::ALL {
+                assert!(enqueue_report(&mut jobs, agent, AgentState::Working));
+                enqueue_release(&mut jobs, agent);
+                assert!(jobs.len() <= MAX_QUEUED_JOBS, "{}", jobs.len());
+            }
+        }
+        assert_eq!(jobs.len(), KnownHerdrAgent::ALL.len() * 2);
+
+        // A full queue still accepts a release by evicting the oldest job.
+        let mut full = VecDeque::new();
+        for _ in 0..MAX_QUEUED_JOBS {
+            full.push_back(Job::Release {
+                agent: KnownHerdrAgent::Claude,
+            });
+        }
+        enqueue_release(&mut full, KnownHerdrAgent::Pi);
+        assert_eq!(full.len(), MAX_QUEUED_JOBS);
+        assert!(matches!(
+            full.front(),
+            Some(Job::Release { agent }) if *agent == KnownHerdrAgent::Claude
+        ));
+        assert!(matches!(
+            full.back(),
+            Some(Job::Release { agent }) if *agent == KnownHerdrAgent::Pi
+        ));
     }
 
     #[test]
