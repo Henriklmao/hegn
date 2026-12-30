@@ -7,10 +7,12 @@
 //! exports local endpoints and applies the harness profile on every boot.
 //!
 //! hegn owns one marked block in the guest `/etc/fstab`
-//! (`# >>> hegn mounts` … `# <<< hegn mounts`). `hegn-mounts.service` runs on
-//! every boot and rewrites exactly that block from the current plan, so
-//! unassigned members lose their row, and unmounts virtiofs paths below the base
-//! that are no longer planned. Creating a mount target or mounting it is never
+//! (`# >>> hegn mounts` … `# <<< hegn mounts`) and every virtiofs row below the
+//! guest projects base. `hegn-mounts.service` runs on every boot, drops every
+//! virtiofs row below that base from `/etc/fstab`, rewrites hegn's block from
+//! the current plan, unmounts every existing virtiofs mount below the base
+//! (including a member mounted with a stale tag or mode), and mounts each
+//! planned member afresh. Creating a mount target or mounting it is never
 //! silenced: each failure prints a `hegn:` line on stderr, the remaining mounts
 //! still run, and the mount step exits non-zero so cloud-init and systemd show
 //! the error.
@@ -176,11 +178,16 @@ pub(super) fn user_data_with_id(
         .iter()
         .map(|mount| format!("      directory = {}\n", mount.guest_path))
         .collect();
-    let mount_targets = mounts
+    let mount_checks: String = mounts
         .iter()
-        .map(|mount| shell_quote(&mount.guest_path))
-        .collect::<Vec<_>>()
-        .join(" ");
+        .map(|mount| {
+            format!(
+                "      if mountpoint -q {target} 2>/dev/null && awk -v tag={tag} -v target={target} '$1 == tag && $2 == target && $3 == \"virtiofs\" {{ found = 1 }} END {{ exit !found }}' /proc/self/mounts; then\n        mounts_ok=$((mounts_ok + 1))\n      fi\n",
+                tag = shell_quote(&mount.tag),
+                target = shell_quote(&mount.guest_path),
+            )
+        })
+        .collect();
     // The login snippet and the health script interpolate the primary member
     // into shell, so it is quoted there like every other guest path; the hint
     // is quoted as a whole so `$HOME` stays literal text.
@@ -331,12 +338,7 @@ write_files:
       provision=unknown
       mounts_ok=0
       mounts_total={mount_count}
-      for target in {mount_targets}; do
-        if mountpoint -q "$target" 2>/dev/null; then
-          mounts_ok=$((mounts_ok + 1))
-        fi
-      done
-      if systemctl is-failed --quiet hegn-provision.service 2>/dev/null; then
+{mount_checks}      if systemctl is-failed --quiet hegn-provision.service 2>/dev/null; then
         provision=failed
       elif systemctl is-active --quiet hegn-provision.service 2>/dev/null; then
         provision=running
@@ -459,11 +461,13 @@ const FSTAB_BEGIN: &str = "# >>> hegn mounts";
 /// Last line of the block hegn owns in the guest `/etc/fstab`.
 const FSTAB_END: &str = "# <<< hegn mounts";
 
-/// awk program that drops hegn's block and stale entries below the base.
+/// awk program that drops hegn's block and every virtiofs row below the base.
 ///
-/// Lines outside the block are printed verbatim. The only exception is a
-/// virtiofs row whose mountpoint is below the base but no longer planned; an
-/// unassigned member must lose its row even when it came from an older seed.
+/// Lines outside the block are printed verbatim, except for any virtiofs row
+/// whose mountpoint is below the guest projects base. Those rows belong to
+/// hegn even when they came from an older seed or cloud-init's legacy `mounts`
+/// feature; keeping one for a planned path would collide with the marked block
+/// during early boot and could bind the wrong share tag or read-only mode.
 ///
 /// The program buffers the file first so a malformed fstab is refused instead
 /// of silently swallowing everything after a stray marker: an unterminated or
@@ -477,8 +481,6 @@ const FSTAB_PURGE_AWK: &str = r#"function trim(line) {
 }
 { lines[NR] = $0 }
 END {
-    count = split(planned, keep, " ")
-    for (i = 1; i <= count; i++) planned_path[keep[i]] = 1
     depth = 0
     for (n = 1; n <= NR; n++) {
         marker = trim(lines[n])
@@ -503,7 +505,7 @@ END {
         if (marker == end) { inblock = 0; continue }
         if (inblock) continue
         line = lines[n]
-        if (line !~ /^[ \t]*#/ && split(line, field) >= 3 && field[3] == "virtiofs" && index(field[2], prefix) == 1 && !(field[2] in planned_path)) continue
+        if (line !~ /^[ \t]*#/ && split(line, field) >= 3 && field[3] == "virtiofs" && index(field[2], prefix) == 1) continue
         print line
     }
 }"#;
@@ -547,23 +549,6 @@ fn fstab_block(mounts: &[MountSpec]) -> String {
 /// the tag, target and status, the remaining mounts still run, and the script
 /// exits non-zero when anything failed.
 fn mount_script(mounts: &[MountSpec], base: &str, profile: bool) -> String {
-    let planned_patterns = mounts
-        .iter()
-        .map(|mount| shell_quote(&mount.guest_path))
-        .collect::<Vec<_>>()
-        .join("|");
-    let planned_patterns = if planned_patterns.is_empty() {
-        "__hegn_no_projects__".to_string()
-    } else {
-        planned_patterns
-    };
-    let planned = shell_quote(
-        &mounts
-            .iter()
-            .map(|mount| mount.guest_path.as_str())
-            .collect::<Vec<_>>()
-            .join(" "),
-    );
     let block = fstab_block(mounts);
     let base_dir = shell_quote(base);
     let mkdir_targets = mounts
@@ -592,10 +577,7 @@ fn mount_script(mounts: &[MountSpec], base: &str, profile: bool) -> String {
         .map(|mount| {
             let flag = if mount.read_only { "-o ro " } else { "" };
             format!(
-                "if ! mountpoint -q {}; then\n\
-                 \x20 mount -t virtiofs {flag}{} {} || report mount tag {} at {} failed \"(status $?)\"\n\
-                 fi\n",
-                shell_quote(&mount.guest_path),
+                "mount -t virtiofs {flag}{} {} || report mount tag {} at {} failed \"(status $?)\"\n",
                 shell_quote(&mount.tag),
                 shell_quote(&mount.guest_path),
                 shell_quote(&mount.tag),
@@ -624,33 +606,26 @@ base={base_dir}
 fstab=/etc/fstab
 begin={begin}
 end={end}
-planned={planned}
 failed=0
 report() {{
   echo "hegn: $*" >&2
   failed=1
 }}
-is_planned() {{
-  case "$1" in
-    {planned_patterns}) return 0 ;;
-  esac
-  return 1
-}}
-# Unmount virtiofs paths below the base that are no longer planned. A busy
+# Unmount every virtiofs mount below the base before mounting the current
+# plan. A stale fstab row or reordered membership can leave a share mounted at
+# an old tag, path or read-only mode; reusing that mountpoint would hide the
+# mismatch from mountpoint checks and send writes to the wrong project. A busy
 # mount is detached lazily; when even that fails the stale mount stays and the
 # unit fails, so a revoked member can never disappear from the fstab while its
 # files stay reachable quietly.
 if [ -r /proc/self/mounts ]; then
   while IFS= read -r target; do
     [ -n "$target" ] || continue
-    if is_planned "$target"; then
-      continue
-    fi
     if ! umount -- "$target" 2>/dev/null; then
       if umount -l -- "$target" 2>/dev/null; then
-        echo "hegn: lazily detached stale $target" >&2
+        echo "hegn: lazily detached $target" >&2
       else
-        report could not unmount stale "$target"
+        report could not unmount "$target"
       fi
     fi
   done < <(awk -v prefix="$base/" '{VIRTIOFS_BELOW_AWK}' /proc/self/mounts)
@@ -663,7 +638,7 @@ tmp=$(mktemp -p /etc .hegn-fstab.XXXXXX) || tmp=
 if [ -z "$tmp" ]; then
   report cannot create a temporary fstab file
 else
-  if awk -v begin="$begin" -v end="$end" -v prefix="$base/" -v planned="$planned" '{FSTAB_PURGE_AWK}' "$fstab" > "$tmp"; then
+  if awk -v begin="$begin" -v end="$end" -v prefix="$base/" '{FSTAB_PURGE_AWK}' "$fstab" > "$tmp"; then
     cat >> "$tmp" <<'HEGN_FSTAB'
 {block}HEGN_FSTAB
     if chmod 0644 "$tmp" 2>/dev/null && mv -f -- "$tmp" "$fstab"; then
@@ -680,7 +655,7 @@ else
 fi
 # Create the base and every target before anything mounts into it.
 mkdir -p -- "$base" || report cannot create project base "$base" "(status $?)"
-{mkdir_targets}{profile_mkdir}# Mount every planned member; a failure is reported and the remaining
+{mkdir_targets}{profile_mkdir}# Mount every planned member afresh; a failure is reported and the remaining
 # mounts still run. The step exits non-zero when anything failed.
 {mount_steps}{profile_mount}exit "$failed"
 "#,
@@ -1150,6 +1125,7 @@ mod tests {
             "hegn-prj-1 /projects/cli virtiofs defaults,nofail,ro 0 0\n",
             "# <<< hegn mounts\n",
             "hegn-prj-9 /projects/gone virtiofs defaults,nofail 0 0\n",
+            "hegn-prj-1 /projects/parser virtiofs defaults,nofail,ro 0 0\n",
             "tmpfs /projects/cache tmpfs defaults 0 0\n",
             "server:/export /mnt/nfs nfs defaults 0 0\n",
         );
@@ -1161,8 +1137,6 @@ mod tests {
                 "end=# <<< hegn mounts",
                 "-v",
                 "prefix=/projects/",
-                "-v",
-                "planned=/projects/parser /projects/cli",
                 FSTAB_PURGE_AWK,
             ])
             .stdin(Stdio::piped())
@@ -1190,7 +1164,7 @@ mod tests {
                 "tmpfs /projects/cache tmpfs defaults 0 0\n",
                 "server:/export /mnt/nfs nfs defaults 0 0\n",
             ),
-            "the old block and the unplanned member must vanish, foreign rows must stay"
+            "the old block and every virtiofs row below the base must vanish, foreign rows must stay"
         );
     }
 
@@ -1327,8 +1301,11 @@ mod tests {
             .find("cat >> \"$tmp\"")
             .expect("the block is rewritten every boot");
         assert!(scan < umount && umount < rewrite, "{data}");
-        assert!(data.contains("is_planned \"$target\""), "{data}");
-        assert!(data.contains("could not unmount stale"), "{data}");
+        assert!(
+            !data.contains("is_planned"),
+            "every virtiofs mount below the base must be unmounted, not just unplanned ones: {data}"
+        );
+        assert!(data.contains("could not unmount \"$target\""), "{data}");
         assert!(
             data.contains("umount -l -- \"$target\""),
             "a busy stale mount must be detached lazily before the unit fails: {data}"
@@ -1409,8 +1386,6 @@ mod tests {
                 "end=# <<< hegn mounts",
                 "-v",
                 "prefix=/projects/",
-                "-v",
-                "planned=/projects/parser",
                 FSTAB_PURGE_AWK,
             ])
             .stdin(Stdio::piped())

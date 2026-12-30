@@ -37,8 +37,10 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// missing `/dev/ttyAMA0` on x86 no longer stalls boot for 90 seconds.
 /// Version 17 installs the guest update helper and unit, binds the update plan
 /// into the seed identity and keeps the profile share (and its control channel)
-/// active on every boot.
-pub const SEED_VERSION: u32 = 17;
+/// active on every boot. Version 18 drops every legacy virtiofs row below the
+/// guest projects base and remounts every planned member afresh, so stale
+/// fstab rows or reordered membership can never bind the wrong share at a path.
+pub const SEED_VERSION: u32 = 18;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -666,10 +668,17 @@ mod tests {
         .unwrap();
         let (user_data, _, _) = read_seed(&path);
         assert!(user_data.contains("mounts_total=2"), "{user_data}");
-        assert!(
-            user_data.contains("for target in /projects/parser /projects/cli"),
-            "{user_data}"
-        );
+        for (tag, target) in [
+            ("hegn-prj-0", "/projects/parser"),
+            ("hegn-prj-1", "/projects/cli"),
+        ] {
+            assert!(
+                user_data.contains(&format!(
+                    "mountpoint -q {target} 2>/dev/null && awk -v tag={tag} -v target={target}"
+                )),
+                "health must verify the share tag for {target}: {user_data}"
+            );
+        }
         assert!(
             user_data.contains("mounts=$mounts_ok/$mounts_total"),
             "{user_data}"
@@ -1426,8 +1435,8 @@ mod tests {
     }
 
     #[test]
-    fn seed_version_is_seventeen_and_binds_the_instance_id() {
-        assert_eq!(SEED_VERSION, 17);
+    fn seed_version_is_eighteen_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 18);
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
         let id = instance_id(
             &mounts(),
