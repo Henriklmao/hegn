@@ -191,7 +191,7 @@ impl SshTarget {
         self.apply_herdr_agent_hint(&mut client);
 
         if bridge {
-            let reporter = HerdrReporter::from_env();
+            let reporter = HerdrReporter::from_env_for_vm(&self.vm);
             let status = run_pty_proxy(
                 client,
                 self.herdr_agent.as_deref(),

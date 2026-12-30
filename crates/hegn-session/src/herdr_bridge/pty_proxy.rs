@@ -590,9 +590,12 @@ mod tests {
             "{}",
             lines[0]
         );
-        assert_eq!(
-            lines[1],
-            format!("pane release-agent pane-7 --source {source} --agent claude")
+        assert!(
+            lines[1].starts_with(&format!(
+                "pane release-agent pane-7 --source {source} --agent claude --seq "
+            )),
+            "{}",
+            lines[1]
         );
     }
 
@@ -618,9 +621,12 @@ mod tests {
             "{}",
             lines[0]
         );
-        assert_eq!(
-            lines[1],
-            format!("pane release-agent pane-9 --source {source} --agent opencode")
+        assert!(
+            lines[1].starts_with(&format!(
+                "pane release-agent pane-9 --source {source} --agent opencode --seq "
+            )),
+            "{}",
+            lines[1]
         );
     }
 
