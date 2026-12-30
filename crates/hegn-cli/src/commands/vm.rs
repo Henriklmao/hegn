@@ -1012,6 +1012,7 @@ pub(crate) fn session_guest_env(vm: &str, session: &SessionRecord) -> GuestEnv {
         project,
         harness: session.harness.label().to_string(),
         workspace: workspace.display().to_string(),
+        herdr_bridge: false,
     }
 }
 
