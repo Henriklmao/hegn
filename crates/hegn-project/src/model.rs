@@ -90,6 +90,11 @@ impl Project {
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectMeta {
     /// Deprecated, presentation-only leftover from v1.
+    #[serde(
+        default,
+        deserialize_with = "hegn_config::harness_serde::deserialize",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub harness: Option<hegn_config::Harness>,
     /// Deprecated, presentation-only leftover from v1.
     pub packages: Vec<String>,

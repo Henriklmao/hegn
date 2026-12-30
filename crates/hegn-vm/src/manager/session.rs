@@ -20,7 +20,8 @@ pub struct SessionRecord {
     pub workspace: PathBuf,
     #[serde(default, alias = "instance")]
     pub vm: String,
-    pub harness: Harness,
+    #[serde(default, with = "hegn_config::harness_serde")]
+    pub harness: Option<Harness>,
     pub started_at: DateTime<Utc>,
     pub vm_pid: u32,
     #[serde(default)]
@@ -96,7 +97,7 @@ mod tests {
             project: PathBuf::from("/projects/parser"),
             workspace: PathBuf::from("/projects/parser"),
             vm: "rust".into(),
-            harness: Harness::Codex,
+            harness: Some(Harness::Codex),
             started_at: Utc::now(),
             vm_pid: 1234,
             vm_binary: None,
@@ -123,7 +124,7 @@ mod tests {
         let json = serde_json::to_string_pretty(&record()).unwrap();
         let loaded: SessionRecord = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded.vm, "rust");
-        assert_eq!(loaded.harness, Harness::Codex);
+        assert_eq!(loaded.harness, Some(Harness::Codex));
         assert_eq!(loaded.vm_pid, 1234);
         assert_eq!(loaded.relay_pid, 5678);
         assert_eq!(loaded.virtiofs_pids, vec![11, 12]);
@@ -134,6 +135,7 @@ mod tests {
         );
         assert_eq!(loaded.ssh_user.as_deref(), Some("hegn"));
         assert!(json.contains("\"vm\": \"rust\""), "{json}");
+        assert!(json.contains("\"harness\": \"codex\""), "{json}");
         assert!(!json.contains("\"instance\""), "{json}");
         assert!(json.contains("\"guest_ip\": \"10.214.0.2\""), "{json}");
     }
@@ -152,11 +154,31 @@ mod tests {
         });
         let record: SessionRecord = serde_json::from_value(legacy).unwrap();
         assert_eq!(record.vm, "demo", "the legacy instance field is an alias");
+        assert_eq!(record.harness, None, "legacy shell harness is none");
         assert!(record.workspace.as_os_str().is_empty());
         assert!(record.virtiofs_pids.is_empty());
         assert_eq!(record.vm_pid, 123);
         assert_eq!(record.guest_ip, None, "legacy records have no control IP");
         assert_eq!(record.ssh_user, None);
+    }
+
+    #[test]
+    fn none_harness_serializes_as_none_and_parses_legacy_values() {
+        let mut record = record();
+        record.harness = None;
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["harness"], "none");
+
+        for value in [
+            serde_json::Value::from("none"),
+            serde_json::Value::from(""),
+            serde_json::Value::from("shell"),
+        ] {
+            let mut raw = json.clone();
+            raw["harness"] = value;
+            let loaded: SessionRecord = serde_json::from_value(raw).unwrap();
+            assert_eq!(loaded.harness, None);
+        }
     }
 
     #[test]

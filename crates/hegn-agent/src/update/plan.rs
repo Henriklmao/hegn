@@ -157,9 +157,9 @@ impl UpdatePlan {
     }
 }
 
-fn harness_recipe(harness: Harness) -> Option<HarnessRecipe> {
+fn harness_recipe(harness: Option<Harness>) -> Option<HarnessRecipe> {
+    let harness = harness?;
     let manager = match harness {
-        Harness::Shell => return None,
         Harness::Opencode => HarnessManager::Npm {
             package: "@opencode/cli",
             legacy_package: Some("opencode-ai"),
@@ -247,7 +247,7 @@ mod tests {
         config
     }
 
-    fn vm(harness: Harness, profiles: &[&str]) -> VmConfig {
+    fn vm(harness: Option<Harness>, profiles: &[&str]) -> VmConfig {
         VmConfig {
             name: "demo".into(),
             harness,
@@ -257,14 +257,16 @@ mod tests {
     }
 
     #[test]
-    fn shell_has_no_harness_recipe_and_cli_harnesses_map_to_their_managers() {
+    fn no_harness_has_no_recipe_and_cli_harnesses_map_to_their_managers() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
 
-        let shell = UpdatePlan::for_vm(&config, &vm(Harness::Shell, &[])).unwrap();
-        assert!(shell.harness.is_none());
+        let none = UpdatePlan::for_vm(&config, &vm(None, &[])).unwrap();
+        assert!(none.harness.is_none());
+        let script = none.script();
+        assert!(script.contains("HARNESS_MANAGER=none"), "{script}");
 
-        let opencode = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let opencode = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &[])).unwrap();
         let harness = opencode.harness.expect("opencode recipe");
         assert_eq!(harness.command, "opencode");
         assert_eq!(
@@ -275,7 +277,7 @@ mod tests {
             }
         );
 
-        let claude = UpdatePlan::for_vm(&config, &vm(Harness::ClaudeCode, &[])).unwrap();
+        let claude = UpdatePlan::for_vm(&config, &vm(Some(Harness::ClaudeCode), &[])).unwrap();
         assert_eq!(
             claude.harness.unwrap().manager,
             HarnessManager::Npm {
@@ -283,7 +285,7 @@ mod tests {
                 legacy_package: None,
             }
         );
-        let codex = UpdatePlan::for_vm(&config, &vm(Harness::Codex, &[])).unwrap();
+        let codex = UpdatePlan::for_vm(&config, &vm(Some(Harness::Codex), &[])).unwrap();
         assert_eq!(
             codex.harness.unwrap().manager,
             HarnessManager::Npm {
@@ -291,7 +293,7 @@ mod tests {
                 legacy_package: None,
             }
         );
-        let pi = UpdatePlan::for_vm(&config, &vm(Harness::Pi, &[])).unwrap();
+        let pi = UpdatePlan::for_vm(&config, &vm(Some(Harness::Pi), &[])).unwrap();
         assert_eq!(
             pi.harness.unwrap().manager,
             HarnessManager::Npm {
@@ -299,7 +301,7 @@ mod tests {
                 legacy_package: None,
             }
         );
-        let gemini = UpdatePlan::for_vm(&config, &vm(Harness::GeminiCli, &[])).unwrap();
+        let gemini = UpdatePlan::for_vm(&config, &vm(Some(Harness::GeminiCli), &[])).unwrap();
         assert_eq!(
             gemini.harness.unwrap().manager,
             HarnessManager::Npm {
@@ -307,14 +309,14 @@ mod tests {
                 legacy_package: None,
             }
         );
-        let aider = UpdatePlan::for_vm(&config, &vm(Harness::Aider, &[])).unwrap();
+        let aider = UpdatePlan::for_vm(&config, &vm(Some(Harness::Aider), &[])).unwrap();
         assert_eq!(
             aider.harness.unwrap().manager,
             HarnessManager::Pip {
                 package: "aider-chat"
             }
         );
-        let prime = UpdatePlan::for_vm(&config, &vm(Harness::PrimeAgent, &[])).unwrap();
+        let prime = UpdatePlan::for_vm(&config, &vm(Some(Harness::PrimeAgent), &[])).unwrap();
         assert_eq!(prime.harness.unwrap().manager, HarnessManager::Manual);
     }
 
@@ -322,7 +324,7 @@ mod tests {
     fn rust_profile_adds_toolchain_commands_and_custom_profiles_keep_their_update() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let rust = UpdatePlan::for_vm(&config, &vm(Harness::Shell, &["rust"])).unwrap();
+        let rust = UpdatePlan::for_vm(&config, &vm(None, &["rust"])).unwrap();
         assert_eq!(rust.toolchains.len(), 1);
         assert_eq!(rust.toolchains[0].slug, "rust");
         assert_eq!(rust.toolchains[0].check, ToolchainCheck::Rustup);
@@ -340,7 +342,7 @@ mod tests {
             b"version = 1\nupdate = [\"echo custom-update\"]\n",
         )
         .unwrap();
-        let custom = UpdatePlan::for_vm(&config, &vm(Harness::Shell, &["custom"])).unwrap();
+        let custom = UpdatePlan::for_vm(&config, &vm(None, &["custom"])).unwrap();
         assert_eq!(custom.toolchains.len(), 1);
         assert_eq!(custom.toolchains[0].slug, "custom");
         assert_eq!(custom.toolchains[0].check, ToolchainCheck::None);
@@ -351,8 +353,8 @@ mod tests {
     fn plan_id_is_deterministic_and_changes_with_commands() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let first = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &["rust"])).unwrap();
-        let second = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &["rust"])).unwrap();
+        let first = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &["rust"])).unwrap();
+        let second = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &["rust"])).unwrap();
         assert_eq!(first.plan_id(), second.plan_id());
         assert_eq!(first.plan_hash(), first.plan_id());
         assert_eq!(first.plan_id().len(), 64);

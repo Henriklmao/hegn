@@ -139,7 +139,8 @@ impl App {
                             | Modal::Quit(_)
                             | Modal::Updates(_)
                     )
-                ) {
+                ) || matches!(self.modal, Some(Modal::ShellDotfile(_)))
+                {
                     self.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
                 } else {
                     Vec::new()
@@ -483,6 +484,9 @@ impl App {
                 self.scroll_dragging = false;
                 if matches!(self.modal, Some(Modal::Updates(_))) {
                     self.close_update_modal()
+                } else if matches!(self.modal, Some(Modal::ShellDotfile(_))) {
+                    // Closing the dotfile prompt means the default answer: skip.
+                    self.handle_action(ActionId::ShellDotfileSkip)
                 } else {
                     self.modal = None;
                     Vec::new()
@@ -608,6 +612,22 @@ impl App {
                     Vec::new()
                 }
             }
+            ActionId::ShellDotfileApply => match self.modal.take() {
+                Some(Modal::ShellDotfile(modal)) => self.apply_shell_dotfile(modal),
+                Some(other) => {
+                    self.modal = Some(other);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            },
+            ActionId::ShellDotfileSkip => match self.modal.take() {
+                Some(Modal::ShellDotfile(modal)) => self.skip_shell_dotfile(modal),
+                Some(other) => {
+                    self.modal = Some(other);
+                    Vec::new()
+                }
+                None => Vec::new(),
+            },
         }
     }
 

@@ -6,7 +6,6 @@ use std::path::PathBuf;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::form::FormOutcome;
-use hegn_config::Harness;
 
 use super::*;
 
@@ -211,6 +210,7 @@ impl App {
     pub(super) fn create_vm_form(&mut self) -> CreateVmForm {
         let mut form = CreateVmForm::new(
             self.config.harness,
+            self.config.shell,
             self.config.vcpus,
             self.config.memory_mib,
         );
@@ -1064,6 +1064,40 @@ impl App {
             Modal::Security(prompt) => self.handle_security_key(key, prompt),
             Modal::AddProject(form) => self.handle_add_project_key(key, form),
             Modal::CloneReport(modal) => self.handle_clone_report_key(key, modal),
+            Modal::ShellDotfile(modal) => match key.code {
+                KeyCode::Char('y') | KeyCode::Char('a') => {
+                    self.modal = Some(Modal::ShellDotfile(modal));
+                    self.handle_action(ActionId::ShellDotfileApply)
+                }
+                KeyCode::Char('n') | KeyCode::Char('s') | KeyCode::Esc => {
+                    self.modal = Some(Modal::ShellDotfile(modal));
+                    self.handle_action(ActionId::ShellDotfileSkip)
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    self.modal = Some(Modal::ShellDotfile(modal));
+                    self.scroll_modal(1);
+                    Vec::new()
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    self.modal = Some(Modal::ShellDotfile(modal));
+                    self.scroll_modal(-1);
+                    Vec::new()
+                }
+                KeyCode::PageDown => {
+                    self.modal = Some(Modal::ShellDotfile(modal));
+                    self.scroll_modal_page(1);
+                    Vec::new()
+                }
+                KeyCode::PageUp => {
+                    self.modal = Some(Modal::ShellDotfile(modal));
+                    self.scroll_modal_page(-1);
+                    Vec::new()
+                }
+                _ => {
+                    self.modal = Some(Modal::ShellDotfile(modal));
+                    Vec::new()
+                }
+            },
             Modal::Updates(mut state) => match key.code {
                 KeyCode::Up | KeyCode::Char('k') => {
                     state.move_cursor(-1);
@@ -1117,6 +1151,7 @@ impl App {
         vec![Effect::CreateVm {
             name,
             harness: form.harness,
+            shell: form.shell,
             vcpus: form.vcpus,
             memory_mib: form.memory_mib,
             profiles: form.selected_configs(),
@@ -1177,22 +1212,24 @@ impl App {
                 }
                 _ => {}
             },
-            CreateVmFocus::Harness => {
-                let harnesses = Harness::ALL;
-                let index = harnesses
-                    .iter()
-                    .position(|h| *h == form.harness)
-                    .unwrap_or(0);
-                match key.code {
-                    KeyCode::Left => {
-                        form.harness = harnesses[(index + harnesses.len() - 1) % harnesses.len()];
-                    }
-                    KeyCode::Right | KeyCode::Char(' ') => {
-                        form.harness = harnesses[(index + 1) % harnesses.len()];
-                    }
-                    _ => {}
+            CreateVmFocus::Harness => match key.code {
+                KeyCode::Left => {
+                    form.harness = cycle_optional_harness(form.harness, -1);
                 }
-            }
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    form.harness = cycle_optional_harness(form.harness, 1);
+                }
+                _ => {}
+            },
+            CreateVmFocus::Shell => match key.code {
+                KeyCode::Left => {
+                    form.shell = cycle_shell(form.shell, -1);
+                }
+                KeyCode::Right | KeyCode::Char(' ') => {
+                    form.shell = cycle_shell(form.shell, 1);
+                }
+                _ => {}
+            },
             CreateVmFocus::Vcpus => match key.code {
                 KeyCode::Left | KeyCode::Char('h') => {
                     form.vcpus = form.vcpus.saturating_sub(1).max(1)
@@ -1461,16 +1498,63 @@ mod tests {
         for c in "rust".chars() {
             app.handle_key(key(KeyCode::Char(c)));
         }
-        // Tab through package selection to the create button.
-        for _ in 0..5 {
+        // Tab through harness, shell, resources and package selection to the
+        // create button.
+        for _ in 0..6 {
             app.handle_key(key(KeyCode::Tab));
         }
         let effects = app.handle_key(key(KeyCode::Enter));
         assert!(matches!(
             effects.as_slice(),
-            [Effect::CreateVm { name, .. }] if name == "rust"
+            [Effect::CreateVm { name, shell, .. }]
+                if name == "rust" && *shell == hegn_config::Shell::Bash
         ));
         assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn create_vm_modal_cycles_optional_harness_and_shell() {
+        let (_dir, mut app) = test_app();
+        app.handle_key(key(KeyCode::Char('n')));
+        app.handle_key(key(KeyCode::Tab));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("expected create-VM modal");
+        };
+        assert_eq!(form.focus, CreateVmFocus::Harness);
+        assert_eq!(form.harness, None, "the dropdown starts at none");
+
+        app.handle_key(key(KeyCode::Right));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("expected create-VM modal");
+        };
+        assert_eq!(form.harness, Some(Harness::Opencode));
+        app.handle_key(key(KeyCode::Left));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("expected create-VM modal");
+        };
+        assert_eq!(form.harness, None, "left wraps back to none");
+        app.handle_key(key(KeyCode::Left));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("expected create-VM modal");
+        };
+        assert_eq!(form.harness, Some(Harness::GeminiCli));
+
+        app.handle_key(key(KeyCode::Tab));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("expected create-VM modal");
+        };
+        assert_eq!(form.focus, CreateVmFocus::Shell);
+        assert_eq!(form.shell, hegn_config::Shell::Bash);
+        app.handle_key(key(KeyCode::Char(' ')));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("expected create-VM modal");
+        };
+        assert_eq!(form.shell, hegn_config::Shell::Zsh);
+        app.handle_key(key(KeyCode::Left));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("expected create-VM modal");
+        };
+        assert_eq!(form.shell, hegn_config::Shell::Bash);
     }
 
     #[test]

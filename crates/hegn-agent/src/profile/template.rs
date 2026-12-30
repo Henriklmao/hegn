@@ -79,8 +79,14 @@ while IFS=$'\t' read -r kind bundle target mode; do
 done < "$PROFILE/manifest"
 if [ -f "$PROFILE/env.sh" ]; then
   if refuse_symlinked_parent /etc/profile.d/hegn-profile.sh; then
-    mkdir -p -- /etc/profile.d
-    install -m 0600 "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
+    install -d -m 0755 -- /etc/profile.d
+    install -m 0644 "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
+  fi
+fi
+if [ -f "$PROFILE/env.fish" ]; then
+  if refuse_symlinked_parent /etc/fish/conf.d/hegn-profile.fish; then
+    install -d -m 0755 -- /etc/fish/conf.d
+    install -m 0644 "$PROFILE/env.fish" /etc/fish/conf.d/hegn-profile.fish
   fi
 fi
 "#,
@@ -90,7 +96,6 @@ fi
 
 pub(super) fn default_skills(harness: Harness) -> Vec<ProfileSkill> {
     let pairs: &[(&str, &str)] = match harness {
-        Harness::Shell => &[],
         Harness::Opencode => &[
             ("~/.config/opencode/skills", "/root/.config/opencode/skills"),
             ("~/.agents/skills", "/root/.agents/skills"),
@@ -182,7 +187,6 @@ fn harness_home(harness: Harness) -> &'static str {
         Harness::Pi => "~/.pi/agent",
         Harness::PrimeAgent => "~/.prime/agent",
         Harness::Aider => "~/.aider.conf.yml",
-        Harness::Shell => "~",
     }
 }
 
@@ -228,7 +232,6 @@ fn file_examples(harness: Harness) -> String {
                 "/root/.gemini/oauth_creds.json",
             ),
         ],
-        Harness::Shell => &[],
     };
     let mut out = String::new();
     for (source, target) in examples {
@@ -247,9 +250,6 @@ mod tests {
     #[test]
     fn templates_are_valid_and_contain_no_missing_files() {
         for harness in Harness::ALL {
-            if harness == Harness::Shell {
-                continue;
-            }
             let raw = template(harness);
             let profile: Profile = toml::from_str(&raw).unwrap();
             profile.validate().unwrap();
@@ -284,5 +284,29 @@ mod tests {
             3,
             "file, directory and skill entries are all guarded: {script}"
         );
+        assert!(
+            script.contains(
+                "if [ -f \"$PROFILE/env.fish\" ]; then\n  if refuse_symlinked_parent /etc/fish/conf.d/hegn-profile.fish; then\n    install -d -m 0755 -- /etc/fish/conf.d\n    install -m 0644 \"$PROFILE/env.fish\" /etc/fish/conf.d/hegn-profile.fish"
+            ),
+            "the fish environment must be guarded and installed: {script}"
+        );
+        assert!(
+            script.contains("install -m 0644 \"$PROFILE/env.sh\" /etc/profile.d/hegn-profile.sh"),
+            "the sh environment must be readable by non-root login shells: {script}"
+        );
+        for snippet in ["hegn-profile.sh", "hegn-profile.fish"] {
+            assert!(
+                script.lines().any(|line| {
+                    line.trim_start().starts_with("install -m 0644 ") && line.contains(snippet)
+                }),
+                "the {snippet} environment snippet must be world-readable: {script}"
+            );
+            assert!(
+                !script.lines().any(|line| {
+                    line.trim_start().starts_with("install -m 0600 ") && line.contains(snippet)
+                }),
+                "the {snippet} environment snippet must not be installed as 0600: {script}"
+            );
+        }
     }
 }

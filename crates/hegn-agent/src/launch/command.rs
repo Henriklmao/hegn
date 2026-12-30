@@ -2,7 +2,9 @@
 //!
 //! Selectors are either the built-in `harness`/`shell` names or a validated
 //! command from the `[launch]` configuration. Command strings are trimmed but
-//! otherwise passed through unchanged; they run inside the VM.
+//! otherwise passed through unchanged; they run inside the VM. When the VM has
+//! no configured harness, the `harness` selector resolves to a maintenance
+//! shell with the attach status bar.
 
 use anyhow::{Context, Result};
 
@@ -27,7 +29,7 @@ impl LaunchSpec {
 /// Resolve a named command from config, the project override, or the default.
 pub fn resolve(
     config: &Config,
-    harness: Harness,
+    harness: Option<Harness>,
     selector: Option<&str>,
     integration: Option<Integration>,
 ) -> Result<LaunchSpec> {
@@ -42,15 +44,19 @@ pub fn resolve(
             integration: config.launch.integration,
             bar: true,
         },
-        HARNESS => LaunchSpec {
-            name: harness.label().to_string(),
-            command: if harness == Harness::Shell {
-                String::new()
-            } else {
-                harness.command().to_string()
+        HARNESS => match harness {
+            Some(harness) => LaunchSpec {
+                name: harness.label().to_string(),
+                command: harness.command().to_string(),
+                integration: config.launch.integration,
+                bar: false,
             },
-            integration: config.launch.integration,
-            bar: harness == Harness::Shell,
+            None => LaunchSpec {
+                name: SHELL.to_string(),
+                command: String::new(),
+                integration: config.launch.integration,
+                bar: true,
+            },
         },
         name => {
             let command = config
@@ -103,15 +109,25 @@ mod tests {
 
     #[test]
     fn harness_resolves_to_the_project_agent() {
-        let spec = resolve(&test_config(), Harness::Opencode, None, None).unwrap();
+        let spec = resolve(&test_config(), Some(Harness::Opencode), None, None).unwrap();
         assert_eq!(spec.command, "opencode");
+        assert_eq!(spec.name, "OpenCode");
         assert!(!spec.bar);
         assert_eq!(spec.integration, Integration::Auto);
     }
 
     #[test]
+    fn default_config_without_harness_resolves_to_a_maintenance_shell() {
+        let spec = resolve(&test_config(), None, None, None).unwrap();
+        assert_eq!(spec.name, "shell");
+        assert!(spec.is_shell());
+        assert!(spec.bar);
+        assert_eq!(spec.integration, Integration::Auto);
+    }
+
+    #[test]
     fn shell_resolves_to_an_empty_maintenance_command() {
-        let spec = resolve(&test_config(), Harness::Shell, None, None).unwrap();
+        let spec = resolve(&test_config(), None, Some("shell"), None).unwrap();
         assert!(spec.is_shell());
         assert!(spec.bar);
     }
@@ -125,7 +141,7 @@ mod tests {
             integration: Some(Integration::Tmux),
             bar: true,
         });
-        let spec = resolve(&config, Harness::Opencode, Some("review"), None).unwrap();
+        let spec = resolve(&config, Some(Harness::Opencode), Some("review"), None).unwrap();
         assert_eq!(spec.name, "review");
         assert_eq!(spec.command, "opencode --model test");
         assert_eq!(spec.integration, Integration::Tmux);
@@ -134,7 +150,13 @@ mod tests {
 
     #[test]
     fn unknown_commands_are_rejected() {
-        let err = resolve(&test_config(), Harness::Opencode, Some("missing"), None).unwrap_err();
+        let err = resolve(
+            &test_config(),
+            Some(Harness::Opencode),
+            Some("missing"),
+            None,
+        )
+        .unwrap_err();
         assert!(
             format!("{err:#}").contains("unknown launch command"),
             "{err:#}"
@@ -149,7 +171,7 @@ mod tests {
             command: "  opencode   --model test  ".into(),
             ..LaunchCommand::default()
         });
-        let spec = resolve(&config, Harness::Opencode, Some("review"), None).unwrap();
+        let spec = resolve(&config, Some(Harness::Opencode), Some("review"), None).unwrap();
         assert_eq!(spec.command, "opencode   --model test");
         assert!(!spec.is_shell());
         assert!(!spec.bar);
@@ -163,7 +185,7 @@ mod tests {
             command: "   ".into(),
             ..LaunchCommand::default()
         });
-        let spec = resolve(&config, Harness::Opencode, Some("blank"), None).unwrap();
+        let spec = resolve(&config, Some(Harness::Opencode), Some("blank"), None).unwrap();
         assert!(spec.is_shell());
         assert!(spec.bar);
     }

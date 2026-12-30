@@ -12,7 +12,13 @@ use super::*;
 
 impl App {
     /// Queue the configured command after the TUI started a VM.
-    pub fn queue_auto_launch(&mut self, vm: &str, harness: Harness, project: &Path, started: bool) {
+    pub fn queue_auto_launch(
+        &mut self,
+        vm: &str,
+        harness: Option<Harness>,
+        project: &Path,
+        started: bool,
+    ) {
         if !started {
             return;
         }
@@ -154,7 +160,7 @@ mod tests {
         app.config.launch.auto_start = true;
         app.queue_auto_launch(
             "demo",
-            Harness::Opencode,
+            Some(Harness::Opencode),
             Path::new("/missing/project"),
             true,
         );
@@ -178,7 +184,7 @@ mod tests {
         app.provision_ready();
         app.queue_auto_launch(
             "demo",
-            Harness::Opencode,
+            Some(Harness::Opencode),
             Path::new("/missing/project"),
             true,
         );
@@ -191,10 +197,10 @@ mod tests {
     }
 
     #[test]
-    fn shell_projects_keep_the_embedded_maintenance_terminal() {
+    fn no_harness_projects_keep_the_embedded_maintenance_terminal() {
         let (_dir, mut app) = test_app();
         app.config.launch.auto_start = true;
-        app.queue_auto_launch("demo", Harness::Shell, Path::new("/missing/project"), true);
+        app.queue_auto_launch("demo", None, Path::new("/missing/project"), true);
         assert!(app.pending_launch.is_none());
     }
 
@@ -213,7 +219,7 @@ mod tests {
         .unwrap();
         app.config.launch.auto_start = true;
 
-        app.queue_auto_launch("demo", Harness::Opencode, &project, true);
+        app.queue_auto_launch("demo", Some(Harness::Opencode), &project, true);
         assert!(app.pending_launch.is_none());
     }
 
@@ -223,7 +229,7 @@ mod tests {
         app.config.launch.auto_start = true;
         app.queue_auto_launch(
             "demo",
-            Harness::Opencode,
+            Some(Harness::Opencode),
             Path::new("/missing/project"),
             false,
         );
@@ -238,7 +244,7 @@ mod tests {
         app.config.launch.auto_start = true;
         app.config.launch.default = None;
 
-        app.queue_auto_launch("demo", Harness::Opencode, &project, true);
+        app.queue_auto_launch("demo", Some(Harness::Opencode), &project, true);
 
         assert!(app.pending_launch.is_none());
         assert!(app.toast.is_none());
@@ -259,7 +265,7 @@ mod tests {
         .unwrap();
         app.config.launch.auto_start = true;
 
-        app.queue_auto_launch("demo", Harness::Opencode, &project, true);
+        app.queue_auto_launch("demo", Some(Harness::Opencode), &project, true);
 
         assert!(app.pending_launch.is_none());
         assert!(
@@ -298,11 +304,32 @@ mod tests {
         };
         assert_eq!(vm, "rust");
         assert_eq!(launched, &project);
-        assert_eq!(spec.name, Harness::Shell.label());
+        assert_eq!(
+            spec.name,
+            hegn_config::launch::SHELL,
+            "a VM without a harness falls back to the maintenance shell"
+        );
+        assert!(spec.is_shell());
         assert!(
             app.pending_launch.is_none(),
             "a manual launch clears the queue"
         );
+    }
+
+    #[test]
+    fn request_launch_resolves_the_vms_configured_harness() {
+        let (_dir, mut app, _project) = assigned_app();
+        app.vms[0].harness = Some(Harness::Opencode);
+        app.config.launch.default = Some(hegn_config::launch::HARNESS.to_string());
+        app.pending_launch = None;
+
+        let effects = app.request_launch(None);
+
+        let [Effect::LaunchAgent { spec, .. }] = effects.as_slice() else {
+            panic!("expected one launch effect, got {effects:?}");
+        };
+        assert_eq!(spec.name, Harness::Opencode.label());
+        assert_eq!(spec.command, "opencode");
     }
 
     #[test]

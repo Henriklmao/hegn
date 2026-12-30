@@ -34,7 +34,11 @@ pub(crate) fn render_delete_vm(
                     "Delete VM '{}'?\n\nHarness: {}\nMembers: {}\n\n{}\n\
                      The VM is stopped first.",
                     modal.vm.name,
-                    modal.vm.harness.label(),
+                    modal
+                        .vm
+                        .harness
+                        .map(hegn_config::Harness::label)
+                        .unwrap_or("none"),
                     modal.members,
                     detach
                 ),
@@ -177,7 +181,8 @@ mod tests {
     fn summary(app: &App, name: &str, state: &str) -> VmSummary {
         VmSummary {
             name: name.into(),
-            harness: Harness::Opencode,
+            harness: Some(Harness::Opencode),
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 2,
             project: PathBuf::from("/projects/demo"),

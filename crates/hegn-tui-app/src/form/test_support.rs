@@ -20,6 +20,7 @@ pub(super) fn global_config(dir: &Path) -> Config {
     config.vms_dir = dir.join("vms");
     config.templates_dir = dir.join("templates");
     config.profiles_dir = dir.join("profiles");
+    config.shell_dir = dir.join("shell");
     config
 }
 

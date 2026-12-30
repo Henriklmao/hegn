@@ -166,7 +166,8 @@ pub(crate) fn project_command(command: ProjectCommands, config: Config, json: bo
                     name: &'a str,
                     path: &'a Path,
                     git: &'a project::GitSummary,
-                    harness: hegn_config::Harness,
+                    #[serde(serialize_with = "hegn_config::harness_serde::serialize")]
+                    harness: Option<Harness>,
                     packages: &'a [String],
                     kind: ProjectKind,
                     vm: Option<String>,
@@ -200,7 +201,10 @@ pub(crate) fn project_command(command: ProjectCommands, config: Config, json: bo
                 if let Some(err) = &info.git.error {
                     println!("  git note {err}");
                 }
-                println!("  harness  {}", harness.label());
+                println!(
+                    "  harness  {}",
+                    harness.map(Harness::label).unwrap_or("none")
+                );
                 if !packages.is_empty() {
                     println!("  packages {}", packages.join(", "));
                 }
@@ -511,7 +515,7 @@ fn register_project(
 fn select_vm_for_new_project(
     config: &Config,
     entry: &ProjectEntry,
-    harness: Harness,
+    harness: Option<Harness>,
     vm: Option<String>,
     solo: bool,
     command: &str,

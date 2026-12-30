@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::{Config, Harness, QuitAction, SecurityMode, VmUpdates};
+use crate::{Config, Harness, QuitAction, SecurityMode, Shell, VmUpdates};
 
 pub const VM_CONFIG_FILE: &str = "vm.toml";
 pub const CONFIG_VERSION: u32 = 2;
@@ -45,6 +45,20 @@ impl SshUser {
     pub fn default_for(hardening: bool) -> Self {
         if hardening { Self::Hegn } else { Self::Root }
     }
+
+    /// Home directory of this guest account.
+    pub fn home(self) -> &'static str {
+        match self {
+            Self::Root => "/root",
+            Self::Hegn => "/home/hegn",
+            Self::Ubuntu => "/home/ubuntu",
+        }
+    }
+
+    /// Guest account that auto-logs in on the serial console.
+    pub fn serial_autologin(hardening: bool) -> Self {
+        if hardening { Self::Hegn } else { Self::Root }
+    }
 }
 
 /// Description of one VM: harness, resources and runtime policy.
@@ -54,8 +68,12 @@ pub struct VmConfig {
     pub version: u32,
     /// VM name; also the directory name below `vms_dir`.
     pub name: String,
-    /// Shared tool profile installed into this VM.
-    pub harness: Harness,
+    /// Optional shared tool profile installed into this VM. `None` means no
+    /// coding agent is installed.
+    #[serde(default, with = "crate::harness_serde")]
+    pub harness: Option<Harness>,
+    /// Login shell configured for this VM.
+    pub shell: Shell,
     pub vcpus: u8,
     pub memory_mib: u32,
     /// Additional apt packages on top of the harness preset.
@@ -101,7 +119,8 @@ impl Default for VmConfig {
         Self {
             version: CONFIG_VERSION,
             name: String::new(),
-            harness: Harness::default(),
+            harness: None,
+            shell: Shell::Bash,
             vcpus: 2,
             memory_mib: 2048,
             extra_packages: Vec::new(),
@@ -141,12 +160,17 @@ impl VmConfig {
 
     /// Build a v2 VM config seeded from the global defaults.
     ///
+    /// `harness` is the already-resolved choice for this VM and is stored
+    /// verbatim; passing `None` means no harness even when the global config
+    /// selects one. The VM inherits the global `shell`.
+    ///
     /// The share tag is intentionally absent: v2 derives one tag per exported
     /// project from `share_tag_prefix` at boot time.
     pub fn from_config(config: &Config, name: &str, harness: Option<Harness>) -> Self {
         Self {
             name: name.to_string(),
-            harness: harness.unwrap_or(config.harness),
+            harness,
+            shell: config.shell,
             vcpus: config.vcpus,
             memory_mib: config.memory_mib,
             extra_packages: config.extra_packages.clone(),
@@ -326,11 +350,13 @@ mod tests {
         config.idle_timeout_secs = 1200;
         config.idle_cpu_percent = 12;
         config.quit_action = QuitAction::Suspend;
+        config.shell = Shell::Fish;
 
         let vm = VmConfig::from_config(&config, "rust", Some(Harness::Opencode));
         assert_eq!(vm.version, CONFIG_VERSION);
         assert_eq!(vm.name, "rust");
-        assert_eq!(vm.harness, Harness::Opencode);
+        assert_eq!(vm.harness, Some(Harness::Opencode));
+        assert_eq!(vm.shell, Shell::Fish);
         assert_eq!(vm.vcpus, 8);
         assert_eq!(vm.memory_mib, 16_384);
         assert_eq!(vm.extra_packages, vec!["rustup"]);
@@ -348,11 +374,69 @@ mod tests {
     }
 
     #[test]
-    fn from_config_uses_the_global_harness_when_none_is_given() {
+    fn from_config_stores_the_already_resolved_harness() {
         let mut config = Config::default();
-        config.harness = Harness::Codex;
+        config.harness = Some(Harness::Codex);
+
+        // `None` means no harness; it must not fall back to `config.harness`.
         let vm = VmConfig::from_config(&config, "rust", None);
-        assert_eq!(vm.harness, Harness::Codex);
+        assert_eq!(vm.harness, None);
+
+        // An explicit choice wins regardless of the global default.
+        let vm = VmConfig::from_config(&config, "rust", Some(Harness::Opencode));
+        assert_eq!(vm.harness, Some(Harness::Opencode));
+        assert_eq!(vm.shell, Shell::Bash);
+    }
+
+    #[test]
+    fn vm_config_harness_and_shell_deserialize_with_legacy_compatibility() {
+        let old: VmConfig = toml::from_str("version = 2\nname = \"rust\"\n").unwrap();
+        assert_eq!(old.harness, None);
+        assert_eq!(old.shell, Shell::Bash);
+        assert!(old.validate().is_ok());
+
+        for raw in [
+            "harness = \"shell\"\n",
+            "harness = \"none\"\n",
+            "harness = \"\"\n",
+        ] {
+            let parsed: VmConfig =
+                toml::from_str(&format!("version = 2\nname = \"rust\"\n{raw}")).unwrap();
+            assert_eq!(parsed.harness, None, "{raw:?}");
+            assert_eq!(parsed.shell, Shell::Bash);
+            assert!(parsed.validate().is_ok());
+        }
+
+        let parsed: VmConfig = toml::from_str(
+            "version = 2\nname = \"rust\"\nharness = \"opencode\"\nshell = \"zsh\"\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.harness, Some(Harness::Opencode));
+        assert_eq!(parsed.shell, Shell::Zsh);
+        assert!(parsed.validate().is_ok());
+
+        let err = toml::from_str::<VmConfig>("version = 2\nname = \"rust\"\nshell = \"tcsh\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant"), "{err}");
+    }
+
+    #[test]
+    fn vm_config_serializes_shell_and_harness() {
+        let mut vm = valid();
+        let raw = toml::to_string_pretty(&vm).unwrap();
+        assert!(raw.contains("shell = \"bash\""), "{raw}");
+        assert!(raw.contains("harness = \"none\""), "{raw}");
+
+        vm.harness = Some(Harness::Opencode);
+        vm.shell = Shell::Fish;
+        let raw = toml::to_string_pretty(&vm).unwrap();
+        assert!(raw.contains("shell = \"fish\""), "{raw}");
+        assert!(raw.contains("harness = \"opencode\""), "{raw}");
+        let parsed: VmConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.harness, Some(Harness::Opencode));
+        assert_eq!(parsed.shell, Shell::Fish);
+        assert!(parsed.validate().is_ok());
     }
 
     #[test]
@@ -531,6 +615,16 @@ mod tests {
             err.contains("unknown variant") || err.contains("admin"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn ssh_user_homes_and_serial_autologin() {
+        assert_eq!(SshUser::Root.home(), "/root");
+        assert_eq!(SshUser::Hegn.home(), "/home/hegn");
+        assert_eq!(SshUser::Ubuntu.home(), "/home/ubuntu");
+
+        assert_eq!(SshUser::serial_autologin(false), SshUser::Root);
+        assert_eq!(SshUser::serial_autologin(true), SshUser::Hegn);
     }
 
     #[test]

@@ -439,7 +439,7 @@ mod tests {
             .save(&hegn_config::vm::VmConfig::from_config(
                 &app.config,
                 "rust",
-                Some(Harness::Shell),
+                None,
             ))
             .unwrap();
         assign_fake_project(&mut app, &project, "rust");
@@ -562,8 +562,7 @@ mod tests {
             ("loose", hegn_config::SecurityMode::Off),
             ("strict", hegn_config::SecurityMode::Enforce),
         ] {
-            let mut config =
-                hegn_config::vm::VmConfig::from_config(&app.config, vm, Some(Harness::Shell));
+            let mut config = hegn_config::vm::VmConfig::from_config(&app.config, vm, None);
             config.security = mode;
             hegn_config::vm::VmStore::new(&app.config)
                 .save(&config)
@@ -610,7 +609,7 @@ mod tests {
             .save(&hegn_config::vm::VmConfig::from_config(
                 &app.config,
                 "rust",
-                Some(Harness::Shell),
+                None,
             ))
             .unwrap();
         assign_fake_project(&mut app, &project, "rust");

@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 
 use crate::profile::ProfileStore;
 use hegn_config::vm::VmConfig;
-use hegn_config::{Config, Harness, presets, safe_package_name};
+use hegn_config::{Config, Harness, Shell, presets, safe_package_name};
 
 /// Version of the fingerprint input and of the guest marker layout.
 ///
@@ -19,7 +19,20 @@ use hegn_config::{Config, Harness, presets, safe_package_name};
 /// stale package set or toolchain. Bump this constant whenever the hashed input
 /// or the meaning of a marker changes: the new digest then makes every existing
 /// VM re-run the provisioner exactly once.
-pub const PROVISION_STATE_VERSION: u32 = 3;
+pub const PROVISION_STATE_VERSION: u32 = 4;
+
+/// Base packages installed into every VM regardless of harness and shell.
+pub fn base_packages() -> &'static [&'static str] {
+    &[
+        "git",
+        "curl",
+        "ca-certificates",
+        "ripgrep",
+        "fd-find",
+        "less",
+        "jq",
+    ]
+}
 
 /// Domain separator, so a provisioning digest cannot collide with a hash from
 /// another part of hegn.
@@ -70,7 +83,8 @@ impl Stage {
 /// Everything the guest provisioner needs for one VM.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProvisionPlan {
-    pub harness: Harness,
+    pub harness: Option<Harness>,
+    pub shell: Shell,
     pub packages: Vec<String>,
     /// Commands of the harness installer.
     pub commands: Vec<String>,
@@ -79,45 +93,48 @@ pub struct ProvisionPlan {
     /// Effective config slugs (implicit dependencies included).
     pub profiles: Vec<String>,
     pub needs_node: bool,
+    /// Guest accounts whose login shell is set during provisioning.
+    pub login_users: Vec<String>,
 }
 
 impl ProvisionPlan {
-    /// Build a plan from a harness preset plus extra package selections.
+    /// Build a plan from an optional harness preset plus extra package
+    /// selections.
     ///
     /// The preset packages always win: selecting `git` for OpenCode cannot
     /// accidentally omit Node.js or the CLI itself.
-    pub fn new(harness: Harness, extra_packages: &[String]) -> Result<Self> {
+    pub fn new(harness: Option<Harness>, extra_packages: &[String]) -> Result<Self> {
         for package in extra_packages {
             if !safe_package_name(package) {
                 bail!("invalid package name: {package:?}");
             }
         }
-        let mut packages: Vec<String> = harness
-            .packages()
-            .iter()
-            .map(|package| package.to_string())
-            .collect();
-        for package in extra_packages {
-            if !packages.iter().any(|existing| existing == package) {
-                packages.push(package.clone());
-            }
-        }
+        let shell = Shell::Bash;
+        let mut packages = base_package_list(&shell);
+        push_unique(&mut packages, harness_packages(harness).into_iter());
+        push_unique(&mut packages, extra_packages.iter().cloned());
         Ok(Self {
             harness,
+            shell,
             packages,
             commands: harness
-                .install_commands()
-                .iter()
-                .map(|command| command.to_string())
-                .collect(),
+                .map(|harness| {
+                    harness
+                        .install_commands()
+                        .iter()
+                        .map(|command| command.to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
             toolchain_commands: Vec::new(),
             profiles: Vec::new(),
-            needs_node: harness.needs_node(),
+            needs_node: harness.is_some_and(Harness::needs_node),
+            login_users: vec!["root".to_string()],
         })
     }
 
-    /// Build a plan from a VM config: harness, toolchain configs, the harness
-    /// profile, and both explicit package lists.
+    /// Build a plan from a VM config: harness, shell, toolchain configs, the
+    /// harness profile, and both explicit package lists.
     pub fn for_vm(config: &Config, vm: &VmConfig) -> Result<Self> {
         for package in vm.extra_packages.iter().chain(config.extra_packages.iter()) {
             if !safe_package_name(package) {
@@ -125,14 +142,15 @@ impl ProvisionPlan {
             }
         }
         let resolved = ProfileStore::new(config).resolve(vm)?;
-        let mut packages: Vec<String> = harness_packages(vm.harness);
+        let mut packages = base_package_list(&vm.shell);
+        push_unique(&mut packages, harness_packages(vm.harness).into_iter());
         push_unique(&mut packages, resolved.profile.packages.iter().cloned());
         push_unique(&mut packages, vm.extra_packages.iter().cloned());
         push_unique(&mut packages, config.extra_packages.iter().cloned());
 
         let mut toolchain_commands = Vec::new();
         let mut profiles = Vec::new();
-        let mut needs_node = vm.harness.needs_node();
+        let mut needs_node = vm.harness.is_some_and(Harness::needs_node);
         for slug in resolved.configs() {
             if let Some(preset) = presets::find(&slug) {
                 if preset.packages.contains(&"nodejs") {
@@ -145,18 +163,37 @@ impl ProvisionPlan {
             profiles.push(slug);
         }
 
+        let mut login_users = Vec::new();
+        push_unique(
+            &mut login_users,
+            std::iter::once("root".to_string()).chain([
+                vm.effective_ssh_user(config.guest_credential_hardening)?
+                    .as_str()
+                    .to_string(),
+                hegn_config::vm::SshUser::serial_autologin(config.guest_credential_hardening)
+                    .as_str()
+                    .to_string(),
+            ]),
+        );
+
         Ok(Self {
             harness: vm.harness,
+            shell: vm.shell,
             packages,
             commands: vm
                 .harness
-                .install_commands()
-                .iter()
-                .map(|command| command.to_string())
-                .collect(),
+                .map(|harness| {
+                    harness
+                        .install_commands()
+                        .iter()
+                        .map(|command| command.to_string())
+                        .collect()
+                })
+                .unwrap_or_default(),
             toolchain_commands,
             profiles,
             needs_node,
+            login_users,
         })
     }
 
@@ -193,12 +230,19 @@ impl ProvisionPlan {
         packages.sort();
         let mut profiles = self.profiles.clone();
         profiles.sort();
+        let harness = self
+            .harness
+            .map(Harness::slug)
+            .unwrap_or("none")
+            .to_string();
+        let shell = self.shell.slug().to_string();
         fingerprint(&[
             ("packages", &packages),
             ("profiles", &profiles),
             ("toolchain-commands", &self.toolchain_commands),
             ("harness-commands", &self.commands),
-            ("harness", &[self.harness.slug().to_string()]),
+            ("harness", &[harness]),
+            ("shell", &[shell]),
             ("needs-node", &[self.needs_node.to_string()]),
         ])
     }
@@ -206,15 +250,17 @@ impl ProvisionPlan {
     /// Fingerprint of the toolchain stage alone, stored in
     /// [`Self::profile_marker`].
     ///
-    /// It deliberately excludes the apt package list: a package-only change
-    /// must not re-download the toolchains, while a changed profile slug or
-    /// toolchain command body must.
+    /// It deliberately excludes most of the apt package list: a package-only
+    /// change must not re-download the toolchains, while a changed profile
+    /// slug, toolchain command body or login shell must.
     pub fn profile_hash(&self) -> String {
         let mut profiles = self.profiles.clone();
         profiles.sort();
+        let shell = self.shell.slug().to_string();
         fingerprint(&[
             ("profiles", &profiles),
             ("toolchain-commands", &self.toolchain_commands),
+            ("shell", &[shell]),
         ])
     }
 }
@@ -244,12 +290,27 @@ fn fingerprint_with_version(version: u32, sections: &[(&str, &[String])]) -> Str
     hex::encode(&hasher.finalize()[..8])
 }
 
-fn harness_packages(harness: Harness) -> Vec<String> {
-    harness
-        .packages()
+fn base_package_list(shell: &Shell) -> Vec<String> {
+    let mut packages: Vec<String> = base_packages()
         .iter()
         .map(|package| package.to_string())
-        .collect()
+        .collect();
+    if let Some(package) = shell.package() {
+        push_unique(&mut packages, std::iter::once(package.to_string()));
+    }
+    packages
+}
+
+fn harness_packages(harness: Option<Harness>) -> Vec<String> {
+    harness
+        .map(|harness| {
+            harness
+                .packages()
+                .iter()
+                .map(|package| package.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn push_unique(packages: &mut Vec<String>, incoming: impl Iterator<Item = String>) {
@@ -296,7 +357,7 @@ mod tests {
 
     #[test]
     fn preset_packages_cannot_be_dropped_by_extra_selection() {
-        let plan = ProvisionPlan::new(Harness::Opencode, &["git".into()]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &["git".into()]).unwrap();
         assert!(plan.packages.iter().any(|package| package == "nodejs"));
         assert!(plan.needs_node);
         assert!(
@@ -312,16 +373,26 @@ mod tests {
     }
 
     #[test]
-    fn shell_preset_has_no_harness_command() {
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+    fn no_harness_plan_keeps_base_packages_and_has_no_harness_command() {
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
+        assert_eq!(plan.harness, None);
+        assert_eq!(plan.shell, Shell::Bash);
+        assert_eq!(plan.login_users, vec!["root".to_string()]);
         assert!(plan.commands.is_empty());
         assert!(!plan.needs_node);
+        for package in base_packages() {
+            assert!(
+                plan.packages.iter().any(|p| p == package),
+                "base package {package} must be present"
+            );
+        }
         assert!(!plan.script().contains("npm install"));
+        assert!(!plan.script().contains("progress harness"));
     }
 
     #[test]
     fn extra_packages_are_union_deduped() {
-        let plan = ProvisionPlan::new(Harness::Aider, &["git".into(), "jq".into()]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Aider), &["git".into(), "jq".into()]).unwrap();
         assert_eq!(
             plan.packages
                 .iter()
@@ -342,7 +413,7 @@ mod tests {
     fn rejects_shell_metacharacters_in_package_names() {
         for bad in ["git;reboot", "$(id)", "git\napt", "-oops", "a b"] {
             assert!(
-                ProvisionPlan::new(Harness::Shell, &[bad.to_string()]).is_err(),
+                ProvisionPlan::new(None, &[bad.to_string()]).is_err(),
                 "{bad:?} must be rejected"
             );
         }
@@ -350,8 +421,8 @@ mod tests {
 
     #[test]
     fn package_changes_update_the_provisioned_package_set() {
-        let base = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
-        let extra = ProvisionPlan::new(Harness::Opencode, &["tmux".into()]).unwrap();
+        let base = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
+        let extra = ProvisionPlan::new(Some(Harness::Opencode), &["tmux".into()]).unwrap();
         assert_ne!(base.package_hash(), extra.package_hash());
         let script = extra.script();
         assert!(script.contains(&extra.package_hash()), "{script}");
@@ -363,14 +434,13 @@ mod tests {
 
     #[test]
     fn package_hash_is_deterministic_and_order_insensitive() {
-        let a = ProvisionPlan::new(Harness::Shell, &["tmux".into(), "htop".into()]).unwrap();
-        let b = ProvisionPlan::new(Harness::Shell, &["tmux".into(), "htop".into()]).unwrap();
+        let a = ProvisionPlan::new(None, &["tmux".into(), "htop".into()]).unwrap();
+        let b = ProvisionPlan::new(None, &["tmux".into(), "htop".into()]).unwrap();
         assert_eq!(a.package_hash(), b.package_hash());
         assert_eq!(a.package_hash().len(), 16);
         assert!(a.package_hash().chars().all(|ch| ch.is_ascii_hexdigit()));
 
-        let reordered =
-            ProvisionPlan::new(Harness::Shell, &["htop".into(), "tmux".into()]).unwrap();
+        let reordered = ProvisionPlan::new(None, &["htop".into(), "tmux".into()]).unwrap();
         assert_eq!(
             a.package_hash(),
             reordered.package_hash(),
@@ -380,9 +450,9 @@ mod tests {
 
     #[test]
     fn profile_slugs_are_hashed_independent_of_their_order() {
-        let mut a = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let mut a = ProvisionPlan::new(None, &[]).unwrap();
         a.profiles = vec!["rust".into(), "python".into()];
-        let mut b = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let mut b = ProvisionPlan::new(None, &[]).unwrap();
         b.profiles = vec!["python".into(), "rust".into()];
         assert_eq!(a.package_hash(), b.package_hash());
         assert_eq!(a.profile_hash(), b.profile_hash());
@@ -390,7 +460,7 @@ mod tests {
 
     #[test]
     fn toolchain_command_bodies_change_both_fingerprints() {
-        let mut plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let mut plan = ProvisionPlan::new(None, &[]).unwrap();
         plan.profiles = vec!["rust".into()];
         plan.toolchain_commands = vec!["echo old-toolchain".into()];
         let package_hash = plan.package_hash();
@@ -404,18 +474,23 @@ mod tests {
     }
 
     #[test]
-    fn harness_command_bodies_change_the_provision_fingerprint() {
-        let mut plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+    fn harness_command_bodies_and_slugs_change_the_provision_fingerprint() {
+        let mut plan = ProvisionPlan::new(None, &[]).unwrap();
         plan.commands = vec!["npm install -g @opencode/cli@1.0.0".into()];
         let before = plan.package_hash();
         plan.commands = vec!["npm install -g @opencode/cli@2.0.0".into()];
         assert_ne!(before, plan.package_hash());
+
+        let none = ProvisionPlan::new(None, &[]).unwrap();
+        let mut opencode = ProvisionPlan::new(None, &[]).unwrap();
+        opencode.harness = Some(Harness::Opencode);
+        assert_ne!(none.package_hash(), opencode.package_hash());
     }
 
     #[test]
     fn package_only_changes_keep_the_profile_hash() {
-        let base = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
-        let extra = ProvisionPlan::new(Harness::Opencode, &["tmux".into()]).unwrap();
+        let base = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
+        let extra = ProvisionPlan::new(Some(Harness::Opencode), &["tmux".into()]).unwrap();
         assert_ne!(base.package_hash(), extra.package_hash());
         assert_eq!(
             base.profile_hash(),
@@ -444,13 +519,13 @@ mod tests {
     #[test]
     fn package_names_are_length_bounded_and_may_not_lead_with_a_dash() {
         let longest = "a".repeat(64);
-        assert!(ProvisionPlan::new(Harness::Shell, &[longest]).is_ok());
-        assert!(ProvisionPlan::new(Harness::Shell, &["a".repeat(65)]).is_err());
-        assert!(ProvisionPlan::new(Harness::Shell, &["-oops".into()]).is_err());
+        assert!(ProvisionPlan::new(None, &[longest]).is_ok());
+        assert!(ProvisionPlan::new(None, &["a".repeat(65)]).is_err());
+        assert!(ProvisionPlan::new(None, &["-oops".into()]).is_err());
 
         for good in ["git", "python3-dev", "libssl3.0", "g++", "foo_bar"] {
             assert!(
-                ProvisionPlan::new(Harness::Shell, &[good.into()]).is_ok(),
+                ProvisionPlan::new(None, &[good.into()]).is_ok(),
                 "{good:?} must be accepted"
             );
         }
@@ -458,7 +533,7 @@ mod tests {
 
     #[test]
     fn stage_estimates_follow_the_plan() {
-        let shell = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let shell = ProvisionPlan::new(None, &[]).unwrap();
         let shell_stages: Vec<_> = stage_estimate(&shell)
             .into_iter()
             .map(|(stage, _)| stage)
@@ -474,7 +549,7 @@ mod tests {
             ]
         );
 
-        let opencode = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let opencode = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let opencode_stages: Vec<_> = stage_estimate(&opencode)
             .into_iter()
             .map(|(stage, _)| stage)
@@ -504,9 +579,115 @@ mod tests {
     fn vm(profiles: &[&str]) -> VmConfig {
         VmConfig {
             name: "demo".into(),
+            harness: None,
             profiles: profiles.iter().map(|slug| slug.to_string()).collect(),
             ..VmConfig::default()
         }
+    }
+
+    #[test]
+    fn shell_packages_are_added_only_for_zsh_and_fish() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+
+        let bash = ProvisionPlan::for_vm(&config, &vm(&[])).unwrap();
+        assert!(
+            !bash.packages.iter().any(|p| p == "zsh" || p == "fish"),
+            "{:?}",
+            bash.packages
+        );
+
+        let mut zsh_vm = vm(&[]);
+        zsh_vm.shell = Shell::Zsh;
+        let zsh = ProvisionPlan::for_vm(&config, &zsh_vm).unwrap();
+        assert!(zsh.packages.iter().any(|p| p == "zsh"));
+        assert!(!zsh.packages.iter().any(|p| p == "fish"));
+        assert_eq!(zsh.shell, Shell::Zsh);
+
+        let mut fish_vm = vm(&[]);
+        fish_vm.shell = Shell::Fish;
+        let fish = ProvisionPlan::for_vm(&config, &fish_vm).unwrap();
+        assert!(fish.packages.iter().any(|p| p == "fish"));
+        assert!(!fish.packages.iter().any(|p| p == "zsh"));
+        assert_eq!(fish.shell, Shell::Fish);
+
+        for package in base_packages() {
+            assert!(
+                bash.packages.iter().any(|p| p == package)
+                    && zsh.packages.iter().any(|p| p == package)
+                    && fish.packages.iter().any(|p| p == package),
+                "base package {package} must be present for every shell"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_changes_both_provision_fingerprints() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut zsh_vm = vm(&[]);
+        zsh_vm.shell = Shell::Zsh;
+        let mut fish_vm = vm(&[]);
+        fish_vm.shell = Shell::Fish;
+
+        let bash = ProvisionPlan::for_vm(&config, &vm(&[])).unwrap();
+        let zsh = ProvisionPlan::for_vm(&config, &zsh_vm).unwrap();
+        let fish = ProvisionPlan::for_vm(&config, &fish_vm).unwrap();
+        assert_ne!(bash.package_hash(), zsh.package_hash());
+        assert_ne!(bash.package_hash(), fish.package_hash());
+        assert_ne!(zsh.package_hash(), fish.package_hash());
+        assert_ne!(bash.profile_hash(), zsh.profile_hash());
+        assert_ne!(bash.profile_hash(), fish.profile_hash());
+        assert_ne!(zsh.profile_hash(), fish.profile_hash());
+    }
+
+    #[test]
+    fn login_users_cover_root_ssh_user_and_serial_autologin() {
+        use hegn_config::vm::SshUser;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+
+        // Default without hardening: root is SSH user and serial autologin.
+        let plan = ProvisionPlan::for_vm(&config, &vm(&[])).unwrap();
+        assert_eq!(plan.login_users, vec!["root".to_string()]);
+
+        // Hardening: serial autologin and effective SSH user are both hegn.
+        config.guest_credential_hardening = true;
+        let plan = ProvisionPlan::for_vm(&config, &vm(&[])).unwrap();
+        assert_eq!(
+            plan.login_users,
+            vec!["root".to_string(), "hegn".to_string()]
+        );
+
+        // Explicit ubuntu SSH user: root, ubuntu, and root serial autologin.
+        config.guest_credential_hardening = false;
+        let mut ubuntu_vm = vm(&[]);
+        ubuntu_vm.ssh_user = Some(SshUser::Ubuntu);
+        let plan = ProvisionPlan::for_vm(&config, &ubuntu_vm).unwrap();
+        assert_eq!(
+            plan.login_users,
+            vec!["root".to_string(), "ubuntu".to_string()]
+        );
+
+        // Explicit hegn without hardening: root, hegn, root.
+        let mut hegn_vm = vm(&[]);
+        hegn_vm.ssh_user = Some(SshUser::Hegn);
+        let plan = ProvisionPlan::for_vm(&config, &hegn_vm).unwrap();
+        assert_eq!(
+            plan.login_users,
+            vec!["root".to_string(), "hegn".to_string()]
+        );
+
+        // Explicit ubuntu with hardening: root, ubuntu, hegn.
+        config.guest_credential_hardening = true;
+        let mut ubuntu_vm = vm(&[]);
+        ubuntu_vm.ssh_user = Some(SshUser::Ubuntu);
+        let plan = ProvisionPlan::for_vm(&config, &ubuntu_vm).unwrap();
+        assert_eq!(
+            plan.login_users,
+            vec!["root".to_string(), "ubuntu".to_string(), "hegn".to_string()]
+        );
     }
 
     #[test]

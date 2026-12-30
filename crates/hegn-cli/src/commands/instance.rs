@@ -11,6 +11,7 @@ use anyhow::{Context, Result, bail};
 
 use hegn_agent::launch::{self, Integration, LaunchAction};
 use hegn_agent::provision::ProvisionPlan;
+use hegn_agent::shell_dotfiles::upload_and_mark;
 use hegn_config::Config;
 use hegn_config::vm::VmConfig;
 use hegn_project as project;
@@ -18,6 +19,9 @@ use hegn_vm::manager::{SuspendedRecord, suspended};
 use hegn_vm::registry::VmRegistry;
 
 use super::config::run_editor;
+use super::shell::{
+    handle_pending_dotfile, handle_pending_dotfile_best_effort, handle_pending_dotfile_with_target,
+};
 use super::update::attach_update_hint;
 use super::vm::{
     SERIAL_CONSOLE_CWD, SSH_READY_TIMEOUT, TransportChoice, guest_cwd_command, guest_path_for,
@@ -149,9 +153,10 @@ pub(crate) fn open(
     println!("Guest path: {guest_path}");
     match transport {
         TransportChoice::Serial => {
+            handle_pending_dotfile_best_effort(&config, &vm, &manager, json);
             let typed = command
                 .as_deref()
-                .map(|command| guest_cwd_command(&guest_path, Some(command)));
+                .map(|command| guest_cwd_command(vm.shell, &guest_path, Some(command)));
             let console = manager.attach_console()?;
             hegn_vm::console::run_interactive_with_command(console, !no_bar, typed.as_deref())?;
             Ok(0)
@@ -160,7 +165,8 @@ pub(crate) fn open(
             let session = running_session(&manager, &vm)?;
             let target = ssh_target(&config, &vm, &session)?;
             ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
-            let remote = ssh_session_command(Some(&guest_path), command.as_deref());
+            handle_pending_dotfile_with_target(&config, &vm, &target, json);
+            let remote = ssh_session_command(vm.shell, Some(&guest_path), command.as_deref());
             let target = with_herdr_agent_from_command(target, command.as_deref());
             run_ssh_session(&target, remote.as_deref(), config.launch.herdr_agent_bridge)
         }
@@ -250,10 +256,11 @@ pub(crate) fn attach(
     }
     match transport {
         TransportChoice::Serial => {
+            handle_pending_dotfile_best_effort(&config, &vm, &manager, json);
             // The guest login snippet enters the primary member, which is a
             // project view. A serial console is the boot and recovery channel
             // instead, so it lands at the filesystem root.
-            let typed = guest_cwd_command(SERIAL_CONSOLE_CWD, None);
+            let typed = guest_cwd_command(vm.shell, SERIAL_CONSOLE_CWD, None);
             let console = manager.attach_console()?;
             hegn_vm::console::run_interactive_with_command(console, !no_bar, Some(&typed))?;
             Ok(0)
@@ -264,7 +271,8 @@ pub(crate) fn attach(
             if guest_path.is_none() {
                 eprintln!("{}", no_primary_member_warning(&vm.name));
             }
-            let remote = ssh_session_command(guest_path.as_deref(), command.as_deref());
+            handle_pending_dotfile_with_target(&config, &vm, &target, json);
+            let remote = ssh_session_command(vm.shell, guest_path.as_deref(), command.as_deref());
             let target = with_herdr_agent_from_command(target, command.as_deref());
             run_ssh_session(&target, remote.as_deref(), config.launch.herdr_agent_bridge)
         }
@@ -311,6 +319,14 @@ pub(crate) fn launch_command(
     if let Some(warning) = manager.membership_warning() {
         eprintln!("warning: {warning}");
     }
+    handle_pending_dotfile(&config, &vm, json, || {
+        let session = running_session(&manager, &vm)?;
+        let target = ssh_target(&config, &vm, &session)?;
+        if started_now && !transport.is_serial() {
+            ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
+        }
+        upload_and_mark(&config, &vm, &target)
+    });
 
     let guest_path = match &entry {
         Some(entry) => Some(guest_path_for(&config, &vm, &entry.name)?),
@@ -338,10 +354,11 @@ pub(crate) fn launch_command(
     // its own `cd`; the SSH path starts an interactive shell instead of typing
     // a bare `cd` into a remote non-interactive shell.
     let original_command = (!spec.is_shell()).then(|| spec.command.clone());
-    let ssh_command = ssh_session_command(guest_path.as_deref(), original_command.as_deref());
+    let ssh_command =
+        ssh_session_command(vm.shell, guest_path.as_deref(), original_command.as_deref());
     if let Some(guest_path) = &guest_path {
         let original = (!spec.is_shell()).then_some(spec.command.as_str());
-        spec.command = guest_cwd_command(guest_path, original);
+        spec.command = guest_cwd_command(vm.shell, guest_path, original);
     }
     let hegn =
         hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
@@ -721,10 +738,15 @@ mod tests {
 
     #[test]
     fn serial_attach_lands_at_the_filesystem_root() {
+        use hegn_config::Shell;
+
         assert_eq!(SERIAL_CONSOLE_CWD, "/");
-        let typed = guest_cwd_command(SERIAL_CONSOLE_CWD, None);
+        let typed = guest_cwd_command(Shell::Bash, SERIAL_CONSOLE_CWD, None);
         assert!(typed.starts_with("cd / "), "{typed}");
         assert!(!typed.contains("&&"), "{typed}");
+        let fish = guest_cwd_command(Shell::Fish, SERIAL_CONSOLE_CWD, None);
+        assert!(fish.starts_with("cd / "), "{fish}");
+        assert!(fish.contains("; or printf"), "{fish}");
     }
 
     #[test]

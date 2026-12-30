@@ -68,6 +68,7 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
     let harness = summary
         .map(|summary| summary.harness)
         .unwrap_or(app.config.harness);
+    let harness_label = harness.map(hegn_config::Harness::label).unwrap_or("none");
     let state = summary
         .map(|summary| summary.state.as_str())
         .unwrap_or("stopped");
@@ -88,7 +89,7 @@ pub(crate) fn render_vm_tools(frame: &mut Frame, app: &App, area: Rect, number: 
         Line::from(vec![
             Span::styled(" harness  ", Style::default().fg(MUTED)),
             Span::styled(
-                harness.label().to_string(),
+                harness_label.to_string(),
                 Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
             ),
         ]),
@@ -190,7 +191,8 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         app.vms = vec![VmSummary {
             name: name.into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 1,
             project: path.clone(),

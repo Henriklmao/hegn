@@ -271,7 +271,7 @@ mod tests {
             .save(&hegn_config::vm::VmConfig::from_config(
                 &app.config,
                 "rust",
-                Some(hegn_config::Harness::Shell),
+                None,
             ))
             .unwrap();
         let vanished = app.config.projects_root.join("gone");

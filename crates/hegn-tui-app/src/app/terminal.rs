@@ -110,6 +110,11 @@ impl App {
         {
             return effects;
         }
+        if let Some(effects) =
+            self.shell_dotfile_gate_attach(&vm, project.clone(), PendingAttachKind::Ssh)
+        {
+            return effects;
+        }
         self.request_ssh_attach_inner(vm, project)
     }
 
@@ -279,6 +284,10 @@ impl App {
         if let Some(effects) = self.update_gate_attach(name, None, PendingAttachKind::Attach) {
             return effects;
         }
+        if let Some(effects) = self.shell_dotfile_gate_attach(name, None, PendingAttachKind::Attach)
+        {
+            return effects;
+        }
         self.attach_vm_inner(name)
     }
 
@@ -308,12 +317,24 @@ impl App {
 
     /// Resume the attach held back by the update gate.
     ///
-    /// Calls the same inner paths as normal attach, never the gated wrappers,
-    /// so a resumed attach cannot open the update modal a second time.
+    /// The shell dotfile gate runs next for the same attach so both
+    /// confirmations compose in order. Only when no gate triggers does the
+    /// attach resume through the inner paths, never the gated wrappers, so a
+    /// resumed attach cannot open either modal a second time.
     pub fn finish_pending_update_attach(&mut self) -> Vec<Effect> {
         let Some(pending) = self.pending_update_attach.take() else {
             return Vec::new();
         };
+        if let Some(effects) =
+            self.shell_dotfile_gate_attach(&pending.vm, pending.project.clone(), pending.kind)
+        {
+            return effects;
+        }
+        self.resume_pending_attach(pending)
+    }
+
+    /// Resume one held attach through the inner paths only.
+    pub(super) fn resume_pending_attach(&mut self, pending: PendingUpdateAttach) -> Vec<Effect> {
         match pending.kind {
             PendingAttachKind::Attach => self.attach_vm_inner(&pending.vm),
             PendingAttachKind::Start => match pending.project {
@@ -425,6 +446,13 @@ impl App {
         if let Some(effects) =
             self.update_gate_attach(&vm, Some(project.path.clone()), PendingAttachKind::Start)
         {
+            return effects;
+        }
+        if let Some(effects) = self.shell_dotfile_gate_attach(
+            &vm,
+            Some(project.path.clone()),
+            PendingAttachKind::Start,
+        ) {
             return effects;
         }
 
@@ -743,7 +771,7 @@ mod tests {
         // Persist the VM and its registry membership so the registry refresh
         // in `enter_project` keeps the selection instead of emptying the list.
         hegn_vm::registry::VmRegistry::new(app.config.clone())
-            .ensure_for_project(&demo, Harness::Shell)
+            .ensure_for_project(&demo, None)
             .unwrap();
         let vm = fake_vm(&app, "demo", demo.clone());
         install_vms(&mut app, vec![vm]);

@@ -179,7 +179,6 @@ mod tests {
     use crate::{Cli, Commands};
     use chrono::Utc;
     use clap::Parser;
-    use hegn_config::Harness;
     use hegn_config::vm::VmConfig;
     use hegn_project::{ProjectEntry, ProjectKind, ProjectRegistry};
     use std::path::Path;
@@ -229,7 +228,7 @@ mod tests {
     #[test]
     fn vm_filter_matches_logs_for_the_vms_members_only() {
         let (dir, config) = config();
-        let vm = VmConfig::from_config(&config, "rust", Some(Harness::Shell));
+        let vm = VmConfig::from_config(&config, "rust", None);
         hegn_config::vm::VmStore::new(&config).save(&vm).unwrap();
         let parser = dir.path().join("projects/parser");
         let other = dir.path().join("projects/other");

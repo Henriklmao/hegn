@@ -421,17 +421,13 @@ mod tests {
             .save(&hegn_config::vm::VmConfig::from_config(
                 &app.config,
                 name,
-                Some(hegn_config::Harness::Shell),
+                None,
             ))
             .unwrap();
     }
 
     fn save_vm_with_security(app: &App, name: &str, mode: SecurityMode) {
-        let mut vm = hegn_config::vm::VmConfig::from_config(
-            &app.config,
-            name,
-            Some(hegn_config::Harness::Shell),
-        );
+        let mut vm = hegn_config::vm::VmConfig::from_config(&app.config, name, None);
         vm.security = mode;
         hegn_config::vm::VmStore::new(&app.config)
             .save(&vm)

@@ -172,7 +172,8 @@ mod tests {
         }];
         app.vms = vec![VmSummary {
             name: "main".into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
+            shell: hegn_config::Shell::Bash,
             primary: Some("disp".into()),
             members: 1,
             project: canonical.clone(),

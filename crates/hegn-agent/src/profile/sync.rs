@@ -13,8 +13,8 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use hegn_config::Config;
 use hegn_config::vm::VmConfig;
+use hegn_config::{Config, Harness};
 
 use super::PROFILE_VERSION;
 use super::fs::{
@@ -127,8 +127,8 @@ pub fn sync_skills_back(config: &Config, vm: &VmConfig, dry_run: bool) -> Result
             "VM '{}' has a profile copy for harness '{}' but is configured for '{}'; \
              start it once to rebuild the profile",
             vm.name,
-            state.harness.label(),
-            vm.harness.label()
+            state.harness.map(Harness::label).unwrap_or("none"),
+            vm.harness.map(Harness::label).unwrap_or("none")
         );
     }
     let mut report = SyncBackReport {
@@ -529,12 +529,13 @@ fn materialize(config: &Config, vm: &VmConfig, refresh: Refresh) -> Result<Profi
 
     plan.warnings.append(&mut layout.save(&state, &profile)?);
     let env = layout.env_contents(&profile);
+    let env_fish = layout.env_fish_contents(&profile);
     let manifest = layout.manifest_contents(&state)?;
     // The profile share is always attached so the guest update helper can
     // expose its control channel even for an otherwise empty profile.
     plan.share = Some(ProfileShare {
         bundle_dir: layout.bundle_dir.clone(),
-        manifest_id: profile.manifest_id(&configs, &manifest, &env),
+        manifest_id: profile.manifest_id(&configs, &manifest, &format!("{env}\0{env_fish}")),
     });
     Ok(plan)
 }
@@ -676,7 +677,7 @@ mod tests {
         config
     }
 
-    fn vm(_config: &Config, harness: Harness) -> VmConfig {
+    fn vm(_config: &Config, harness: Option<Harness>) -> VmConfig {
         let vm = VmConfig {
             name: "demo".into(),
             harness,
@@ -699,7 +700,7 @@ mod tests {
     fn prepare_copies_files_skills_and_environment() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         store.write_templates().unwrap();
         let profile = format!(
@@ -733,6 +734,11 @@ OPENAI_API_KEY = "sk-test"
         assert!(manifest.contains("/root/.config/opencode/skills"));
         let env = fs::read_to_string(share.bundle_dir.join("env.sh")).unwrap();
         assert!(env.contains("OPENAI_API_KEY='sk-test'"));
+        let env_fish = fs::read_to_string(share.bundle_dir.join("env.fish")).unwrap();
+        assert!(
+            env_fish.contains("set -gx OPENAI_API_KEY 'sk-test'"),
+            "{env_fish}"
+        );
         let skills = first_skill_dir(&share);
         assert!(skills.join("demo/SKILL.md").is_file());
 
@@ -748,7 +754,7 @@ OPENAI_API_KEY = "sk-test"
     fn skill_sync_and_sync_back_round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         store.write_templates().unwrap();
         let host_skills = dir.path().join("host-skills");
@@ -791,7 +797,7 @@ OPENAI_API_KEY = "sk-test"
     fn symlinks_are_never_copied_into_the_guest() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let host_skills = dir.path().join("host-skills");
         fs::create_dir_all(&host_skills).unwrap();
@@ -810,7 +816,7 @@ OPENAI_API_KEY = "sk-test"
     fn sync_back_skips_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let host_skills = dir.path().join("host-skills");
         fs::create_dir_all(&host_skills).unwrap();
@@ -833,7 +839,7 @@ OPENAI_API_KEY = "sk-test"
     fn planted_bundle_symlinks_cannot_redirect_host_writes() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let host_skills = dir.path().join("host-skills");
         fs::create_dir_all(host_skills.join("demo")).unwrap();
@@ -873,7 +879,7 @@ OPENAI_API_KEY = "sk-test"
     fn missing_sources_are_warnings_not_errors() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let profile = "version = 1\n[[files]]\nsource = \"/definitely/missing\"\ntarget = \"/root/.config/opencode/x\"\n";
         fs::write(store.path(Harness::Opencode), profile).unwrap();
@@ -893,7 +899,7 @@ OPENAI_API_KEY = "sk-test"
 
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Shell);
+        let mut vm = vm(&config, None);
         let plan = prepare_for_start(&config, &vm).unwrap();
         let share = plan.share.expect("empty profiles still get a share");
         let control = share.bundle_dir.join("control");
@@ -906,14 +912,16 @@ OPENAI_API_KEY = "sk-test"
         let source = dir.path().join("opencode.json");
         fs::write(&source, b"{}").unwrap();
         let store = ProfileStore::new(&config);
+        fs::create_dir_all(store.configs_dir()).unwrap();
         fs::write(
-            store.path(Harness::Shell),
+            store.config_path("custom"),
             format!(
                 "version = 1\n[[files]]\nsource = {source:?}\ntarget = \"/root/.config/x\"\n",
                 source = source.to_string_lossy()
             ),
         )
         .unwrap();
+        vm.profiles = vec!["custom".into()];
         let plan = prepare_for_start(&config, &vm).unwrap();
         let share = plan.share.expect("share after files");
         assert!(
@@ -928,7 +936,7 @@ OPENAI_API_KEY = "sk-test"
     fn a_guest_planted_control_symlink_is_replaced_by_a_real_directory() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Shell);
+        let vm = vm(&config, None);
         let plan = prepare_for_start(&config, &vm).unwrap();
         let share = plan.share.unwrap();
         let control = share.bundle_dir.join("control");
@@ -966,7 +974,7 @@ OPENAI_API_KEY = "sk-test"
     fn copying_skips_symlinks_and_special_files() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let host_skills = dir.path().join("host-skills");
         fs::create_dir_all(host_skills.join("demo")).unwrap();
@@ -998,7 +1006,7 @@ OPENAI_API_KEY = "sk-test"
     fn sync_back_skips_special_files() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let host_skills = dir.path().join("host-skills");
         fs::create_dir_all(host_skills.join("demo")).unwrap();
@@ -1023,7 +1031,7 @@ OPENAI_API_KEY = "sk-test"
     fn sync_back_dry_run_reports_changes_without_writing() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let host_skills = dir.path().join("host-skills");
         fs::create_dir_all(host_skills.join("demo")).unwrap();
@@ -1053,7 +1061,7 @@ OPENAI_API_KEY = "sk-test"
     fn sync_back_refuses_symlinked_destination_directories() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let host_skills = dir.path().join("host-skills");
         fs::create_dir_all(host_skills.join("seed")).unwrap();
@@ -1084,7 +1092,7 @@ OPENAI_API_KEY = "sk-test"
 
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let source = dir.path().join("opencode.json");
         fs::write(&source, b"{}").unwrap();
@@ -1110,6 +1118,7 @@ OPENAI_API_KEY = "sk-test"
             root.join("local.json"),
             share.bundle_dir.join("manifest"),
             share.bundle_dir.join("env.sh"),
+            share.bundle_dir.join("env.fish"),
         ] {
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "{} must be private", path.display());
@@ -1120,7 +1129,7 @@ OPENAI_API_KEY = "sk-test"
     fn guest_planted_bundle_skills_symlink_cannot_escape_to_host() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let vm = vm(&config, Harness::Opencode);
+        let vm = vm(&config, Some(Harness::Opencode));
         let store = ProfileStore::new(&config);
         let skills_src = dir.path().join("host-skills");
         fs::create_dir_all(&skills_src).unwrap();

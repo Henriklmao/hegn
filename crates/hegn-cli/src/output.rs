@@ -10,8 +10,8 @@ use serde::Serialize;
 
 pub(crate) use hegn_shared::text::human_bytes as human_size;
 
-use hegn_config::Config;
 use hegn_config::vm::VmStore;
+use hegn_config::{Config, Harness};
 use hegn_project::state::StateStore;
 use hegn_project::{Project, ProjectRegistry, filter_projects};
 use hegn_session::snapshot::SnapshotMeta;
@@ -142,16 +142,17 @@ pub(crate) fn print_vms(vms: &[VmSummary], json: bool) -> Result<()> {
         return Ok(());
     }
     println!(
-        "{:<24} {:<12} {:<8} {:<12} PRIMARY",
-        "VM", "STATE", "MEMBERS", "HARNESS"
+        "{:<24} {:<12} {:<8} {:<12} {:<8} PRIMARY",
+        "VM", "STATE", "MEMBERS", "HARNESS", "SHELL"
     );
     for vm in vms {
         println!(
-            "{:<24} {:<12} {:<8} {:<12} {}",
+            "{:<24} {:<12} {:<8} {:<12} {:<8} {}",
             vm.name,
             vm.state,
             vm.members,
-            vm.harness.label(),
+            vm.harness.map(Harness::label).unwrap_or("none"),
+            vm.shell.label(),
             vm.project.display()
         );
     }
@@ -334,12 +335,11 @@ mod tests {
     fn project_rows_add_vm_and_primary_without_dropping_project_fields() {
         use crate::test_support::config;
         use chrono::Utc;
-        use hegn_config::Harness;
         use hegn_config::vm::VmConfig;
         use hegn_project::{ProjectEntry, ProjectKind, ProjectRegistry};
 
         let (_dir, config) = config();
-        let mut vm = VmConfig::from_config(&config, "rust", Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(&config, "rust", None);
         vm.primary = Some("parser".into());
         VmStore::new(&config).save(&vm).unwrap();
 
@@ -397,12 +397,11 @@ mod tests {
     fn project_rows_include_registry_only_external_projects_and_skip_hidden() {
         use crate::test_support::config;
         use chrono::Utc;
-        use hegn_config::Harness;
         use hegn_config::vm::VmConfig;
         use hegn_project::{ProjectEntry, ProjectKind, ProjectRegistry};
 
         let (dir, config) = config();
-        let mut vm = VmConfig::from_config(&config, "rust", Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(&config, "rust", None);
         vm.primary = Some("outside".into());
         VmStore::new(&config).save(&vm).unwrap();
 

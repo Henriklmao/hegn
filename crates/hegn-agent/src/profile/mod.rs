@@ -49,6 +49,7 @@ const FILES_DIR: &str = "files";
 const SKILLS_DIR: &str = "skills";
 const MANIFEST: &str = "manifest";
 const ENV_FILE: &str = "env.sh";
+const ENV_FISH_FILE: &str = "env.fish";
 /// Subdirectory of the exported bundle used for the host/guest update channel.
 pub(crate) const CONTROL_DIR: &str = "control";
 const MAX_ENV_VALUE: usize = 8192;

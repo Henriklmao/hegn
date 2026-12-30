@@ -21,6 +21,7 @@ impl Config {
             &mut self.vms_dir,
             &mut self.templates_dir,
             &mut self.profiles_dir,
+            &mut self.shell_dir,
             &mut self.kernel_image,
             &mut self.rootfs_image,
         ] {
@@ -63,6 +64,7 @@ impl Config {
             self.vms_dir.clone(),
             self.templates_dir.clone(),
             self.profiles_dir.clone(),
+            self.shell_dir.clone(),
         ];
         // v1 stored instances next to the snapshots directory. They are no
         // longer active state, but importing them would still expose stale
@@ -98,6 +100,7 @@ mod tests {
         config.vms_dir = dir.join("vms");
         config.templates_dir = dir.join("templates");
         config.profiles_dir = dir.join("profiles");
+        config.shell_dir = dir.join("shell");
         config
     }
 
@@ -145,9 +148,11 @@ mod tests {
         };
         let mut config = Config::default();
         config.projects_root = PathBuf::from("~/Projects/hegn");
+        config.shell_dir = PathBuf::from("~/.config/hegn/shell");
         config.kernel_image = PathBuf::from("~/.local/share/hegn/images/vmlinux");
         config.expand_paths();
         assert_eq!(config.projects_root, home.join("Projects/hegn"));
+        assert_eq!(config.shell_dir, home.join(".config/hegn/shell"));
         assert_eq!(
             config.kernel_image,
             home.join(".local/share/hegn/images/vmlinux")
@@ -179,6 +184,7 @@ mod tests {
             &config.vms_dir,
             &config.templates_dir,
             &config.profiles_dir,
+            &config.shell_dir,
         ] {
             assert!(
                 protected.contains(path),

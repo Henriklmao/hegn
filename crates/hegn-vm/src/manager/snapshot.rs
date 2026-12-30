@@ -32,7 +32,7 @@ use hegn_agent::provision::ProvisionPlan;
 use hegn_agent::update::UpdatePlan;
 use hegn_cloud_init as cloud_init;
 use hegn_config::vm::VmConfig;
-use hegn_config::{Config, Harness, VIRTIOFSD_FALLBACKS};
+use hegn_config::{Config, VIRTIOFSD_FALLBACKS};
 use hegn_network as network;
 use hegn_project::{ProjectKind, ProjectRegistry, validate_recorded_export};
 use hegn_session::logs::{DEFAULT_KEEP, LogStore};
@@ -918,12 +918,15 @@ pub(super) async fn restore_snapshot_locked(
     let update = UpdatePlan::for_vm(config, vm)?;
     if config.network == hegn_config::NetworkMode::Off
         && config.cloud_init
-        && vm.harness != Harness::Shell
+        && (vm.harness.is_some() || vm.shell.package().is_some())
     {
+        let what = match vm.harness {
+            Some(harness) => format!("harness '{}'", harness.label()),
+            None => format!("shell '{}'", vm.shell.label()),
+        };
         bail!(
-            "harness '{}' needs the guarded network for its first-boot install; enable \
-             `network = \"guarded\"` or use a pre-provisioned rootfs with `cloud_init = false`",
-            vm.harness.label()
+            "{what} needs the guarded network for its first-boot install; enable \
+             `network = \"guarded\"` or use a pre-provisioned rootfs with `cloud_init = false`"
         );
     }
     // The control TAP is reserved in every mode; guarded mode adds the data

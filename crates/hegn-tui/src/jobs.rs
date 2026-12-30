@@ -17,7 +17,7 @@ use crate::messages::ScanMessage;
 use hegn_agent::provision::{ProvisionEvent, ProvisionPlan, ProvisionWatcher};
 use hegn_agent::update::{CheckSource, PackageScope, UpdateCategory};
 use hegn_config::vm::{VmConfig, VmStore};
-use hegn_config::{Config, Harness};
+use hegn_config::{Config, Harness, Shell};
 use hegn_project as project;
 use hegn_project::{
     ClonePlan, ProjectKind, ProjectRegistry, assign_project_detailed, unassign_project,
@@ -448,6 +448,77 @@ pub(super) fn spawn_update_apply(
     }
 }
 
+/// How long the shell dotfile upload worker waits for the attach-started VM to
+/// reach the running state.
+///
+/// The resumed attach may wait up to two minutes for a competing start lock
+/// (`START_LOCK_TIMEOUT`) and then restore a snapshot or cold-boot the VM, so
+/// 300 s covers the lock wait plus a slow start. Once running, the manager's
+/// SSH probe adds its own 120 s deadline, so the whole wait is bounded at
+/// roughly 420 s.
+const SHELL_DOTFILE_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Upload the host shell dotfile to `vm` and record it as applied.
+///
+/// The resumed attach owns booting a stopped VM (so its provisioning progress
+/// and auto-launch still happen); this worker never starts a VM itself. It
+/// waits up to [`SHELL_DOTFILE_BOOT_TIMEOUT`] for the attach-started VM to be
+/// running, then for SSH to accept connections, and uploads in the background.
+/// The result (or a failure to start the worker) is reported as
+/// [`ScanMessage::ShellDotfileFinished`].
+pub(super) fn spawn_apply_shell_dotfile(config: Config, vm: String, tx: mpsc::Sender<ScanMessage>) {
+    let thread_tx = tx.clone();
+    let thread_vm = vm.clone();
+    let spawned = std::thread::Builder::new()
+        .name("hegn-shell-dotfile".into())
+        .spawn(move || {
+            let mut guard = CompletionGuard::new(
+                ScanMessage::ShellDotfileFinished {
+                    vm: thread_vm.clone(),
+                    result: Err(
+                        "shell dotfile upload worker stopped unexpectedly before reporting a result"
+                            .into(),
+                    ),
+                },
+                thread_tx.clone(),
+            );
+            let result = (|| -> anyhow::Result<String> {
+                let vm_config = VmStore::new(&config).load(&thread_vm)?;
+                let manager = VmRegistry::new(config.clone()).manager(vm_config.clone())?;
+                // The attach effect resumed together with this upload starts a
+                // stopped VM. Never boot the VM here: that would race the
+                // attach and bypass provisioning progress and auto-launch.
+                manager
+                    .wait_for_ssh_running(SHELL_DOTFILE_BOOT_TIMEOUT)
+                    .map_err(|err| {
+                        anyhow::anyhow!("{err:#}; attach the VM and apply the shell dotfile again")
+                    })?;
+                let record = manager
+                    .session()
+                    .ok_or_else(|| anyhow::anyhow!("VM '{}' has no session record", thread_vm))?;
+                let session =
+                    crate::effects::ssh_session_from_record(&config, &thread_vm, &record, None)?;
+                let change = hegn_agent::shell_dotfiles::upload_and_mark(
+                    &config,
+                    &vm_config,
+                    &session.target,
+                )?;
+                Ok(format!("{} ({})", change.target, change.shell.label()))
+            })()
+            .map_err(|err| format!("{err:#}"));
+            guard.finish(ScanMessage::ShellDotfileFinished {
+                vm: thread_vm,
+                result,
+            });
+        });
+    if let Err(err) = spawned {
+        let _ = tx.send(ScanMessage::ShellDotfileFinished {
+            vm,
+            result: Err(format!("could not start the shell dotfile thread: {err}")),
+        });
+    }
+}
+
 /// Restore a snapshot in a worker and report the reattached console back.
 ///
 /// `VmManager::restore_snapshot` is async and can take a while; it must never
@@ -732,7 +803,8 @@ fn spawn_lifecycle(
 
 pub(super) struct CreateVmRequest {
     pub name: String,
-    pub harness: Harness,
+    pub harness: Option<Harness>,
+    pub shell: Shell,
     pub vcpus: u8,
     pub memory_mib: u32,
     pub profiles: Vec<String>,
@@ -753,6 +825,7 @@ pub(super) fn spawn_create_vm(
             let CreateVmRequest {
                 name,
                 harness,
+                shell,
                 vcpus,
                 memory_mib,
                 profiles,
@@ -762,7 +835,8 @@ pub(super) fn spawn_create_vm(
                 if store.dir(&name)?.exists() {
                     anyhow::bail!("VM '{name}' already exists; choose another name");
                 }
-                let mut vm = VmConfig::from_config(&config, &name, Some(harness));
+                let mut vm = VmConfig::from_config(&config, &name, harness);
+                vm.shell = shell;
                 vm.vcpus = vcpus;
                 vm.memory_mib = memory_mib;
                 vm.profiles = profiles;
@@ -1211,7 +1285,8 @@ mod tests {
             config.clone(),
             CreateVmRequest {
                 name: "rust".into(),
-                harness: Harness::Shell,
+                harness: Some(Harness::Opencode),
+                shell: Shell::Fish,
                 vcpus: 2,
                 memory_mib: 2048,
                 profiles: vec!["rust".into()],
@@ -1227,6 +1302,8 @@ mod tests {
         };
         assert_eq!(level, ToastLevel::Info, "{note}");
         let vm = VmStore::new(&config).load("rust").unwrap();
+        assert_eq!(vm.harness, Some(Harness::Opencode));
+        assert_eq!(vm.shell, Shell::Fish);
         assert_eq!(vm.vcpus, 2);
         assert_eq!(vm.profiles, vec!["rust".to_string()]);
 
@@ -1235,7 +1312,8 @@ mod tests {
             config,
             CreateVmRequest {
                 name: "rust".into(),
-                harness: Harness::Shell,
+                harness: None,
+                shell: Shell::Bash,
                 vcpus: 2,
                 memory_mib: 2048,
                 profiles: Vec::new(),
@@ -1249,6 +1327,22 @@ mod tests {
             panic!("expected VmsChanged");
         };
         assert_eq!(level, ToastLevel::Error);
+    }
+
+    #[test]
+    fn apply_shell_dotfile_reports_a_failure_for_a_missing_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let (tx, rx) = mpsc::channel();
+        spawn_apply_shell_dotfile(config, "missing".into(), tx);
+        let message = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("worker did not report a result");
+        let ScanMessage::ShellDotfileFinished { vm, result } = message else {
+            panic!("expected ShellDotfileFinished");
+        };
+        assert_eq!(vm, "missing");
+        assert!(result.is_err(), "a missing VM must report an error");
     }
 
     #[test]
@@ -1278,11 +1372,7 @@ mod tests {
         let project = config.projects_root.join("demo");
         std::fs::create_dir_all(&project).unwrap();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "rust",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "rust", None))
             .unwrap();
 
         let (tx, rx) = mpsc::channel();
@@ -1352,7 +1442,7 @@ mod tests {
     }
 
     fn save_vm(config: &Config, name: &str, primary: Option<&str>) {
-        let mut vm = VmConfig::from_config(config, name, Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(config, name, None);
         vm.primary = primary.map(str::to_string);
         VmStore::new(config).save(&vm).unwrap();
     }
@@ -1537,9 +1627,7 @@ mod tests {
         let project = config.projects_root.join("demo");
         std::fs::create_dir_all(&project).unwrap();
         let registry = VmRegistry::new(config.clone());
-        registry
-            .ensure_for_project(&project, Harness::Shell)
-            .unwrap();
+        registry.ensure_for_project(&project, None).unwrap();
 
         let (tx, rx) = mpsc::channel();
         spawn_delete_vm(config.clone(), "demo".into(), true, tx, None);

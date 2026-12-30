@@ -437,23 +437,17 @@ impl App {
             form.focus = match index {
                 0 => CreateVmFocus::Name,
                 1 => CreateVmFocus::Harness,
-                2 => CreateVmFocus::Vcpus,
+                2 => CreateVmFocus::Shell,
+                3 => CreateVmFocus::Vcpus,
                 _ => CreateVmFocus::Memory,
             };
             let step = field_step(rect, pos.0);
             match (form.focus, step) {
                 (CreateVmFocus::Harness, step) if step != 0 => {
-                    let harnesses = hegn_config::Harness::ALL;
-                    let current = harnesses
-                        .iter()
-                        .position(|harness| *harness == form.harness)
-                        .unwrap_or(0);
-                    let next = if step < 0 {
-                        (current + harnesses.len() - 1) % harnesses.len()
-                    } else {
-                        (current + 1) % harnesses.len()
-                    };
-                    form.harness = harnesses[next];
+                    form.harness = cycle_optional_harness(form.harness, step);
+                }
+                (CreateVmFocus::Shell, step) if step != 0 => {
+                    form.shell = cycle_shell(form.shell, step);
                 }
                 (CreateVmFocus::Vcpus, step) if step < 0 => {
                     form.vcpus = form.vcpus.saturating_sub(1).max(1);
@@ -984,7 +978,12 @@ mod tests {
     #[test]
     fn clicking_a_create_vm_field_and_config_row_updates_the_form() {
         let (_dir, mut app) = test_app();
-        app.modal = Some(Modal::CreateVm(CreateVmForm::new(Harness::Shell, 2, 2048)));
+        app.modal = Some(Modal::CreateVm(CreateVmForm::new(
+            None,
+            hegn_config::Shell::Bash,
+            2,
+            2048,
+        )));
         app.modal_fields = vec![
             RowHit {
                 rect: Rect::new(2, 4, 30, 1),
@@ -1002,6 +1001,10 @@ mod tests {
                 rect: Rect::new(2, 10, 30, 1),
                 index: 3,
             },
+            RowHit {
+                rect: Rect::new(2, 12, 30, 1),
+                index: 4,
+            },
         ];
         app.modal_rows = vec![RowHit {
             rect: Rect::new(2, 20, 30, 1),
@@ -1009,6 +1012,12 @@ mod tests {
         }];
 
         app.handle_mouse(click(4, 8));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.focus, CreateVmFocus::Shell);
+
+        app.handle_mouse(click(4, 10));
         let Some(Modal::CreateVm(form)) = &app.modal else {
             panic!("the create-VM modal stays open");
         };
@@ -1032,7 +1041,12 @@ mod tests {
     #[test]
     fn clicking_a_create_vm_stepper_side_changes_the_value() {
         let (_dir, mut app) = test_app();
-        app.modal = Some(Modal::CreateVm(CreateVmForm::new(Harness::Shell, 2, 2048)));
+        app.modal = Some(Modal::CreateVm(CreateVmForm::new(
+            None,
+            hegn_config::Shell::Bash,
+            2,
+            2048,
+        )));
         app.modal_fields = vec![
             RowHit {
                 rect: Rect::new(2, 4, 30, 1),
@@ -1050,26 +1064,30 @@ mod tests {
                 rect: Rect::new(2, 10, 30, 1),
                 index: 3,
             },
+            RowHit {
+                rect: Rect::new(2, 12, 30, 1),
+                index: 4,
+            },
         ];
 
-        app.handle_mouse(click(4, 8));
+        app.handle_mouse(click(4, 10));
         let Some(Modal::CreateVm(form)) = &app.modal else {
             panic!("the create-VM modal stays open");
         };
         assert_eq!(form.focus, CreateVmFocus::Vcpus);
         assert_eq!(form.vcpus, 1, "the left third decrements");
-        app.handle_mouse(click(28, 8));
+        app.handle_mouse(click(28, 10));
         let Some(Modal::CreateVm(form)) = &app.modal else {
             panic!("the create-VM modal stays open");
         };
         assert_eq!(form.vcpus, 2, "the right third increments");
 
-        app.handle_mouse(click(28, 10));
+        app.handle_mouse(click(28, 12));
         let Some(Modal::CreateVm(form)) = &app.modal else {
             panic!("the create-VM modal stays open");
         };
         assert_eq!(form.memory_mib, 2304);
-        app.handle_mouse(click(4, 10));
+        app.handle_mouse(click(4, 12));
         let Some(Modal::CreateVm(form)) = &app.modal else {
             panic!("the create-VM modal stays open");
         };
@@ -1079,12 +1097,25 @@ mod tests {
         let Some(Modal::CreateVm(form)) = &app.modal else {
             panic!("the create-VM modal stays open");
         };
-        assert_ne!(form.harness, Harness::Shell);
+        assert_eq!(form.focus, CreateVmFocus::Harness);
+        assert_eq!(form.harness, Some(Harness::Opencode));
         app.handle_mouse(click(4, 6));
         let Some(Modal::CreateVm(form)) = &app.modal else {
             panic!("the create-VM modal stays open");
         };
-        assert_eq!(form.harness, Harness::Shell);
+        assert_eq!(form.harness, None, "left cycles back to none");
+
+        app.handle_mouse(click(28, 8));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.focus, CreateVmFocus::Shell);
+        assert_eq!(form.shell, hegn_config::Shell::Zsh);
+        app.handle_mouse(click(4, 8));
+        let Some(Modal::CreateVm(form)) = &app.modal else {
+            panic!("the create-VM modal stays open");
+        };
+        assert_eq!(form.shell, hegn_config::Shell::Bash);
     }
 
     #[test]

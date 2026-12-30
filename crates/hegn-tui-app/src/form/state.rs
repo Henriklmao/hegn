@@ -15,6 +15,8 @@ use hegn_config::{
 };
 use hegn_shared::math::cycle_value;
 
+use crate::app::{cycle_optional_harness, cycle_shell, harness_label};
+
 use super::rows::{
     ConfigField, ConfigKind, ConfigPage, ConfigRow, FieldKind, endpoints_value, first_field,
     list_value, on_off, pages, rows_for,
@@ -200,7 +202,8 @@ impl ConfigForm {
     pub fn value(&self, field: ConfigField) -> String {
         match &self.draft {
             Draft::Global(config) => match field {
-                ConfigField::Harness => config.harness.label().to_string(),
+                ConfigField::Harness => harness_label(config.harness).to_string(),
+                ConfigField::Shell => config.shell.label().to_string(),
                 ConfigField::Vcpus => config.vcpus.to_string(),
                 ConfigField::Memory => config.memory_mib.to_string(),
                 ConfigField::MaxRootfs => config.max_rootfs_gib.to_string(),
@@ -235,6 +238,7 @@ impl ConfigForm {
                 ConfigField::VmsDir => config.vms_dir.display().to_string(),
                 ConfigField::TemplatesDir => config.templates_dir.display().to_string(),
                 ConfigField::ProfilesDir => config.profiles_dir.display().to_string(),
+                ConfigField::ShellDir => config.shell_dir.display().to_string(),
                 ConfigField::ExtraPackages => list_value(&config.extra_packages),
                 ConfigField::LocalEndpoints => endpoints_value(&config.local_endpoints),
                 ConfigField::FileManager => config.file_manager.clone(),
@@ -250,7 +254,8 @@ impl ConfigForm {
                 _ => "—".to_string(),
             },
             Draft::Vm(vm) => match field {
-                ConfigField::Harness => vm.harness.label().to_string(),
+                ConfigField::Harness => harness_label(vm.harness).to_string(),
+                ConfigField::Shell => vm.shell.label().to_string(),
                 ConfigField::Vcpus => vm.vcpus.to_string(),
                 ConfigField::Memory => vm.memory_mib.to_string(),
                 ConfigField::Security => vm.security.label().to_string(),
@@ -547,7 +552,10 @@ impl ConfigForm {
         match &mut self.draft {
             Draft::Global(config) => match field {
                 ConfigField::Harness => {
-                    config.harness = cycle_value(&Harness::ALL, &config.harness, dir.into())
+                    config.harness = cycle_optional_harness(config.harness, dir);
+                }
+                ConfigField::Shell => {
+                    config.shell = cycle_shell(config.shell, dir);
                 }
                 ConfigField::RootfsFormat => {
                     config.rootfs_format =
@@ -585,7 +593,10 @@ impl ConfigForm {
             },
             Draft::Vm(vm) => match field {
                 ConfigField::Harness => {
-                    vm.harness = cycle_value(&Harness::ALL, &vm.harness, dir.into())
+                    vm.harness = cycle_optional_harness(vm.harness, dir);
+                }
+                ConfigField::Shell => {
+                    vm.shell = cycle_shell(vm.shell, dir);
                 }
                 ConfigField::Security => {
                     vm.security = cycle_value(&SecurityMode::ALL, &vm.security, dir.into())
@@ -926,7 +937,22 @@ mod tests {
         form.adjust(1);
         assert_eq!(form.value(ConfigField::Harness), "OpenCode");
         form.adjust(-1);
-        assert_eq!(form.value(ConfigField::Harness), "shell");
+        assert_eq!(form.value(ConfigField::Harness), "none");
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::Harness), "Gemini CLI");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::Harness), "none");
+
+        select(&mut form, ConfigField::Shell);
+        assert_eq!(form.value(ConfigField::Shell), "Bash");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::Shell), "Zsh");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::Shell), "Fish");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::Shell), "Bash");
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::Shell), "Fish");
 
         select(&mut form, ConfigField::Vcpus);
         form.adjust(1);
@@ -938,6 +964,31 @@ mod tests {
         select(&mut form, ConfigField::Memory);
         form.adjust(1);
         assert_eq!(form.value(ConfigField::Memory), "2304");
+    }
+
+    #[test]
+    fn vm_form_shows_and_cycles_optional_harness_and_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = global_config(dir.path());
+        config.harness = Some(Harness::Opencode);
+        config.shell = hegn_config::Shell::Fish;
+        let vm = VmConfig::from_config(&config, "demo", None);
+        let mut form = ConfigForm::vm(vm, config);
+
+        assert_eq!(form.value(ConfigField::Harness), "none");
+        assert_eq!(form.value(ConfigField::Shell), "Fish");
+
+        select(&mut form, ConfigField::Harness);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::Harness), "OpenCode");
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::Harness), "none");
+
+        select(&mut form, ConfigField::Shell);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::Shell), "Bash");
+        form.adjust(-1);
+        assert_eq!(form.value(ConfigField::Shell), "Fish");
     }
 
     #[test]

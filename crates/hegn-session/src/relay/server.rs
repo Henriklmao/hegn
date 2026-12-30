@@ -506,9 +506,35 @@ impl Drop for SocketGuard {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener as StdListener;
+    use std::sync::{Mutex, MutexGuard};
+
+    /// `bind_frontend` temporarily narrows the process-global umask, so tests
+    /// that bind a socket or inspect the ambient mask must not interleave.
+    fn umask_test_lock() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Restores the ambient process umask even if the test panics.
+    struct AmbientUmask(libc::mode_t);
+
+    impl AmbientUmask {
+        fn set(mask: libc::mode_t) -> Self {
+            Self(unsafe { libc::umask(mask) })
+        }
+    }
+
+    impl Drop for AmbientUmask {
+        fn drop(&mut self) {
+            unsafe {
+                libc::umask(self.0);
+            }
+        }
+    }
 
     #[test]
     fn frontend_refuses_to_replace_a_regular_file() {
+        let _lock = umask_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("console.sock");
         fs::write(&path, b"not a socket").unwrap();
@@ -519,6 +545,7 @@ mod tests {
 
     #[test]
     fn frontend_replaces_a_stale_socket_and_is_private() {
+        let _lock = umask_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("console.sock");
         let _old = StdListener::bind(&path).unwrap();
@@ -530,14 +557,15 @@ mod tests {
 
     #[test]
     fn socket_is_private_even_with_a_permissive_umask() {
+        let _lock = umask_test_lock();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("console.sock");
 
         // A permissive ambient umask must not leak a wider socket mode in the
         // window before the explicit chmod runs.
-        let previous = unsafe { libc::umask(0o000) };
+        let _ambient = AmbientUmask::set(0o000);
         let listener = bind_frontend(&path);
-        let restored = unsafe { libc::umask(previous) };
+        let restored = unsafe { libc::umask(0o000) };
         assert_eq!(restored, 0o000, "bind must restore the previous umask");
 
         let _listener = listener.unwrap();

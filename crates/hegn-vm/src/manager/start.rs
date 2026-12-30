@@ -146,7 +146,7 @@ impl VmManager {
                 "started vm={} members={} harness={} vm_pid={}",
                 outcome.report.vm,
                 outcome.report.members,
-                self.vm.harness.label(),
+                self.vm.harness.map(Harness::label).unwrap_or("none"),
                 outcome.report.vm_pid.unwrap_or(0)
             ),
             Err(err) => format!(
@@ -255,12 +255,15 @@ impl VmManager {
         self.cleanup_stale();
         if self.config.network == hegn_config::NetworkMode::Off
             && self.config.cloud_init
-            && self.vm.harness != Harness::Shell
+            && (self.vm.harness.is_some() || self.vm.shell.package().is_some())
         {
+            let what = match self.vm.harness {
+                Some(harness) => format!("harness '{}'", harness.label()),
+                None => format!("shell '{}'", self.vm.shell.label()),
+            };
             bail!(
-                "harness '{}' needs the guarded network for its first-boot install; enable \
-                 `network = \"guarded\"` or use a pre-provisioned rootfs with `cloud_init = false`",
-                self.vm.harness.label()
+                "{what} needs the guarded network for its first-boot install; enable \
+                 `network = \"guarded\"` or use a pre-provisioned rootfs with `cloud_init = false`"
             );
         }
 
@@ -822,6 +825,7 @@ mod tests {
 
     use super::*;
     use crate::manager::test_support::{config_with_assets, manager, manager_for, plan_for};
+    use crate::manager::update_lock::test_support::retry_lifecycle_lock_contention;
     use chrono::Utc;
     use hegn_project::{ProjectEntry, ProjectKind, ProjectRegistry};
 
@@ -856,7 +860,7 @@ mod tests {
             project: dir.path().join("project"),
             workspace: dir.path().join("project"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             vm_binary: Some(exe),
@@ -912,7 +916,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_assets(dir.path());
         config.auto_resume = true;
-        let mut vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(&config, "demo", None);
 
         vm.auto_resume = false;
         assert!(
@@ -930,7 +934,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_assets(dir.path());
         config.auto_resume = false;
-        let vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        let vm = VmConfig::from_config(&config, "demo", None);
 
         assert!(!vm.auto_resume);
         assert!(auto_resume_candidates(&config, &vm).is_none());
@@ -1025,7 +1029,6 @@ mod tests {
     #[test]
     fn start_refuses_a_second_boot_while_the_recorded_vm_is_alive() {
         use crate::manager::SessionRecord;
-        use hegn_config::Harness;
 
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_assets(dir.path());
@@ -1038,7 +1041,7 @@ mod tests {
             project: manager.vm().dir(&manager.config().vms_dir),
             workspace: std::path::PathBuf::new(),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             vm_binary: Some(std::env::current_exe().unwrap()),
@@ -1077,13 +1080,25 @@ mod tests {
         config.cloud_init = true;
         let manager = manager(config, dir.path());
         let mut vm: VmConfig = manager.vm().clone();
-        vm.harness = Harness::Codex;
+        vm.harness = Some(Harness::Codex);
         let manager = VmManager::new(manager.config().clone(), vm).unwrap();
 
-        let err = manager.start().unwrap_err().to_string();
+        let err = retry_lifecycle_lock_contention(|| manager.start())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("needs the guarded network"), "{err}");
         assert!(!manager.paths().virtiofs_pid(0).exists());
         assert!(!manager.paths().api_socket.exists());
+
+        // Selecting a non-bash shell also needs the network for its package.
+        let mut vm = manager.vm().clone();
+        vm.harness = None;
+        vm.shell = hegn_config::Shell::Fish;
+        let manager = VmManager::new(manager.config().clone(), vm).unwrap();
+        let err = retry_lifecycle_lock_contention(|| manager.start())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("needs the guarded network"), "{err}");
     }
 
     #[test]
@@ -1132,7 +1147,7 @@ mod tests {
             project: one_project.canonicalize().unwrap(),
             workspace: one_project.canonicalize().unwrap(),
             vm: "one".into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             vm_binary: Some(std::env::current_exe().unwrap()),
@@ -1213,7 +1228,7 @@ mod tests {
             project: path.clone(),
             workspace: path.clone(),
             vm: "one".into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             vm_binary: Some(std::env::current_exe().unwrap()),

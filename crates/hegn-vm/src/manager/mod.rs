@@ -112,7 +112,7 @@ pub mod test_support {
 
     use crate::manager::VmManager;
     use hegn_config::vm::{VmConfig, VmStore};
-    use hegn_config::{BackendKind, Config, Harness};
+    use hegn_config::{BackendKind, Config};
     use hegn_project::{ProjectEntry, ProjectKind, ProjectRegistry};
 
     pub fn config_with_assets(dir: &Path) -> Config {
@@ -146,7 +146,7 @@ pub mod test_support {
         std::fs::create_dir_all(workspace).unwrap();
         VmConfig {
             name: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             vcpus: 1,
             memory_mib: 128,
             ..VmConfig::default()

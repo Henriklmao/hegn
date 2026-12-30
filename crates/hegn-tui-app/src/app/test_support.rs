@@ -16,7 +16,7 @@ pub(super) use ratatui::layout::Rect;
 
 pub(super) use crate::form::{ConfigField, ConfigKind};
 pub(super) use hegn_config::launch::Integration;
-pub(super) use hegn_config::{Config, Harness};
+pub(super) use hegn_config::{Config, Harness, Shell};
 pub(super) use hegn_project::{GitSummary, Project};
 pub(super) use hegn_session::snapshot::{SnapshotMeta, SnapshotStore};
 pub(super) use hegn_vm::console::TerminalConsole;
@@ -33,6 +33,7 @@ pub(super) fn test_app() -> (tempfile::TempDir, App) {
     config.templates_dir = dir.path().join("templates");
     config.vms_dir = dir.path().join("vms");
     config.profiles_dir = dir.path().join("profiles");
+    config.shell_dir = dir.path().join("shell");
     config.backend = hegn_config::BackendKind::Auto;
     config.auto_branch = false;
     std::fs::create_dir_all(&config.projects_root).unwrap();
@@ -178,7 +179,8 @@ pub(super) fn key(code: KeyCode) -> KeyEvent {
 pub(super) fn fake_vm(app: &App, name: &str, workspace: PathBuf) -> VmSummary {
     VmSummary {
         name: name.into(),
-        harness: Harness::Shell,
+        harness: None,
+        shell: Shell::Bash,
         primary: Some("demo".into()),
         members: 1,
         project: app.config.projects_root.join("demo"),

@@ -108,8 +108,130 @@ pub(crate) fn in_progress(paths: &VmPaths) -> bool {
     error.kind() == io::ErrorKind::WouldBlock || error.raw_os_error() == Some(libc::EWOULDBLOCK)
 }
 
+/// Test-only helpers for tolerating transient lock contention caused by
+/// fork-inherited `flock` descriptors.
+///
+/// `flock` locks live on the open file description and are inherited across
+/// `fork()`. Other test threads in the test binary frequently spawn child
+/// processes; a child forked while a test holds a lock fd briefly keeps that
+/// lock after the parent drops its guard, until the child execs (closing the
+/// `CLOEXEC` fd) or exits. Polling with a short bounded deadline keeps lock
+/// tests deterministic without changing production lock semantics.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    const RETRY_TIMEOUT: Duration = Duration::from_secs(2);
+    const RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+    /// Poll `in_progress` until it reports no lock held, panicking on timeout.
+    pub(crate) fn wait_until_not_in_progress(paths: &VmPaths) {
+        let deadline = Instant::now() + RETRY_TIMEOUT;
+        loop {
+            if !in_progress(paths) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                panic!(
+                    "timed out after {RETRY_TIMEOUT:?} waiting for {} to be reported released",
+                    paths.update_lock.display()
+                );
+            }
+            std::thread::sleep(RETRY_INTERVAL);
+        }
+    }
+
+    /// Poll `try_acquire` until it succeeds, panicking on timeout.
+    pub(crate) fn try_acquire_when_released(paths: &VmPaths) -> UpdateLockGuard {
+        let deadline = Instant::now() + RETRY_TIMEOUT;
+        loop {
+            match try_acquire(paths).expect("failed to try update lock") {
+                Some(guard) => return guard,
+                None => {
+                    if Instant::now() >= deadline {
+                        panic!(
+                            "timed out after {RETRY_TIMEOUT:?} waiting for exclusive update lock {}",
+                            paths.update_lock.display()
+                        );
+                    }
+                    std::thread::sleep(RETRY_INTERVAL);
+                }
+            }
+        }
+    }
+
+    /// Poll `acquire_shared` until it succeeds, panicking on timeout.
+    pub(crate) fn acquire_shared_when_released(paths: &VmPaths) -> UpdateLockGuard {
+        let deadline = Instant::now() + RETRY_TIMEOUT;
+        loop {
+            match acquire_shared(paths).expect("failed to acquire shared update lock") {
+                Some(guard) => return guard,
+                None => {
+                    if Instant::now() >= deadline {
+                        panic!(
+                            "timed out after {RETRY_TIMEOUT:?} waiting for shared update lock {}",
+                            paths.update_lock.display()
+                        );
+                    }
+                    std::thread::sleep(RETRY_INTERVAL);
+                }
+            }
+        }
+    }
+
+    /// Retry an operation that failed only due to transient update-lock
+    /// contention; other errors are returned immediately.
+    pub(crate) fn retry_update_lock_contention<T>(
+        operation: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        retry_contention(
+            "transient update lock contention",
+            "another update operation is in progress",
+            operation,
+        )
+    }
+
+    /// Retry an operation that failed only due to transient VM lifecycle-lock
+    /// contention; other errors are returned immediately.
+    pub(crate) fn retry_lifecycle_lock_contention<T>(
+        operation: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        retry_contention(
+            "transient VM lifecycle lock contention",
+            "another hegn VM operation is in progress",
+            operation,
+        )
+    }
+
+    fn retry_contention<T>(
+        label: &str,
+        marker: &str,
+        mut operation: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
+        let deadline = Instant::now() + RETRY_TIMEOUT;
+        loop {
+            match operation() {
+                Err(error) if format!("{error:#}").contains(marker) => {
+                    if Instant::now() >= deadline {
+                        return Err(error).context(format!(
+                            "timed out after {RETRY_TIMEOUT:?} waiting for {label} to clear"
+                        ));
+                    }
+                    std::thread::sleep(RETRY_INTERVAL);
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_support::{
+        acquire_shared_when_released, try_acquire_when_released, wait_until_not_in_progress,
+    };
     use super::*;
     use hegn_config::Config;
     use hegn_config::vm::VmConfig;
@@ -149,11 +271,11 @@ mod tests {
         );
 
         drop(guard);
-        assert!(!in_progress(&paths));
-        let guard = try_acquire(&paths).unwrap().expect("lock released");
+        wait_until_not_in_progress(&paths);
+        let guard = try_acquire_when_released(&paths);
         assert!(in_progress(&paths));
         drop(guard);
-        assert!(!in_progress(&paths));
+        wait_until_not_in_progress(&paths);
     }
 
     #[test]
@@ -169,11 +291,11 @@ mod tests {
         drop(first);
         assert!(try_acquire(&paths).unwrap().is_none());
         drop(second);
-        let exclusive = try_acquire(&paths).unwrap().expect("update lock");
+        let exclusive = try_acquire_when_released(&paths);
         assert!(in_progress(&paths));
         assert!(acquire_shared(&paths).unwrap().is_none());
         drop(exclusive);
-        let shared = acquire_shared(&paths).unwrap().expect("shared lock");
+        let shared = acquire_shared_when_released(&paths);
         assert!(!in_progress(&paths));
         drop(shared);
     }

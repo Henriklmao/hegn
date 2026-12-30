@@ -8,7 +8,7 @@ use crate::updates::UpdateConfig;
 
 use super::Config;
 use super::types::{
-    BackendKind, FileManagerMode, Harness, NetworkMode, QuitAction, SecurityMode, VirtiofsSandbox,
+    BackendKind, FileManagerMode, NetworkMode, QuitAction, SecurityMode, Shell, VirtiofsSandbox,
 };
 
 impl Default for Config {
@@ -25,6 +25,7 @@ impl Default for Config {
             vms_dir: data_dir.join("hegn/vms"),
             templates_dir: config_dir.join("hegn/templates"),
             profiles_dir: config_dir.join("hegn/profiles"),
+            shell_dir: config_dir.join("hegn/shell"),
             cloud_hypervisor_bin: PathBuf::from("cloud-hypervisor"),
             virtiofsd_bin: PathBuf::from("virtiofsd"),
             kernel_image: data_dir
@@ -50,7 +51,8 @@ impl Default for Config {
             max_projects_per_vm: 16,
             virtiofs_sandbox: VirtiofsSandbox::Namespace,
             backend: BackendKind::Auto,
-            harness: Harness::Shell,
+            harness: None,
+            shell: Shell::Bash,
             file_manager: "auto".to_string(),
             file_manager_mode: FileManagerMode::Auto,
             launch: LaunchConfig::default(),
@@ -130,5 +132,12 @@ mod tests {
         assert_eq!(config.quit_action, QuitAction::Ask);
         assert_eq!(config.file_manager, "auto");
         assert_eq!(config.file_manager_mode, FileManagerMode::Auto);
+        assert_eq!(config.harness, None);
+        assert_eq!(config.shell, Shell::Bash);
+        assert!(
+            config.shell_dir.ends_with("hegn/shell"),
+            "shell dotfiles live in ~/.config/hegn/shell: {}",
+            config.shell_dir.display()
+        );
     }
 }

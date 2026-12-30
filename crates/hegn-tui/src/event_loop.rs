@@ -351,6 +351,9 @@ fn drain_scan_tracking(
                 effects.extend(app.handle_update_apply_finished(&vm, result));
                 app.refresh_update_states();
             }
+            ScanMessage::ShellDotfileFinished { vm, result } => {
+                effects.extend(app.handle_shell_dotfile_finished(&vm, result));
+            }
             ScanMessage::FileManagerReady {
                 vm,
                 mountpoint,
@@ -570,7 +573,7 @@ mod tests {
                 project: project.clone(),
             }),
             branch: Some(Ok("hegn/session-1".into())),
-            harness: Harness::Opencode,
+            harness: Some(Harness::Opencode),
             started: true,
         })
         .unwrap();
@@ -714,7 +717,7 @@ mod tests {
     fn drain_scan_clears_provisioning_when_the_vm_stops() {
         let (_dir, mut app) = test_app();
         let (tx, rx) = mpsc::channel();
-        let plan = hegn_agent::provision::ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = hegn_agent::provision::ProvisionPlan::new(None, &[]).unwrap();
         app.set_provision_progress(hegn_agent::provision::ProvisionProgress::new(&plan));
         assert!(app.provision.is_some());
 
@@ -798,7 +801,7 @@ mod tests {
                 project: project.clone(),
             }),
             branch: Some(Err("branch already exists".into())),
-            harness: Harness::Shell,
+            harness: None,
             started: false,
         })
         .unwrap();
@@ -812,7 +815,7 @@ mod tests {
         );
         assert!(
             app.pending_launch.is_none(),
-            "a shell harness and an attach-only start queue nothing"
+            "no harness and an attach-only start queue nothing"
         );
 
         tx.send(ScanMessage::StartFailed("missing kernel image".into()))
@@ -979,7 +982,7 @@ mod tests {
     fn drain_scan_tracks_provision_progress_ready_and_failure() {
         let (_dir, mut app) = test_app();
         let (tx, rx) = mpsc::channel();
-        let plan = hegn_agent::provision::ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = hegn_agent::provision::ProvisionPlan::new(None, &[]).unwrap();
 
         tx.send(ScanMessage::Provision(
             hegn_agent::provision::ProvisionProgress::new(&plan),
@@ -987,7 +990,7 @@ mod tests {
         .unwrap();
         drain_scan(&mut app, &rx);
         let progress = app.provision.as_ref().expect("provision progress");
-        assert_eq!(progress.harness_label(), "shell");
+        assert_eq!(progress.harness_label(), "none");
 
         tx.send(ScanMessage::ProvisionReady).unwrap();
         drain_scan(&mut app, &rx);
@@ -1217,6 +1220,46 @@ mod tests {
             toast(&app),
             ("updates applied to demo: updated 1 item", ToastLevel::Info)
         );
+    }
+
+    #[test]
+    fn drain_scan_shell_dotfile_finished_reports_success_and_failure() {
+        let (_dir, mut app) = test_app();
+        let (tx, rx) = mpsc::channel();
+
+        tx.send(ScanMessage::ShellDotfileFinished {
+            vm: "rust".into(),
+            result: Ok("/root/.bashrc (bash)".into()),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(effects.is_empty(), "no attach is held back: {effects:?}");
+        let (text, level) = toast(&app);
+        assert_eq!(level, ToastLevel::Info);
+        assert!(text.contains("/root/.bashrc"), "{text}");
+
+        let pending = hegn_tui_app::app::PendingUpdateAttach {
+            vm: "rust".into(),
+            project: None,
+            kind: hegn_tui_app::app::PendingAttachKind::Attach,
+        };
+        app.pending_shell_dotfile_attach = Some(pending.clone());
+        tx.send(ScanMessage::ShellDotfileFinished {
+            vm: "rust".into(),
+            result: Err("ssh upload failed".into()),
+        })
+        .unwrap();
+        let (_, effects, received) = drain_scan_tracking(&mut app, &rx);
+        assert!(received);
+        assert!(
+            effects.is_empty(),
+            "the attach resumes on decision, never on the upload result: {effects:?}"
+        );
+        assert_eq!(app.pending_shell_dotfile_attach, Some(pending));
+        let (text, level) = toast(&app);
+        assert_eq!(level, ToastLevel::Error);
+        assert!(text.contains("ssh upload failed"), "{text}");
     }
 
     #[test]

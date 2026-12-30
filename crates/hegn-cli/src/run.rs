@@ -17,6 +17,7 @@ use super::commands::logs::logs_command;
 use super::commands::network::network_command;
 use super::commands::profile::profile_command;
 use super::commands::project::project_command;
+use super::commands::shell::shell_command;
 use super::commands::skill::skill_command;
 use super::commands::snapshot::snapshot_command;
 use super::commands::update::update_command;
@@ -130,6 +131,7 @@ fn dispatch(command: Commands, config: Config, json: bool) -> Result<i32> {
         Commands::Skills { command } => skill_command(command, config, json),
         Commands::Images { command } => image_command(command, config, json),
         Commands::Update { command } => update_command(command, config, json),
+        Commands::Shell { command } => shell_command(command, config, json),
         Commands::Network { command } => network_command(command, config, json),
         Commands::Doctor {
             fix,

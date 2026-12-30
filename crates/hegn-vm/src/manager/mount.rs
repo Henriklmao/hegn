@@ -899,7 +899,6 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use chrono::Utc;
-    use hegn_config::Harness;
     use hegn_config::vm::VmConfig;
 
     use crate::manager::test_support::config_with_assets;
@@ -913,7 +912,7 @@ mod tests {
     fn test_vm() -> VmConfig {
         let mut vm = VmConfig {
             name: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             ..VmConfig::default()
         };
         vm.network_index = Some(0);
@@ -926,7 +925,7 @@ mod tests {
             project: PathBuf::from("/projects/demo"),
             workspace: PathBuf::from("/projects/demo"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: 0,
             vm_binary: None,

@@ -212,10 +212,9 @@ mod tests {
     }
 
     fn save_vm(config: &Config, name: &str) {
-        use hegn_config::Harness;
         use hegn_config::vm::{VmConfig, VmStore};
 
-        let vm = VmConfig::from_config(config, name, Some(Harness::Shell));
+        let vm = VmConfig::from_config(config, name, None);
         VmStore::new(config).save(&vm).unwrap();
     }
 

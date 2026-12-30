@@ -1156,12 +1156,14 @@ mod tests {
     use super::*;
     use crate::manager::SessionRecord;
     use crate::manager::test_support::{config_with_assets, manager};
+    use crate::manager::update_lock::test_support::{
+        retry_update_lock_contention, wait_until_not_in_progress,
+    };
     use chrono::Utc;
     use hegn_agent::update::{
         ApplyOutcome as StoredApplyOutcome, HarnessUpdate, HelperReady, PackageSummary,
         ToolchainUpdate, UPDATE_HELPER_VERSION, UpdateState,
     };
-    use hegn_config::Harness;
     use std::fs;
     use std::io::Write as _;
 
@@ -1175,7 +1177,7 @@ mod tests {
             project: dir.join("project"),
             workspace: dir.join("project"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             vm_binary: Some(PathBuf::from("/definitely/missing/cloud-hypervisor")),
@@ -1350,7 +1352,7 @@ mod tests {
         let manager = manager(config_with_assets(dir.path()), dir.path());
         let err = manager.update_rollback().unwrap_err().to_string();
         assert!(err.contains("no update backup available"), "{err}");
-        assert!(!update_lock::in_progress(&manager.paths()));
+        wait_until_not_in_progress(&manager.paths());
     }
 
     #[test]
@@ -1374,7 +1376,7 @@ mod tests {
             update_state::load(manager.config(), manager.vm()).unwrap(),
             outcome.state
         );
-        assert!(!update_lock::in_progress(&manager.paths()));
+        wait_until_not_in_progress(&manager.paths());
     }
 
     #[test]
@@ -1383,7 +1385,8 @@ mod tests {
         let config = config_with_assets(dir.path());
         let manager = running_manager(config.clone(), dir.path());
 
-        let outcome = manager.update_check(CheckSource::Start).unwrap();
+        let outcome =
+            retry_update_lock_contention(|| manager.update_check(CheckSource::Start)).unwrap();
         assert!(!outcome.helper_ready);
         assert!(
             outcome
@@ -1407,7 +1410,8 @@ mod tests {
         )
         .unwrap();
 
-        let outcome = manager.update_check(CheckSource::Idle).unwrap();
+        let outcome =
+            retry_update_lock_contention(|| manager.update_check(CheckSource::Idle)).unwrap();
         assert!(!outcome.helper_ready);
         assert!(
             outcome
@@ -1431,7 +1435,7 @@ mod tests {
             .to_string();
         assert!(err.contains("helper"), "{err}");
         assert!(err.contains("not installed"), "{err}");
-        assert!(!update_lock::in_progress(&manager.paths()));
+        wait_until_not_in_progress(&manager.paths());
     }
 
     #[test]

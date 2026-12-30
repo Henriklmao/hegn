@@ -38,6 +38,7 @@ impl ConfigPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigField {
     Harness,
+    Shell,
     Vcpus,
     Memory,
     MaxRootfs,
@@ -75,6 +76,7 @@ pub enum ConfigField {
     VmsDir,
     TemplatesDir,
     ProfilesDir,
+    ShellDir,
     ExtraPackages,
     /// Host-loopback LLM endpoints exposed through the guarded network.
     LocalEndpoints,
@@ -121,6 +123,7 @@ impl ConfigField {
     pub fn label(self) -> &'static str {
         match self {
             Self::Harness => "Harness",
+            Self::Shell => "Shell",
             Self::Vcpus => "vCPUs",
             Self::Memory => "Memory (MiB)",
             Self::MaxRootfs => "Max rootfs (GiB)",
@@ -155,6 +158,7 @@ impl ConfigField {
             Self::VmsDir => "VMs dir",
             Self::TemplatesDir => "Templates dir",
             Self::ProfilesDir => "Profiles dir",
+            Self::ShellDir => "Shell dir",
             Self::ExtraPackages => "Extra packages",
             Self::LocalEndpoints => "Endpoints (name=port)",
             Self::FileManager => "File manager",
@@ -177,6 +181,7 @@ impl ConfigField {
     pub fn kind(self) -> FieldKind {
         match self {
             Self::Harness
+            | Self::Shell
             | Self::RootfsFormat
             | Self::Network
             | Self::Security
@@ -267,6 +272,7 @@ impl ConfigField {
                 | Self::VmsDir
                 | Self::TemplatesDir
                 | Self::ProfilesDir
+                | Self::ShellDir
         )
     }
 }
@@ -283,6 +289,7 @@ pub enum ConfigRow {
 const GENERAL_ROWS: &[ConfigRow] = &[
     ConfigRow::Group("Runtime"),
     ConfigRow::Field(ConfigField::Harness),
+    ConfigRow::Field(ConfigField::Shell),
     ConfigRow::Field(ConfigField::Vcpus),
     ConfigRow::Field(ConfigField::Memory),
     ConfigRow::Field(ConfigField::AutoBranch),
@@ -328,6 +335,7 @@ const GENERAL_ROWS: &[ConfigRow] = &[
     ConfigRow::Field(ConfigField::VmsDir),
     ConfigRow::Field(ConfigField::TemplatesDir),
     ConfigRow::Field(ConfigField::ProfilesDir),
+    ConfigRow::Field(ConfigField::ShellDir),
     ConfigRow::Group("Packages"),
     ConfigRow::Field(ConfigField::ExtraPackages),
 ];
@@ -370,6 +378,7 @@ const UPDATES_ROWS: &[ConfigRow] = &[
 const VM_ROWS: &[ConfigRow] = &[
     ConfigRow::Group("Runtime"),
     ConfigRow::Field(ConfigField::Harness),
+    ConfigRow::Field(ConfigField::Shell),
     ConfigRow::Field(ConfigField::Vcpus),
     ConfigRow::Field(ConfigField::Memory),
     ConfigRow::Field(ConfigField::Security),
@@ -482,6 +491,26 @@ mod tests {
         let form = ConfigForm::vm(vm, config);
         assert_eq!(form.pages(), &[super::ConfigPage::General]);
         assert_eq!(form.value(super::ConfigField::LocalEndpoints), "—");
+    }
+
+    #[test]
+    fn shell_fields_are_listed_on_the_expected_forms() {
+        assert_eq!(
+            super::row_of(super::ConfigKind::Global, super::ConfigField::Shell),
+            Some(2)
+        );
+        assert!(
+            super::row_of(super::ConfigKind::Global, super::ConfigField::ShellDir).is_some(),
+            "the global form edits shell_dir"
+        );
+        assert!(
+            super::row_of(super::ConfigKind::Vm, super::ConfigField::Shell).is_some(),
+            "the VM form selects its own shell"
+        );
+        assert!(
+            super::row_of(super::ConfigKind::Vm, super::ConfigField::ShellDir).is_none(),
+            "shell_dir is host-wide"
+        );
     }
 
     #[test]

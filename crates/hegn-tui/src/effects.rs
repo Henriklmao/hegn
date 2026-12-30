@@ -21,15 +21,16 @@ use ratatui::backend::CrosstermBackend;
 
 use crate::App;
 use crate::jobs::{
-    CreateVmRequest, spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm,
-    spawn_clone, spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
-    spawn_mount_vm, spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm,
-    spawn_stop_vm, spawn_suspend_vm, spawn_unassign_project, spawn_update_apply,
-    spawn_update_check,
+    CreateVmRequest, spawn_apply_shell_dotfile, spawn_apply_vm, spawn_assign_project,
+    spawn_attach_ssh, spawn_attach_vm, spawn_clone, spawn_create_vm, spawn_delete_vm,
+    spawn_fork_workspace, spawn_image_download, spawn_mount_vm, spawn_restore_snapshot, spawn_scan,
+    spawn_set_primary, spawn_start_vm, spawn_stop_vm, spawn_suspend_vm, spawn_unassign_project,
+    spawn_update_apply, spawn_update_check,
 };
 use crate::launch::launch_agent;
 use crate::messages::ScanMessage;
 use crate::terminal::with_suspended_terminal;
+use hegn_config::Shell;
 use hegn_config::vm::{SshUser, VmConfig, VmStore};
 use hegn_project::{ProjectKind, ProjectRegistry};
 use hegn_session::ssh::{SshIdentity, SshTarget, TitleGuard};
@@ -72,6 +73,8 @@ pub(super) fn delete_project_entry(
 pub(super) struct SshSession {
     pub(super) target: SshTarget,
     pub(super) title: String,
+    /// Login shell configured for the VM; drives shell-specific remote syntax.
+    pub(super) shell: Shell,
 }
 
 /// Host terminal title for an external SSH session: `hegn: <vm> · <project>`.
@@ -130,7 +133,7 @@ pub(super) fn ssh_session_from_record(
             .map(|name| name.to_string_lossy().into_owned())
             .filter(|name| !name.is_empty())
             .unwrap_or_default(),
-        harness: record.harness.label().to_string(),
+        harness: record.harness,
         workspace: project.display().to_string(),
         herdr_bridge: config.launch.herdr_agent_bridge,
     };
@@ -145,6 +148,7 @@ pub(super) fn ssh_session_from_record(
     Ok(SshSession {
         target,
         title: ssh_session_title(vm, Some(project)),
+        shell: vm_config.shell,
     })
 }
 
@@ -257,20 +261,15 @@ pub(super) fn prepare_ssh_session(
 /// Return the remote command that starts an interactive shell in `guest_path`.
 ///
 /// This mirrors the CLI's project-aware attach without pulling the CLI module
-/// into the TUI. A path that came from the VM membership is still quoted.
-fn project_shell_command(guest_path: &str) -> String {
-    format!(
-        "cd {} && exec \"${{SHELL:-/bin/sh}}\" -l",
-        hegn_shared::text::shell_quote(guest_path)
-    )
+/// into the TUI. The shell-specific `cd` guard and `exec` syntax come from
+/// `hegn_session::shell`, so bash, zsh and fish all get valid commands.
+fn project_shell_command(shell: Shell, guest_path: &str) -> Option<String> {
+    hegn_session::shell::session_command(shell, Some(guest_path), None)
 }
 
 /// Anchor a one-off SSH command in the guest project directory.
-fn project_command(guest_path: &str, command: &str) -> String {
-    format!(
-        "cd {} && {command}",
-        hegn_shared::text::shell_quote(guest_path)
-    )
+fn project_command(shell: Shell, guest_path: &str, command: &str) -> String {
+    hegn_session::shell::cwd_command(shell, guest_path, Some(command))
 }
 
 /// Attach the Herdr agent hint implied by an unprefixed launch command.
@@ -300,13 +299,17 @@ pub(super) fn attach_ssh_session(
     guest_path: Option<&str>,
     command: Option<&str>,
 ) -> Result<()> {
-    let SshSession { target, title } = prepare_ssh_session(config, vm, project)?;
+    let SshSession {
+        target,
+        title,
+        shell,
+    } = prepare_ssh_session(config, vm, project)?;
     let remote = match (
         guest_path,
         command.map(str::trim).filter(|command| !command.is_empty()),
     ) {
-        (Some(path), Some(command)) => Some(project_command(path, command)),
-        (Some(path), None) => Some(project_shell_command(path)),
+        (Some(path), Some(command)) => Some(project_command(shell, path, command)),
+        (Some(path), None) => project_shell_command(shell, path),
         (None, Some(command)) => Some(command.to_string()),
         (None, None) => None,
     };
@@ -496,6 +499,13 @@ pub(super) fn handle_effects(
                 let job = app.start_busy(format!("restarting VM {vm}"));
                 spawn_apply_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             }
+            Effect::ApplyShellDotfile { vm } => {
+                app.toast(
+                    format!("uploading shell dotfile to {vm}…"),
+                    ToastLevel::Info,
+                );
+                spawn_apply_shell_dotfile(app.config.clone(), vm, scan_tx.clone());
+            }
             Effect::StopVm { vm } => {
                 let job = app.start_busy(format!("stopping VM {vm}"));
                 spawn_stop_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
@@ -517,6 +527,7 @@ pub(super) fn handle_effects(
             Effect::CreateVm {
                 name,
                 harness,
+                shell,
                 vcpus,
                 memory_mib,
                 profiles,
@@ -527,6 +538,7 @@ pub(super) fn handle_effects(
                     CreateVmRequest {
                         name,
                         harness,
+                        shell,
                         vcpus,
                         memory_mib,
                         profiles,
@@ -830,7 +842,7 @@ mod tests {
         let mut vm = hegn_config::vm::VmConfig::from_config(
             config,
             "rust",
-            Some(hegn_config::Harness::Shell),
+            Some(hegn_config::Harness::Opencode),
         );
         vm.network_index = index;
         vm.ssh_user = user;
@@ -856,7 +868,7 @@ mod tests {
             project: project.to_path_buf(),
             workspace: project.to_path_buf(),
             vm: "rust".into(),
-            harness: hegn_config::Harness::Shell,
+            harness: Some(hegn_config::Harness::Opencode),
             started_at: chrono::Utc::now(),
             vm_pid: 1,
             vm_binary: None,
@@ -917,6 +929,30 @@ mod tests {
     }
 
     #[test]
+    fn project_commands_follow_the_configured_shell_syntax() {
+        assert_eq!(
+            project_command(Shell::Bash, "/projects/a b", "opencode"),
+            "cd '/projects/a b' 2>/dev/null || { printf '%s\\n' 'hegn: /projects/a b is not available' >&2; }; opencode"
+        );
+        assert_eq!(
+            project_shell_command(Shell::Bash, "/projects/demo").unwrap(),
+            "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' >&2; }; exec \"${SHELL:-/bin/sh}\" -l"
+        );
+        assert_eq!(
+            project_command(Shell::Fish, "/projects/a b", "opencode"),
+            "cd '/projects/a b' 2>/dev/null; or printf '%s\\n' 'hegn: /projects/a b is not available' >&2; opencode"
+        );
+        assert_eq!(
+            project_shell_command(Shell::Fish, "/projects/demo").unwrap(),
+            "cd /projects/demo 2>/dev/null; or printf '%s\\n' 'hegn: /projects/demo is not available' >&2; exec $SHELL -l"
+        );
+        assert_eq!(
+            project_command(Shell::Zsh, "/projects/demo", "opencode"),
+            project_command(Shell::Bash, "/projects/demo", "opencode")
+        );
+    }
+
+    #[test]
     fn a_complete_record_resolves_to_an_ssh_target() {
         if !keygen_available() {
             eprintln!("skipping: ssh-keygen is not installed");
@@ -945,7 +981,35 @@ mod tests {
             config.vms_dir.join("rust/ssh/known_hosts")
         );
         assert!(session.target.env.herdr_bridge);
+        assert_eq!(session.shell, Shell::Bash);
+        assert_eq!(
+            session.target.env.harness,
+            Some(hegn_config::Harness::Opencode)
+        );
         assert_eq!(session.title, "hegn: rust · demo");
+    }
+
+    #[test]
+    fn ssh_session_carries_the_vm_configured_shell() {
+        if !keygen_available() {
+            eprintln!("skipping: ssh-keygen is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let mut vm = write_vm_config(&config, Some(0), Some(SshUser::Hegn));
+        vm.shell = Shell::Fish;
+        VmStore::new(&config).save(&vm).unwrap();
+        SshIdentity::new(&config.vms_dir, "rust").ensure().unwrap();
+        let record = session_record(
+            Path::new("/projects/demo"),
+            Some(std::net::Ipv4Addr::new(10, 214, 0, 2)),
+            Some("hegn"),
+        );
+
+        let session = ssh_session_from_record(&config, "rust", &record, None).unwrap();
+
+        assert_eq!(session.shell, Shell::Fish);
     }
 
     #[test]

@@ -23,7 +23,7 @@ pub fn herdr_agent_for_harness(harness: Harness) -> Option<&'static str> {
         Harness::Codex => Some("codex"),
         Harness::Pi => Some("pi"),
         Harness::GeminiCli => Some("gemini"),
-        Harness::Shell | Harness::PrimeAgent | Harness::Aider => None,
+        Harness::PrimeAgent | Harness::Aider => None,
     }
 }
 
@@ -204,7 +204,6 @@ mod tests {
         assert_eq!(herdr_agent_for_harness(Harness::Codex), Some("codex"));
         assert_eq!(herdr_agent_for_harness(Harness::Pi), Some("pi"));
         assert_eq!(herdr_agent_for_harness(Harness::GeminiCli), Some("gemini"));
-        assert_eq!(herdr_agent_for_harness(Harness::Shell), None);
         assert_eq!(herdr_agent_for_harness(Harness::PrimeAgent), None);
         assert_eq!(herdr_agent_for_harness(Harness::Aider), None);
     }

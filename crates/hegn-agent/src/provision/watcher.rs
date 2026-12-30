@@ -89,7 +89,7 @@ fn sanitize_message(value: &str) -> String {
 /// Interpolated progress for the TUI and CLI notifications.
 #[derive(Debug, Clone)]
 pub struct ProvisionProgress {
-    harness: Harness,
+    harness: Option<Harness>,
     stages: Vec<(Stage, Duration)>,
     current: usize,
     started: Instant,
@@ -110,7 +110,7 @@ impl ProvisionProgress {
     }
 
     pub fn harness_label(&self) -> &'static str {
-        self.harness.label()
+        self.harness.map(Harness::label).unwrap_or("none")
     }
 
     pub fn advance(&mut self, stage: Stage) {
@@ -338,7 +338,7 @@ mod tests {
 
     #[test]
     fn progress_is_interpolated_between_known_stages() {
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mut progress = ProvisionProgress::new(&plan);
         assert_eq!(progress.stage_label(), Stage::Prepare.label());
         progress.advance(Stage::Packages);
@@ -356,7 +356,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.log");
         std::fs::write(&path, b"booting\n").unwrap();
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mut watcher = ProvisionWatcher::open(&path, &plan).unwrap();
         assert!(watcher.poll().unwrap().is_empty());
 
@@ -423,7 +423,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.log");
         std::fs::write(&path, b"").unwrap();
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mut watcher = ProvisionWatcher::open(&path, &plan).unwrap();
 
         let mut log = std::fs::OpenOptions::new()
@@ -447,7 +447,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.log");
         std::fs::write(&path, vec![b'a'; 200]).unwrap();
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mut watcher = ProvisionWatcher::open(&path, &plan).unwrap();
         assert!(watcher.poll().unwrap().is_empty());
 
@@ -466,7 +466,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.log");
         std::fs::write(&path, b"").unwrap();
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mut watcher = ProvisionWatcher::open(&path, &plan).unwrap();
 
         let mut log = std::fs::OpenOptions::new()
@@ -492,15 +492,16 @@ mod tests {
 
     #[test]
     fn progress_only_advances_forward_to_known_stages() {
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mut progress = ProvisionProgress::new(&plan);
         progress.advance(Stage::Harness);
         assert_eq!(progress.stage_label(), Stage::Harness.label());
         progress.advance(Stage::Prepare);
         assert_eq!(progress.stage_label(), Stage::Harness.label());
 
-        let shell = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
-        let mut progress = ProvisionProgress::new(&shell);
+        let none = ProvisionPlan::new(None, &[]).unwrap();
+        let mut progress = ProvisionProgress::new(&none);
+        assert_eq!(progress.harness_label(), "none");
         progress.advance(Stage::Node);
         assert_eq!(progress.stage_label(), Stage::Prepare.label());
         progress.finish();

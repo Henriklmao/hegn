@@ -396,6 +396,10 @@ impl VmManager {
         let deadline = Instant::now() + Duration::from_secs(120);
         let mut last: Option<String> = None;
         while Instant::now() < deadline {
+            if !self.is_running() {
+                identity.remove_known_hosts().ok();
+                bail!("VM '{}' exited while waiting for SSH", self.vm.name);
+            }
             // `accept-new` cannot replace an existing entry. Clearing the
             // cache before each probe also covers a host-key rotation that
             // happens between two probes.
@@ -433,7 +437,7 @@ impl VmManager {
         }
         identity.remove_known_hosts().ok();
         bail!(
-            "VM '{}' restarted, but SSH did not become ready: {}. Use 'hegn attach --vm {} --serial' \
+            "VM '{}' is running, but SSH did not become ready: {}. Use 'hegn attach --vm {} --serial' \
              if the guest did not boot.",
             self.vm.name,
             last.as_deref().unwrap_or("no probe completed"),
@@ -508,6 +512,27 @@ impl VmManager {
         }
         self.wait_for_guest_ssh(&outcome.report)
     }
+
+    /// Wait until a VM that another worker is starting accepts SSH connections.
+    ///
+    /// Unlike [`Self::ensure_ssh_ready`], this never boots a stopped VM: a
+    /// worker waiting for an attach-started VM must not race the attach that
+    /// owns the boot and its progress. Returns an error when the VM is still
+    /// not running at `timeout` (the SSH probe adds its own deadline once the
+    /// VM runs) or when the VM exits before SSH becomes ready.
+    pub fn wait_for_ssh_running(&self, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if self.is_running() {
+                let report = self.status()?;
+                return self.wait_for_ssh(&report, false);
+            }
+            if Instant::now() >= deadline {
+                bail!("VM '{}' is not running", self.vm.name);
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
 }
 
 /// True when the serial log shows cloud-init's final stage.
@@ -555,7 +580,6 @@ mod tests {
 
     use super::*;
     use crate::manager::test_support::{config_with_assets, manager};
-    use hegn_config::Harness;
     use hegn_config::vm::VmConfig;
     use hegn_session::ssh::SshIdentity;
 
@@ -604,6 +628,21 @@ mod tests {
     }
 
     #[test]
+    fn wait_for_ssh_running_refuses_to_boot_a_stopped_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let manager = manager(config, dir.path());
+        let error = manager
+            .wait_for_ssh_running(Duration::ZERO)
+            .expect_err("a stopped VM must not be started by the non-booting wait");
+        assert!(error.to_string().contains("is not running"), "{error:#}");
+        assert!(
+            !manager.is_running(),
+            "the wait must not boot the VM itself"
+        );
+    }
+
+    #[test]
     fn running_state_ignores_a_forged_vm_binary() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_assets(dir.path());
@@ -617,7 +656,7 @@ mod tests {
             project: dir.path().join("project"),
             workspace: dir.path().join("project"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             vm_binary: Some(PathBuf::from("/definitely/missing/cloud-hypervisor")),

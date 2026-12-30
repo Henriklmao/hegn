@@ -286,7 +286,8 @@ mod tests {
     fn provisioning_progress_names_the_harness_and_stage() {
         let (_dir, mut app) = app();
         let plan =
-            hegn_agent::provision::ProvisionPlan::new(hegn_config::Harness::Opencode, &[]).unwrap();
+            hegn_agent::provision::ProvisionPlan::new(Some(hegn_config::Harness::Opencode), &[])
+                .unwrap();
         let mut progress = hegn_agent::provision::ProvisionProgress::new(&plan);
         progress.advance(hegn_agent::provision::Stage::Packages);
         app.set_provision_progress(progress);
@@ -318,7 +319,8 @@ mod tests {
         app.projects[0].path = path.clone();
         app.vms = vec![hegn_vm::registry::VmSummary {
             name: "rust".into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 1,
             project: path.clone(),

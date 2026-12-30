@@ -3,28 +3,31 @@
 //! The argument list is fixed: the host's own `ssh_config` is ignored
 //! (`-F /dev/null`), only the per-VM identity is offered, agent and forwarding
 //! are disabled, and host keys are accepted on first use. The guest receives
-//! the session context through the four `HEGN_*` environment variables.
+//! the session context through the `HEGN_*` environment variables.
 //!
 //! Errors are classified from SSH's stderr so callers can tell a VM that has
 //! not booted sshd yet from a stale guest key or a changed host key.
 
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::{IsTerminal, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use hegn_config::{Harness, Shell};
+
 use super::SshError;
 use crate::herdr_bridge::{HerdrReporter, herdr_pane_context, run_pty_proxy};
+use crate::shell::dotfile_upload_command;
 
 /// Guest-side session context forwarded through `SendEnv`.
 #[derive(Debug, Clone, Default)]
 pub struct GuestEnv {
     pub vm: String,
     pub project: String,
-    pub harness: String,
+    pub harness: Option<Harness>,
     pub workspace: String,
     pub herdr_bridge: bool,
 }
@@ -213,6 +216,64 @@ impl SshTarget {
         self.exit_code(status)
     }
 
+    /// Install a shell rc dotfile into the guest home over a one-shot SSH
+    /// connection, writing stdin to a temp file and atomically replacing the
+    /// target with mode 0600.
+    pub fn upload_shell_dotfile(&self, shell: Shell, contents: &[u8]) -> Result<(), SshError> {
+        self.upload_shell_dotfile_with_program(Path::new("ssh"), shell, contents)
+    }
+
+    /// [`Self::upload_shell_dotfile`] with an explicit client binary, for tests.
+    pub fn upload_shell_dotfile_with_program(
+        &self,
+        program: &Path,
+        shell: Shell,
+        contents: &[u8],
+    ) -> Result<(), SshError> {
+        let remote = dotfile_upload_command(shell);
+        let mut command = Command::new(program);
+        command.args(self.base_args(false, Some(&remote)));
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        self.apply_env(&mut command);
+
+        let mut child = command
+            .spawn()
+            .map_err(|error| client_error(program, error))?;
+        let stdin = child.stdin.take();
+        let (output, write_result) = std::thread::scope(|scope| {
+            let writer = scope.spawn(move || -> std::io::Result<()> {
+                if let Some(mut stdin) = stdin {
+                    stdin.write_all(contents)?;
+                }
+                Ok(())
+            });
+            let output = child
+                .wait_with_output()
+                .map_err(|error| client_error(program, error));
+            let write_result = writer
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
+            (output, write_result)
+        });
+        let output = output?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return Err(self
+                .classified_error(classify_stderr(&stderr))
+                .unwrap_or(SshError::Transport { stderr }));
+        }
+        if let Err(error) = write_result {
+            return Err(SshError::Io {
+                path: program.to_path_buf(),
+                source: error,
+            });
+        }
+        Ok(())
+    }
+
     /// Translate the client's exit status into the remote session result.
     fn exit_code(&self, status: ExitStatus) -> Result<i32, SshError> {
         if let Some(code) = status.code() {
@@ -294,6 +355,8 @@ impl SshTarget {
 
     /// Forward only non-empty context and scrub inherited `HEGN_*` variables
     /// from the host environment so stale values never leak into the guest.
+    /// `HEGN_HARNESS` is always forwarded, using `"none"` when no harness is
+    /// configured.
     fn apply_env(&self, command: &mut Command) {
         self.apply_env_with_bridge(command, self.env.herdr_bridge);
     }
@@ -302,7 +365,6 @@ impl SshTarget {
         for (name, value) in [
             ("HEGN_VM", &self.env.vm),
             ("HEGN_PROJECT", &self.env.project),
-            ("HEGN_HARNESS", &self.env.harness),
             ("HEGN_WORKSPACE", &self.env.workspace),
         ] {
             if !value.is_empty() {
@@ -311,6 +373,8 @@ impl SshTarget {
                 command.env_remove(name);
             }
         }
+        let harness = self.env.harness.map(Harness::label).unwrap_or("none");
+        command.env("HEGN_HARNESS", harness);
         if herdr_bridge {
             command.env("HEGN_HERDR_BRIDGE", "1");
         } else {
@@ -722,13 +786,7 @@ mod tests {
     }
 
     fn write_fake(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
-        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(&path, permissions).unwrap();
-        path
+        crate::test_support::write_script(dir, name, body)
     }
 
     fn env_value(command: &Command, key: &str) -> Option<Option<String>> {
@@ -835,5 +893,143 @@ mod tests {
             target.interactive_with_program(&program, None),
             Err(SshError::TransportAfterConnect { .. })
         ));
+    }
+
+    #[test]
+    fn probe_always_forwards_harness_label_or_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("env");
+        let program = write_fake(
+            dir.path(),
+            "fake-ssh",
+            &format!(
+                "printf '%s' \"${{HEGN_HARNESS-unset}}\" > '{}'\n",
+                output.display()
+            ),
+        );
+
+        let mut unset = target("hegn");
+        unset.env.vm = String::new();
+        unset.probe_with_program(&program).unwrap();
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "none");
+
+        let mut with_harness = target("hegn");
+        with_harness.env.harness = Some(Harness::ClaudeCode);
+        with_harness.probe_with_program(&program).unwrap();
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "Claude Code");
+    }
+
+    #[test]
+    fn upload_shell_dotfile_args_stdin_and_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let args_file = dir.path().join("args");
+        let program = write_fake(
+            dir.path(),
+            "fake-ssh",
+            &format!(
+                "printf '%s\\n' \"$@\" > '{args}'\n\
+                 last=\"\"\n\
+                 for arg in \"$@\"; do last=\"$arg\"; done\n\
+                 HOME='{home}'\n\
+                 export HOME\n\
+                 sh -c \"$last\"\n",
+                args = args_file.display(),
+                home = home.display(),
+            ),
+        );
+        let contents = b"set -gx HEGN_TEST 'ok'\n";
+        let target = target("hegn");
+
+        target
+            .upload_shell_dotfile_with_program(&program, Shell::Fish, contents)
+            .unwrap();
+
+        let recorded = std::fs::read_to_string(&args_file).unwrap();
+        let args: Vec<&str> = recorded.lines().collect();
+        assert!(args.contains(&"-T"));
+        assert!(!args.contains(&"-t"));
+        assert_eq!(*args.last().unwrap(), dotfile_upload_command(Shell::Fish));
+        assert!(args.last().unwrap().starts_with("/bin/sh -c '"));
+
+        let target_path = home.join(".config/fish/config.fish");
+        assert_eq!(std::fs::read(&target_path).unwrap(), contents);
+        let mode = std::fs::metadata(&target_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let leftovers: Vec<_> = std::fs::read_dir(target_path.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with(".hegn-dotfile."))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn upload_shell_dotfile_reports_classified_and_transport_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let denied = write_fake(
+            dir.path(),
+            "denied-ssh",
+            "cat >/dev/null\necho 'hegn@10.0.0.2: Permission denied (publickey).' >&2\nexit 255\n",
+        );
+        let target = target("hegn");
+        let result = target.upload_shell_dotfile_with_program(&denied, Shell::Bash, b"x");
+        assert!(
+            matches!(result, Err(SshError::PermissionDenied { .. })),
+            "unexpected upload result: {result:?}"
+        );
+
+        let broken = write_fake(
+            dir.path(),
+            "broken-ssh",
+            "echo 'remote write failed' >&2\nexit 1\n",
+        );
+        // Large contents force the stdin writer to observe a broken pipe while
+        // the client still drains stderr and classifies the failure.
+        let big = vec![b'x'; 1024 * 1024];
+        match target.upload_shell_dotfile_with_program(&broken, Shell::Zsh, &big) {
+            Err(SshError::Transport { stderr }) => {
+                assert_eq!(stderr, "remote write failed");
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_shell_dotfile_drains_verbose_stderr_while_writing_stdin() {
+        let dir = tempfile::tempdir().unwrap();
+        let count_file = dir.path().join("stdin-bytes");
+        let program = write_fake(
+            dir.path(),
+            "loud-ssh",
+            &format!(
+                "i=0\n\
+                 while [ \"$i\" -lt 2000 ]; do\n\
+                   printf '%s' 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx' >&2\n\
+                   i=$((i+1))\n\
+                 done\n\
+                 cat | wc -c > '{}'\n\
+                 exit 0\n",
+                count_file.display()
+            ),
+        );
+        let contents = vec![b'x'; 1024 * 1024];
+        let target = target("hegn");
+        target
+            .upload_shell_dotfile_with_program(&program, Shell::Bash, &contents)
+            .unwrap();
+        let written: usize = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert_eq!(written, contents.len());
     }
 }
