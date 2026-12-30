@@ -154,6 +154,35 @@ host over the profile share:
 
 ---
 
+## Herdr agent status sideband
+
+herdr pane reporting never gives the guest access to the host herdr socket. The host starts
+`ssh` under a local PTY proxy only when `launch.herdr_agent_bridge` is enabled (default) and the
+session runs inside herdr with a host `HERDR_PANE_ID`; it forwards `HEGN_HERDR_BRIDGE=1` with
+`SendEnv` and strips `\x1b]7337;hegn-herdr;v1;<json>\x07` from the output stream before forwarding
+it to the terminal. No nftables rule, `AllowTcpForwarding`, or virtiofs export is added; the
+sideband rides the existing SSH PTY and works with `network = "off"`.
+
+- **Guest side.** `/usr/local/bin/hegn-herdr-notify` exits immediately unless
+  `HEGN_HERDR_BRIDGE=1` and `/dev/tty` is writable. It accepts only the fixed `state`/`release`
+  operations, the hard-coded herdr agent allowlist and the `idle|working|blocked|done` states,
+  and writes only the OSC sequence to `/dev/tty` (stdout and stderr are untouched).
+  `/etc/profile.d/hegn-herdr.sh` is active only in interactive shells with the bridge env var;
+  the OpenCode plugin and the Claude hooks write the same fixed agent id through a try/catch /
+  best-effort path. The Claude merge script refuses symlinked `.claude`/settings files and keeps
+  existing user hooks.
+- **Host side.** The parser removes only complete sequences with the exact OSC 7337 prefix,
+  enforces a 512-byte bound, and deserializes a strict tagged JSON enum with unknown fields
+  rejected. Agent names and states are a hard allowlist; the host always reports with its own
+  `HERDR_PANE_ID` and monotonic `--seq`, never a guest-supplied pane/source id, and releases the
+  agent on disconnect. Malformed, oversized or unknown sequences are stripped and ignored.
+- **Kill switch.** Setting `launch.herdr_agent_bridge = false` keeps the host in normal
+  `Stdio::inherit` mode and stops sending `HEGN_HERDR_BRIDGE`; every guest hook then no-ops.
+  A compromised guest can print arbitrary bytes to its own PTY regardless, but cannot reach the
+  host herdr socket or supply arbitrary arguments to the herdr CLI.
+
+---
+
 ## Input that bypasses the guardrails
 
 - **SSH sessions & `--serial`:** `hegn attach`, `hegn open`, herdr/tmux tabs, and `--serial` send
