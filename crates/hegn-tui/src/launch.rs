@@ -92,9 +92,10 @@ pub(super) fn launch_agent(
             command,
             cwd,
             label,
+            herdr_agent,
         } => {
             // The parent TUI keeps running: the new tab takes over.
-            match launch::spawn_herdr_tab(&command, &cwd, &label) {
+            match launch::spawn_herdr_tab(&command, &cwd, &label, herdr_agent.as_deref()) {
                 Ok(()) => app.toast(format!("opened tab: {label}"), ToastLevel::Info),
                 Err(err) => app.toast(format!("herdr launch failed: {err:#}"), ToastLevel::Error),
             }
@@ -154,8 +155,9 @@ pub(super) fn attach_multiplexed(
             command,
             cwd,
             label,
+            herdr_agent,
         } => {
-            launch::spawn_herdr_tab(&command, &cwd, &label)?;
+            launch::spawn_herdr_tab(&command, &cwd, &label, herdr_agent.as_deref())?;
             Ok(format!("opened tab: {label}"))
         }
         other => anyhow::bail!("integration resolved to an unsupported attach action: {other:?}"),
