@@ -14,9 +14,11 @@ use hegn_tui_app::app::{ActionId, App, Focus, FooterHit, Screen};
 use super::theme::{ACCENT, MUTED, ON_ACCENT};
 
 /// Below this width the footer wraps onto two rows.
-pub(crate) const FOOTER_WRAP_WIDTH: u16 = 70;
+pub(crate) const FOOTER_WRAP_WIDTH: u16 = 76;
 /// Below this width only the global actions remain.
 pub(crate) const FOOTER_GLOBAL_ONLY_WIDTH: u16 = 50;
+/// Below this width the footer uses compact chips without `<key>` padding.
+pub(crate) const FOOTER_PADDED_MIN_WIDTH: u16 = 100;
 
 /// Height reserved for the footer at `width`.
 pub(crate) fn footer_height(width: u16) -> u16 {
@@ -140,9 +142,10 @@ pub(crate) fn render_footer(frame: &mut Frame, app: &App, area: Rect) -> Vec<Foo
     }
     let mut hits = Vec::new();
     let globals = global_actions(app);
-    // The padded chips need up to 89 columns on the VM screen; below that the
-    // compact form keeps every action visible on one line down to 70 columns.
-    let compact = area.width < 89;
+    // The padded chips need up to 100 columns on the VM screen; below that the
+    // compact form keeps every action visible on one line down to the wrap
+    // width, and wraps onto two rows below it.
+    let compact = area.width < FOOTER_PADDED_MIN_WIDTH;
     if area.width < FOOTER_GLOBAL_ONLY_WIDTH {
         let mut spans = Vec::new();
         let mut x = area.x;
@@ -515,12 +518,56 @@ mod tests {
     }
 
     #[test]
-    fn footer_wraps_onto_two_rows_below_seventy_columns() {
+    fn footer_wraps_onto_two_rows_below_the_wrap_width() {
         let (_dir, app) = app();
         let (text, hits) = render_sized(&app, 60, 20);
         let rows: std::collections::BTreeSet<u16> =
             hits.footer.iter().map(|hit| hit.rect.y).collect();
         assert_eq!(rows.len(), 2, "tabs and globals use separate rows:\n{text}");
+    }
+
+    #[test]
+    fn footer_keeps_every_global_action_visible_on_every_screen() {
+        let (_dir, mut app) = app();
+        let widths = [40, 44, 50, 60, 70, 75, 76, 80, 89, 99, 100, 120];
+        for screen in [Screen::Dashboard, Screen::Project, Screen::Vm] {
+            app.screen = screen;
+            for width in widths {
+                let (text, hits) = render_sized(&app, width, 24);
+                let globals = match screen {
+                    Screen::Dashboard => ("Quit", ActionId::Quit),
+                    Screen::Project | Screen::Vm => ("Back", ActionId::Back),
+                };
+                for action in [
+                    ActionId::Palette,
+                    ActionId::OpenFileManager,
+                    ActionId::Help,
+                    globals.1,
+                ] {
+                    assert!(
+                        hits.footer.iter().any(|hit| hit.action == action),
+                        "missing {action:?} on {screen:?} at {width} cols:\n{text}"
+                    );
+                }
+                assert!(
+                    text.contains("files"),
+                    "{screen:?} at {width} cols:\n{text}"
+                );
+                if width >= 50 {
+                    for action in [
+                        ActionId::Pane1,
+                        ActionId::Pane2,
+                        ActionId::Pane3,
+                        ActionId::Pane4,
+                    ] {
+                        assert!(
+                            hits.footer.iter().any(|hit| hit.action == action),
+                            "missing {action:?} on {screen:?} at {width} cols:\n{text}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
