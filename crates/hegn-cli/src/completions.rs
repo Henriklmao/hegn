@@ -1402,6 +1402,34 @@ mod tests {
     }
 
     #[test]
+    fn vm_files_and_unmount_complete_vm_names() {
+        let cmd = built_cli();
+        let vm_cmd = cmd.find_subcommand("vm").expect("vm");
+        for sub in ["files", "unmount"] {
+            let sub_cmd = vm_cmd
+                .find_subcommand(sub)
+                .unwrap_or_else(|| panic!("vm {sub}"));
+            let name = sub_cmd
+                .get_arguments()
+                .find(|arg| arg.get_id().as_str() == "name")
+                .unwrap_or_else(|| panic!("vm {sub} name"));
+            assert_eq!(
+                dynamic_kind(&["vm".to_string(), sub.to_string()], name),
+                Some(CompletionValueKind::Vms)
+            );
+        }
+        for shell in CompletionShell::ALL {
+            let script = generate(shell);
+            for expected in ["files", "unmount"] {
+                assert!(
+                    script.contains(expected),
+                    "{shell:?} script is missing '{expected}'"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn bash_generator_escapes_possible_values() {
         let mut cmd = Command::new("hegn");
         cmd = cmd.arg(
