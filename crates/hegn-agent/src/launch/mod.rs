@@ -21,7 +21,7 @@ pub use command::{LaunchSpec, resolve};
 pub use hegn_config::launch::{
     HARNESS, Integration, LaunchCommand, LaunchConfig, SHELL, safe_selector,
 };
-pub use herdr_agent::{herdr_agent_for_command, herdr_agent_for_harness};
+pub use herdr_agent::{herdr_agent_for_command, herdr_agent_for_harness, is_known_herdr_agent};
 pub use integration::{
     LaunchAction, action, attach_shell_command, herdr_available, spawn_herdr_tab, tab_label,
 };

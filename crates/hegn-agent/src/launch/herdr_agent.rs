@@ -6,6 +6,13 @@
 
 use hegn_config::Harness;
 
+use crate::provision::HERDR_AGENT_IDS;
+
+/// Whether `agent` is one of the Herdr agent ids hegn may emit.
+pub fn is_known_herdr_agent(agent: &str) -> bool {
+    HERDR_AGENT_IDS.contains(&agent)
+}
+
 /// Herdr agent identifier for a harness.
 ///
 /// Harnesses without an officially recognized Herdr agent id return `None`.
