@@ -95,6 +95,12 @@ state from the guest to herdr without giving the guest access to the host herdr 
   `HEGN_HERDR_BRIDGE=1` with `SendEnv`. Guest hooks write only the OSC sequence
   `\x1b]7337;hegn-herdr;v1;<json>\x07` to `/dev/tty`; the host proxy strips it from the output
   stream and reports the validated state to the session's own `HERDR_PANE_ID`.
+- **VM-labelled Herdr display.** Each host report also sets pane metadata
+  `--display-agent "hegn · <vm> · <agent>"` (for example `hegn · main · opencode`) guarded by the
+  reported agent and the host report source. Herdr's Agent sidebar therefore marks agents that
+  come from hegn and names their VM; the guard hides the metadata automatically when the agent
+  exits or another source replaces it. To colour those rows, style the `agent` sidebar token in
+  Herdr's `config.toml` with a `contains = "hegn"` rule.
 - **Shell hook.** `/etc/profile.d/hegn-herdr.sh` watches interactive bash/zsh sessions for
   manually started agents (`opencode`, `claude`, `codex`, ...). It reports `idle` when the agent
   starts and `release` when control returns to the prompt.
