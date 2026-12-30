@@ -10,6 +10,7 @@ use hegn_config::Harness;
 use hegn_shared::text::shell_quote_always as quote;
 
 use super::plan::{HarnessManager, ToolchainCheck, UpdatePlan};
+use super::protocol::UPDATE_HELPER_VERSION;
 use crate::provision::helpers::package_helpers;
 
 pub(super) fn render_systemd_unit() -> String {
@@ -62,7 +63,7 @@ CONTROL=/run/hegn/profile/control
 STATE=/var/lib/hegn
 RUNDIR=/run/hegn-update
 PLAN_ID='{plan_id}'
-HELPER_VERSION=1
+HELPER_VERSION={helper_version}
 HARNESS_NAME={harness_name}
 HARNESS_COMMAND={harness_command}
 HARNESS_MANAGER={manager}
@@ -77,6 +78,7 @@ EXCLUDE_PKG_RE='^linux-(image|headers|generic|modules|firmware|virtual|kvm|signe
 
 "#,
         plan_id = plan.plan_id(),
+        helper_version = UPDATE_HELPER_VERSION,
         harness_name = quote(harness_name),
         harness_command = quote(harness_command),
         manager = manager,
@@ -1040,7 +1042,7 @@ do_sync() {
     error="sync failed"
   fi
   if [ "$ok" = "true" ]; then
-    ( sleep 60; fsfreeze --thaw / ) 9>&- &
+    ( sleep 60; fsfreeze --unfreeze / ) 9>&- &
     echo $! > "$RUNDIR/watchdog.pid"
     if ! fsfreeze --freeze /; then
       stop_watchdog
@@ -1054,7 +1056,7 @@ do_sync() {
 do_thaw() {
   local ok=true error=""
   stop_watchdog
-  if ! fsfreeze --thaw /; then
+  if ! fsfreeze --unfreeze /; then
     ok=false
     error="fsfreeze thaw failed"
   fi
@@ -1066,7 +1068,7 @@ do_thaw() {
 
 "##;
 
-const SCRIPT_MAIN: &str = r##"fsfreeze --thaw / >/dev/null 2>&1 || true
+const SCRIPT_MAIN: &str = r##"fsfreeze --unfreeze / >/dev/null 2>&1 || true
 if [ -L "$CONTROL" ] || { [ -e "$CONTROL" ] && [ ! -d "$CONTROL" ]; }; then
   rm -f -- "$CONTROL" 2>/dev/null || true
 fi
@@ -1144,13 +1146,15 @@ mod tests {
 
         assert!(script.starts_with("#!/bin/bash\n"), "{script}");
         assert!(script.contains(&format!("PLAN_ID='{}'", plan.plan_id())));
+        assert!(script.contains(&format!("HELPER_VERSION={UPDATE_HELPER_VERSION}")));
         assert!(script.contains("CONTROL=/run/hegn/profile/control"));
         assert!(script.contains("STATE=/var/lib/hegn"));
         assert!(script.contains("RUNDIR=/run/hegn-update"));
         assert!(script.contains("helper.json"));
         assert!(script.contains("hegn-update:"));
         assert!(script.contains("fsfreeze --freeze /"));
-        assert!(script.contains("fsfreeze --thaw /"));
+        assert!(script.contains("fsfreeze --unfreeze /"));
+        assert!(!script.contains("fsfreeze --thaw"));
         assert!(script.contains("sleep 60"));
         assert!(script.contains("$RUNDIR/watchdog.pid"));
         assert!(script.contains("$RUNDIR/last-id"));
