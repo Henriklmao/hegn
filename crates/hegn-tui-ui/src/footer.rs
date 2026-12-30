@@ -128,6 +128,7 @@ fn global_actions(app: &App) -> Vec<(&'static str, &'static str, ActionId)> {
     };
     vec![
         ("Space", "Actions", ActionId::Palette),
+        ("F", "files", ActionId::OpenFileManager),
         ("?", "Keys", ActionId::Help),
         back,
     ]
@@ -530,6 +531,21 @@ mod tests {
             hits.footer.iter().map(|hit| hit.rect.y).collect();
         assert_eq!(rows.len(), 1);
         assert!(hits.footer.iter().any(|hit| hit.action == ActionId::Pane4));
+    }
+
+    #[test]
+    fn footer_exposes_the_file_manager_action() {
+        let (_dir, app) = app();
+        for width in [44, 70, 120] {
+            let (text, hits) = render_sized(&app, width, 24);
+            assert!(
+                hits.footer
+                    .iter()
+                    .any(|hit| hit.action == ActionId::OpenFileManager),
+                "missing file manager footer hit at {width} cols:\n{text}"
+            );
+            assert!(text.contains("files"), "{text}");
+        }
     }
 
     #[test]
