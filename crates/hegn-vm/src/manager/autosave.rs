@@ -104,7 +104,8 @@ pub(crate) fn spawn(_config: &Config, vm: &VmConfig, paths: &VmPaths) -> Result<
     if !vm.periodic_snapshots {
         return Ok(0);
     }
-    let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let exe =
+        hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
     spawn_with(&exe, vm, paths)
 }
 

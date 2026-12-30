@@ -340,7 +340,8 @@ pub(crate) fn launch_command(
         let original = (!spec.is_shell()).then_some(spec.command.as_str());
         spec.command = guest_cwd_command(guest_path, original);
     }
-    let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let hegn =
+        hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
     let action = launch::action(&spec, &vm.name, &host_path, &hegn, None, None)?;
     let action = forward_serial_transport(action, transport.is_serial());
     match action {

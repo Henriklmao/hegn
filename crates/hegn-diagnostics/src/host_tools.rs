@@ -142,7 +142,7 @@ pub fn collect(config: &Config) -> HostToolsReport {
     let candidates = [
         ("cloud-hypervisor", config.resolved_cloud_hypervisor()),
         ("virtiofsd", config.resolved_virtiofsd()),
-        ("hegn", std::env::current_exe().ok()),
+        ("hegn", hegn_shared::process::current_exe().ok()),
     ];
     let tools = candidates
         .into_iter()

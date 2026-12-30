@@ -124,7 +124,7 @@ pub(super) fn resolved_virtiofsd_bin(config: &hegn_config::Config) -> PathBuf {
 }
 
 pub(super) fn hegn_binary() -> Result<PathBuf> {
-    std::env::current_exe().context("failed to locate the hegn executable")
+    hegn_shared::process::current_exe().context("failed to locate the hegn executable")
 }
 
 pub(super) fn is_socket(path: &Path) -> bool {

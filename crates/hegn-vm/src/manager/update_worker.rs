@@ -117,7 +117,8 @@ pub(crate) fn spawn(config: &Config, vm: &VmConfig, paths: &VmPaths) -> Result<u
     if effective.mode == UpdateMode::Off || !config.cloud_init {
         return Ok(0);
     }
-    let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let exe =
+        hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
     // A rollback stops and restarts the VM from inside this worker, which
     // cleans the run directory (including the pid file) before restarting.
     // Reuse ourselves instead of spawning a duplicate worker.

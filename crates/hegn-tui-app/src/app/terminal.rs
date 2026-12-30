@@ -28,11 +28,11 @@ impl App {
             .active_vm_name()
             .or_else(|| self.session.as_ref().map(|s| s.vm_name().to_string()));
         if let Some(name) = vm.clone() {
-            if self
+            let attached = self
                 .session
                 .as_ref()
-                .is_some_and(|session| session.vm_name() == name)
-            {
+                .is_some_and(|session| session.vm_name() == name);
+            if attached && self.session_active() {
                 self.project_view = ProjectView::Split;
                 self.terminal_focus = true;
                 self.terminal_mode = TerminalMode::Insert;
@@ -61,11 +61,11 @@ impl App {
                 self.toast("no VM selected", ToastLevel::Warn);
                 return Vec::new();
             };
-            if self
+            let attached = self
                 .session
                 .as_ref()
-                .is_some_and(|session| session.vm_name() == vm)
-            {
+                .is_some_and(|session| session.vm_name() == vm);
+            if attached && self.session_active() {
                 self.project_view = ProjectView::Split;
                 self.terminal_focus = true;
                 self.terminal_mode = TerminalMode::Insert;
@@ -122,6 +122,10 @@ impl App {
                 ToastLevel::Info,
             );
             return Vec::new();
+        }
+        if self.session.is_some() && !self.session_active() {
+            self.detach_console();
+            self.attached_vm = None;
         }
         self.pending_launch = None;
         self.pending_attach = None;
@@ -564,6 +568,23 @@ mod tests {
     use hegn_config::updates::UpdateMode;
     use hegn_config::vm::VmConfig;
     use hegn_vm::manager::update::UpdateCheckOutcome;
+
+    #[test]
+    fn attaching_after_a_guest_shutdown_starts_a_fresh_session() {
+        let (_dir, mut app) = test_app();
+        let project = setup_demo_project(&mut app);
+        let log = ConsoleLog::default();
+        app.attach_console(log.console_named(project.clone(), "demo"));
+        log.set_exited(true);
+
+        let effects = app.attach_active_vm();
+        assert!(
+            matches!(effects.as_slice(), [Effect::AttachSsh { vm, .. }] if vm == "demo"),
+            "a dead console must not block a fresh attach: {effects:?}"
+        );
+        assert!(app.session.is_none());
+        assert!(app.attached_vm.is_none());
+    }
 
     #[test]
     fn f2_requests_the_real_attach_client() {

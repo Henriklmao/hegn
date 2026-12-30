@@ -396,7 +396,7 @@ pub fn release(config: &Config, vm: &str) {
 /// Whether the recorded owner pid is still the hegn process that wrote the
 /// file. A recycled pid running any other program must not pin the slice.
 fn owner_process_alive(pid: u32) -> bool {
-    let Ok(binary) = std::env::current_exe() else {
+    let Ok(binary) = hegn_shared::process::current_exe() else {
         return false;
     };
     hegn_shared::process::executable_matches(pid, &binary)

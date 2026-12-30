@@ -168,7 +168,8 @@ pub fn install(user: &str, endpoints: &[u16]) -> Result<()> {
     if !safe_user(user) {
         bail!("invalid user name for TAP ownership: {user:?}");
     }
-    let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let exe =
+        hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
     let exe = exe
         .canonicalize()
         .with_context(|| format!("failed to resolve {}", exe.display()))?;

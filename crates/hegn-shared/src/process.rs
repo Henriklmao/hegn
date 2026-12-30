@@ -4,8 +4,82 @@
 //! only signal a process after its identity has been verified against the
 //! expected executable.
 
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Linux appends this marker to `/proc/self/exe` when the running binary was
+/// unlinked or atomically replaced on disk.
+const DELETED_SUFFIX: &[u8] = b" (deleted)";
+
+/// Resolve the running executable to a path that can still be spawned.
+///
+/// `std::env::current_exe()` reads `/proc/self/exe`. After hegn was rebuilt or
+/// updated while a long-lived process (for example the TUI) kept running, the
+/// kernel reports `<original path> (deleted)`, which no longer exists. Spawning
+/// the console relay or a detached worker from that path then fails with
+/// `ENOENT` even though the VM lifecycle is otherwise healthy.
+///
+/// Prefer the newly installed binary at the original path when it exists, so
+/// an upgraded TUI automatically starts helpers from the current installation.
+/// If no replacement exists, fall back to `/proc/self/exe`, which executes the
+/// still-open inode.
+pub fn current_exe() -> io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let proc_self = Some(Path::new("/proc/self/exe"));
+    #[cfg(not(target_os = "linux"))]
+    let proc_self = None;
+    Ok(resolve_spawnable(exe, |path| path.is_file(), proc_self))
+}
+
+fn resolve_spawnable(
+    exe: PathBuf,
+    is_file: impl Fn(&Path) -> bool,
+    proc_self: Option<&Path>,
+) -> PathBuf {
+    if is_file(&exe) {
+        return exe;
+    }
+    if let Some(path) = without_deleted_suffix(&exe)
+        && is_file(&path)
+    {
+        return path;
+    }
+    if let Some(fallback) = proc_self
+        && is_file(fallback)
+    {
+        return fallback.to_path_buf();
+    }
+    exe
+}
+
+fn without_deleted_suffix(path: &Path) -> Option<PathBuf> {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.as_os_str().to_string_lossy();
+    #[cfg(not(unix))]
+    let bytes = bytes.as_bytes();
+    let stripped = bytes.strip_suffix(DELETED_SUFFIX)?;
+    if stripped.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(OsStr::from_bytes(stripped)))
+    }
+    #[cfg(not(unix))]
+    Some(PathBuf::from(
+        String::from_utf8_lossy(stripped).into_owned(),
+    ))
+}
 
 /// Whether a positive PID is alive.
 ///
@@ -69,6 +143,52 @@ mod tests {
         assert!(!process_alive(4_000_000_000));
         assert!(!process_alive(u32::MAX));
         assert!(!process_alive(i32::MAX as u32 + 1));
+    }
+
+    #[test]
+    fn current_exe_resolves_to_a_spawnable_file() {
+        let exe = current_exe().unwrap();
+        assert!(exe.is_file(), "{} must be executable", exe.display());
+        assert_eq!(
+            exe.canonicalize().unwrap(),
+            std::env::current_exe().unwrap().canonicalize().unwrap()
+        );
+    }
+
+    #[test]
+    fn deleted_exe_uses_the_replacement_at_the_original_path() {
+        let deleted = PathBuf::from("/opt/hegn/hegn (deleted)");
+        let replacement = PathBuf::from("/opt/hegn/hegn");
+        let resolved = resolve_spawnable(deleted, |path| path == replacement, None);
+        assert_eq!(resolved, replacement);
+    }
+
+    #[test]
+    fn deleted_exe_without_replacement_falls_back_to_proc_self_exe() {
+        let deleted = PathBuf::from("/opt/hegn/hegn (deleted)");
+        let proc_self = Path::new("/proc/self/exe");
+        let resolved =
+            resolve_spawnable(deleted.clone(), |path| path == proc_self, Some(proc_self));
+        assert_eq!(resolved, proc_self);
+        assert_eq!(
+            resolve_spawnable(deleted.clone(), |_| false, Some(proc_self)),
+            deleted,
+            "keep the original path for the error when no fallback exists"
+        );
+    }
+
+    #[test]
+    fn only_the_kernel_deleted_marker_is_stripped() {
+        assert_eq!(
+            without_deleted_suffix(Path::new("/opt/hegn/hegn (deleted)")),
+            Some(PathBuf::from("/opt/hegn/hegn"))
+        );
+        assert_eq!(
+            without_deleted_suffix(Path::new("/opt/hegn/hegn (deleted) extra")),
+            None
+        );
+        assert_eq!(without_deleted_suffix(Path::new("/opt/hegn/hegn")), None);
+        assert_eq!(without_deleted_suffix(Path::new(" (deleted)")), None);
     }
 
     #[test]

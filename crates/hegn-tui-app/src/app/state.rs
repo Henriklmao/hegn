@@ -1213,8 +1213,17 @@ impl App {
         }
         if closed && !self.session_closed_reported {
             self.session_closed_reported = true;
+            // The guest shut down or the relay disappeared: drop the dead
+            // console so the next attach boots or reconnects instead of
+            // focusing a terminal that can never produce output again.
+            self.session = None;
+            self.attached_vm = None;
             self.vm.state = VmUiState::Stopped;
             self.vm.started_at = None;
+            self.vm.note = None;
+            self.vm.socket = None;
+            self.terminal_focus = false;
+            self.terminal_mode = TerminalMode::Normal;
             self.clear_provision();
             self.toast("session exited", ToastLevel::Info);
             changed = true;
@@ -1586,6 +1595,12 @@ mod tests {
 
         app.poll();
         assert_eq!(app.vm.state, VmUiState::Stopped);
+        assert!(
+            app.session.is_none(),
+            "a closed console must be dropped so the next attach starts a VM"
+        );
+        assert!(app.attached_vm.is_none());
+        assert!(!app.terminal_focus);
         assert!(app.terminal.len() >= 2);
         assert!(
             app.toast

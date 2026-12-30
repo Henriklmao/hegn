@@ -119,6 +119,11 @@ release binary, or rebuild from source. Then run:
 hegn doctor
 ```
 
+An already running TUI keeps working after the binary is replaced: detached
+helpers such as the console relay and autosave workers are started from the
+newly installed path instead of the unlinked inode. Restart the TUI to pick up
+the new UI itself.
+
 Read the notes below for the version you are coming from.
 
 ### From hegn v1

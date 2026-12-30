@@ -226,7 +226,7 @@ fn remove_at(unit_path: &Path, run: impl Fn(&[&str]) -> Result<()>) -> Result<()
 }
 
 fn hegn_executable() -> Result<PathBuf> {
-    let candidate = std::env::current_exe()
+    let candidate = hegn_shared::process::current_exe()
         .ok()
         .or_else(|| std::env::args_os().next().map(PathBuf::from))
         .context("failed to locate the hegn executable")?;

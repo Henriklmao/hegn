@@ -62,7 +62,8 @@ impl VmConsole {
                 paths.session.display()
             );
         }
-        let hegn = std::env::current_exe().context("failed to locate the hegn executable")?;
+        let hegn =
+            hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
         if session.relay_pid != 0 && !relay::process_matches_relay(session.relay_pid, &hegn) {
             bail!("the console relay is not running; restart the VM with `hegn vm start`");
         }

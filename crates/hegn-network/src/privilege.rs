@@ -99,7 +99,8 @@ pub fn setup_with_privilege_and_persist(
         }
         return Ok(());
     }
-    let exe = std::env::current_exe().context("failed to locate the hegn executable")?;
+    let exe =
+        hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
     let config = Config::config_path();
     let config = config.is_file().then_some(config);
     let config_flag = config
