@@ -19,6 +19,12 @@ pub(crate) fn hints(section: VmSection) -> Vec<Hint<'static>> {
         VmSection::Projects => vec![
             Hint::new("Enter", "open", ActionId::Open, "hegn open <project>"),
             Hint::new(
+                "F",
+                "files",
+                ActionId::OpenFileManager,
+                "hegn vm files <vm>",
+            ),
+            Hint::new(
                 "a",
                 "assign",
                 ActionId::AssignProject,
@@ -47,12 +53,24 @@ pub(crate) fn hints(section: VmSection) -> Vec<Hint<'static>> {
                 ActionId::DeleteSnapshot,
                 "hegn snapshot delete",
             ),
+            Hint::new(
+                "F",
+                "files",
+                ActionId::OpenFileManager,
+                "hegn vm files <vm>",
+            ),
         ],
         VmSection::Tools => vec![
             Hint::new("Enter", "attach", ActionId::Shell, "hegn attach --vm <vm>"),
             Hint::new("s", "attach", ActionId::StartVm, "hegn attach --vm <vm>"),
-            Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
+            Hint::new(
+                "F",
+                "files",
+                ActionId::OpenFileManager,
+                "hegn vm files <vm>",
+            ),
             Hint::new("A", "apply", ActionId::ApplyVm, "hegn vm apply"),
+            Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
             Hint::new(
                 "u",
                 "updates",
@@ -66,7 +84,15 @@ pub(crate) fn hints(section: VmSection) -> Vec<Hint<'static>> {
                 "hegn config edit vm <vm>",
             ),
         ],
-        VmSection::Health => vec![Hint::new("r", "refresh", ActionId::Refresh, "hegn doctor")],
+        VmSection::Health => vec![
+            Hint::new("r", "refresh", ActionId::Refresh, "hegn doctor"),
+            Hint::new(
+                "F",
+                "files",
+                ActionId::OpenFileManager,
+                "hegn vm files <vm>",
+            ),
+        ],
     }
 }
 
@@ -258,6 +284,29 @@ mod tests {
                 && h.action == ActionId::CheckUpdates),
             "the tools hints expose the update check: {tools:?}"
         );
+    }
+
+    #[test]
+    fn vm_screen_exposes_file_manager_hints() {
+        let (_dir, mut app) = app();
+        app.vms = vec![summary(&app)];
+        app.open_vm_screen("rust".into());
+        let (text, hits) = render(&app);
+        assert!(text.contains("<F> files"), "{text}");
+        assert!(
+            hits.hints
+                .iter()
+                .any(|hint| hint.action == ActionId::OpenFileManager)
+        );
+        for section in VmSection::ALL {
+            let section_hints = hints(section);
+            assert!(
+                section_hints
+                    .iter()
+                    .any(|hint| hint.key == "F" && hint.action == ActionId::OpenFileManager),
+                "{section:?} misses the file manager hint: {section_hints:?}"
+            );
+        }
     }
 
     #[test]

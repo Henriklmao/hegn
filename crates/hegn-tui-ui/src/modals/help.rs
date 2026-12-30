@@ -123,6 +123,12 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 action: "Editor / lazygit",
                 cli: "hegn edit · hegn lazygit",
             },
+            HelpRow {
+                keys: "F",
+                mouse: "click “files”",
+                action: "Open the project's or selected VM's files",
+                cli: "hegn vm files <vm>",
+            },
         ],
     },
     HelpSection {
@@ -194,6 +200,12 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 action: "Stop or apply the VM",
                 cli: "hegn vm stop · hegn vm apply",
             },
+            HelpRow {
+                keys: "F",
+                mouse: "click “files”",
+                action: "Open the project's VM files",
+                cli: "hegn vm files <vm>",
+            },
         ],
     },
     HelpSection {
@@ -253,6 +265,12 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 action: "New snapshot or VM",
                 cli: "hegn snapshot create · hegn vm create",
             },
+            HelpRow {
+                keys: "F",
+                mouse: "click “files”",
+                action: "Open the VM's files",
+                cli: "hegn vm files <vm>",
+            },
         ],
     },
     HelpSection {
@@ -310,6 +328,12 @@ pub(crate) const HELP_SECTIONS: &[HelpSection] = &[
                 mouse: "click “Keys”",
                 action: "This help",
                 cli: "hegn --help",
+            },
+            HelpRow {
+                keys: "F",
+                mouse: "click “files”",
+                action: "Open the selected VM in the file manager",
+                cli: "hegn vm files <vm>",
             },
             HelpRow {
                 keys: "q",
@@ -552,6 +576,16 @@ mod tests {
             "the search field is clickable"
         );
         assert!(hits.fields[0].rect.width > 0);
+    }
+
+    #[test]
+    fn help_documents_the_file_manager_shortcut() {
+        let rows = HELP_SECTIONS
+            .iter()
+            .flat_map(|section| section.rows.iter())
+            .filter(|row| row.keys == "F" && row.cli == "hegn vm files <vm>")
+            .count();
+        assert!(rows >= 3, "expected F file manager rows, found {rows}");
     }
 
     #[test]
