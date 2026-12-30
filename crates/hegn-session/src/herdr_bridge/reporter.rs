@@ -3,9 +3,11 @@
 //! The PTY proxy feeds validated bridge messages into [`HerdrReporter`]. The
 //! reporter never runs `herdr` on the PTY thread: it deduplicates transitions,
 //! coalesces pending reports into a bounded queue and lets a background worker
-//! invoke the CLI. Dropping the reporter releases every agent it reported from
-//! the pane before returning (or detaches after a short bounded wait so a slow
-//! `herdr` can never hang `hegn attach`).
+//! invoke the CLI. Each report also publishes guarded pane metadata so Herdr
+//! shows `hegn · <vm> · <agent>` instead of the bare agent kind. Dropping the
+//! reporter releases every agent it reported from the pane before returning (or
+//! detaches after a short bounded wait so a slow `herdr` can never hang
+//! `hegn attach`).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -20,11 +22,12 @@ use super::protocol::{AgentState, KnownHerdrAgent};
 const DEFAULT_HERDR_BIN: &str = "herdr";
 const MAX_QUEUED_JOBS: usize = 64;
 const DROP_TIMEOUT: Duration = Duration::from_secs(1);
+const MAX_DISPLAY_AGENT_CHARS: usize = 80;
 
 /// Resolved context of an active Herdr pane.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HerdrPaneContext {
-    /// Binary used for `pane report-agent` / `release-agent`.
+    /// Binary used for `pane report-agent` / `release-agent` / `report-metadata`.
     pub program: PathBuf,
     /// Host-side pane id (`HERDR_PANE_ID`).
     pub pane_id: String,
@@ -73,7 +76,8 @@ struct Inner {
     worker_done: bool,
 }
 
-/// Asynchronous `herdr pane report-agent` / `release-agent` reporter.
+/// Asynchronous `herdr pane report-agent` / `release-agent` / `report-metadata`
+/// reporter.
 pub struct HerdrReporter {
     shared: Arc<(Mutex<Inner>, Condvar)>,
     worker: Option<JoinHandle<()>>,
@@ -82,6 +86,20 @@ pub struct HerdrReporter {
 impl HerdrReporter {
     /// Create a reporter for `program` and `pane_id`, starting its worker.
     pub fn new(program: impl Into<PathBuf>, pane_id: impl Into<String>) -> Self {
+        Self::create(program.into(), pane_id.into(), None)
+    }
+
+    /// Create a reporter that labels agents with `hegn · <vm> · <agent>` in
+    /// Herdr's pane metadata.
+    pub fn for_vm(
+        program: impl Into<PathBuf>,
+        pane_id: impl Into<String>,
+        vm: impl Into<String>,
+    ) -> Self {
+        Self::create(program.into(), pane_id.into(), Some(vm.into()))
+    }
+
+    fn create(program: PathBuf, pane_id: String, vm: Option<String>) -> Self {
         let shared = Arc::new((
             Mutex::new(Inner {
                 jobs: VecDeque::new(),
@@ -94,12 +112,10 @@ impl HerdrReporter {
         ));
         let worker_shared = Arc::clone(&shared);
         let worker = {
-            let program = program.into();
-            let pane_id = pane_id.into();
             let source = source_id();
             thread::Builder::new()
                 .name("hegn-herdr-reporter".to_string())
-                .spawn(move || worker_loop(worker_shared, program, pane_id, source))
+                .spawn(move || worker_loop(worker_shared, program, pane_id, source, vm))
                 .ok()
         };
         if worker.is_none() {
@@ -115,6 +131,13 @@ impl HerdrReporter {
     pub fn from_env() -> Option<Self> {
         let context = herdr_pane_context()?;
         Some(Self::new(context.program, context.pane_id))
+    }
+
+    /// Create a reporter from the environment that labels agents with the VM
+    /// name, or `None` when not running inside a Herdr pane.
+    pub fn from_env_for_vm(vm: &str) -> Option<Self> {
+        let context = herdr_pane_context()?;
+        Some(Self::for_vm(context.program, context.pane_id, vm))
     }
 
     /// Report an agent state transition.
@@ -184,6 +207,29 @@ impl Drop for HerdrReporter {
 
 fn source_id() -> String {
     format!("hegn:{}", std::process::id())
+}
+
+fn metadata_source_id() -> String {
+    format!("hegn-meta:{}", std::process::id())
+}
+
+/// Visible Herdr agent name for a guest: `hegn · <vm> · <agent>`.
+///
+/// Herdr strips control characters and caps metadata text at 80 characters;
+/// normalising here keeps the command argument bounded and deterministic too.
+fn display_agent_label(vm: &str, agent: KnownHerdrAgent) -> String {
+    let vm: String = vm.chars().filter(|ch| !ch.is_control()).collect();
+    let prefix = "hegn · ";
+    let suffix = format!(" · {}", agent.as_str());
+    let budget =
+        MAX_DISPLAY_AGENT_CHARS.saturating_sub(prefix.chars().count() + suffix.chars().count());
+    let vm: String = vm.trim().chars().take(budget).collect();
+    let vm = vm.trim_end();
+    if vm.is_empty() {
+        format!("hegn{suffix}")
+    } else {
+        format!("{prefix}{vm}{suffix}")
+    }
 }
 
 /// Enqueue a report, coalescing a pending report for the same agent.
@@ -256,8 +302,10 @@ fn worker_loop(
     program: PathBuf,
     pane_id: String,
     source: String,
+    vm: Option<String>,
 ) {
     let (mutex, condvar) = &*shared;
+    let metadata_source = metadata_source_id();
     loop {
         let job = {
             let mut inner = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
@@ -275,19 +323,38 @@ fn worker_loop(
                     .unwrap_or_else(|poison| poison.into_inner());
             }
         };
-        execute_job(&program, &pane_id, &source, job);
+        execute_job(
+            &program,
+            &pane_id,
+            &source,
+            &metadata_source,
+            vm.as_deref(),
+            job,
+        );
     }
 }
 
-fn execute_job(program: &Path, pane_id: &str, source: &str, job: Job) {
+fn herdr_command(program: &Path) -> Command {
     let mut command = Command::new(program);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    command
+}
+
+fn execute_job(
+    program: &Path,
+    pane_id: &str,
+    source: &str,
+    metadata_source: &str,
+    vm: Option<&str>,
+    job: Job,
+) {
     match job {
         Job::Report { agent, state } => {
             let seq = next_seq();
+            let mut command = herdr_command(program);
             command
                 .arg("pane")
                 .arg("report-agent")
@@ -300,8 +367,32 @@ fn execute_job(program: &Path, pane_id: &str, source: &str, job: Job) {
                 .arg(state.herdr_state())
                 .arg("--seq")
                 .arg(seq.to_string());
+            // Herdr failures (missing binary, rejected pane, ...) are ignored
+            // so the agent session and PTY never break.
+            let _ = command.status();
+            if let Some(vm) = vm {
+                // Guard the display name with the agent kind and our report
+                // source so Herdr hides it automatically when the agent exits
+                // or another source replaces it.
+                let mut metadata = herdr_command(program);
+                metadata
+                    .arg("pane")
+                    .arg("report-metadata")
+                    .arg(pane_id)
+                    .arg("--source")
+                    .arg(metadata_source)
+                    .arg("--agent")
+                    .arg(agent.as_str())
+                    .arg("--applies-to-source")
+                    .arg(source)
+                    .arg("--display-agent")
+                    .arg(display_agent_label(vm, agent));
+                let _ = metadata.status();
+            }
         }
         Job::Release { agent } => {
+            let seq = next_seq();
+            let mut command = herdr_command(program);
             command
                 .arg("pane")
                 .arg("release-agent")
@@ -309,12 +400,12 @@ fn execute_job(program: &Path, pane_id: &str, source: &str, job: Job) {
                 .arg("--source")
                 .arg(source)
                 .arg("--agent")
-                .arg(agent.as_str());
+                .arg(agent.as_str())
+                .arg("--seq")
+                .arg(seq.to_string());
+            let _ = command.status();
         }
     }
-    // Herdr failures (missing binary, rejected pane, ...) are ignored so the
-    // agent session and PTY never break.
-    let _ = command.status();
 }
 
 /// Next strictly monotonic sequence number, seeded from Unix milliseconds.
@@ -449,15 +540,88 @@ mod tests {
             "{}",
             lines[1]
         );
-        assert_eq!(
-            lines[2],
-            format!("pane release-agent pane-42 --source {source} --agent claude")
+        assert!(
+            lines[2].starts_with(&format!(
+                "pane release-agent pane-42 --source {source} --agent claude --seq "
+            )),
+            "{}",
+            lines[2]
         );
 
         let seq0: u64 = lines[0].rsplit(' ').next().unwrap().parse().unwrap();
         let seq1: u64 = lines[1].rsplit(' ').next().unwrap().parse().unwrap();
+        let seq2: u64 = lines[2].rsplit(' ').next().unwrap().parse().unwrap();
         assert!(seq0 > 0);
         assert!(seq1 > seq0, "{seq1} !> {seq0}");
+        assert!(seq2 > seq1, "{seq2} !> {seq1}");
+    }
+
+    #[test]
+    fn reports_guarded_vm_display_metadata_for_each_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("herdr.log");
+        let herdr = fake_herdr(dir.path(), &log);
+        let source = source_id();
+        let metadata_source = metadata_source_id();
+
+        let reporter = HerdrReporter::for_vm(&herdr, "pane-5", "main");
+        reporter.report(KnownHerdrAgent::Opencode, AgentState::Working);
+        wait_for_lines(&log, 2);
+        drop(reporter);
+
+        let lines: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(
+            lines[0].starts_with(&format!(
+                "pane report-agent pane-5 --source {source} --agent opencode --state working --seq "
+            )),
+            "{}",
+            lines[0]
+        );
+        assert_eq!(
+            lines[1],
+            format!(
+                "pane report-metadata pane-5 --source {metadata_source} --agent opencode \
+                 --applies-to-source {source} --display-agent hegn · main · opencode"
+            )
+        );
+        assert!(
+            lines[2].starts_with(&format!(
+                "pane release-agent pane-5 --source {source} --agent opencode --seq "
+            )),
+            "{}",
+            lines[2]
+        );
+    }
+
+    #[test]
+    fn display_agent_label_marks_hegn_and_bounds_vm_names() {
+        assert_eq!(
+            display_agent_label("main", KnownHerdrAgent::Opencode),
+            "hegn · main · opencode"
+        );
+        assert_eq!(
+            display_agent_label("main", KnownHerdrAgent::Claude),
+            "hegn · main · claude"
+        );
+        assert_eq!(
+            display_agent_label("", KnownHerdrAgent::Codex),
+            "hegn · codex"
+        );
+        assert_eq!(
+            display_agent_label("ma\nin\x07", KnownHerdrAgent::Pi),
+            "hegn · main · pi"
+        );
+
+        let long = "v".repeat(200);
+        let label = display_agent_label(&long, KnownHerdrAgent::Opencode);
+        assert_eq!(label.chars().count(), MAX_DISPLAY_AGENT_CHARS);
+        assert!(label.starts_with("hegn · vvv"), "{label}");
+        assert!(label.ends_with(" · opencode"), "{label}");
     }
 
     #[test]
@@ -479,9 +643,12 @@ mod tests {
             )),
             "{first}"
         );
-        assert_eq!(
-            text.lines().nth(1).unwrap(),
-            format!("pane release-agent pane-7 --source {source} --agent codex")
+        let release = text.lines().nth(1).unwrap();
+        assert!(
+            release.starts_with(&format!(
+                "pane release-agent pane-7 --source {source} --agent codex --seq "
+            )),
+            "{release}"
         );
     }
 
@@ -515,9 +682,12 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines[0].contains("report-agent pane-3"));
-        assert_eq!(
-            lines[1],
-            format!("pane release-agent pane-3 --source {source} --agent pi")
+        assert!(
+            lines[1].starts_with(&format!(
+                "pane release-agent pane-3 --source {source} --agent pi --seq "
+            )),
+            "{}",
+            lines[1]
         );
     }
 
