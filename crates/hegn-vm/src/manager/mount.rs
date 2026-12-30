@@ -81,9 +81,34 @@ impl MountBackend {
 }
 
 fn runtime_dir_from_env() -> Option<PathBuf> {
-    std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
+    let value = std::env::var_os("XDG_RUNTIME_DIR")?;
+    if value.is_empty() {
+        return None;
+    }
+    validated_runtime_dir(Path::new(&value))
+}
+
+/// Accept `path` as `XDG_RUNTIME_DIR` only when it is an absolute real
+/// directory owned by the current user with mode `0700`.
+fn validated_runtime_dir(path: &Path) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if metadata.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+        if metadata.permissions().mode() & 0o7777 != 0o700 {
+            return None;
+        }
+    }
+    Some(path.to_path_buf())
 }
 
 /// Resolve the mountpoint for `vm`.
@@ -108,7 +133,10 @@ fn resolve_mountpoint(config: &Config, vm: &str, runtime_dir: Option<&Path>) -> 
 
 /// Ensure `mountpoint` exists as a private (`0700`) real directory.
 ///
-/// A symlinked or non-directory mountpoint is refused instead of followed.
+/// A symlinked or non-directory mountpoint is refused instead of followed. The
+/// parent prefix (`.../hegn/mnt` or `.../run`) is created privately after
+/// checking its parent and grandparent for symlinks, so a pre-created
+/// symlinked `hegn` directory cannot be followed.
 fn ensure_mountpoint(mountpoint: &Path) -> Result<()> {
     if let Ok(metadata) = fs::symlink_metadata(mountpoint) {
         if metadata.file_type().is_symlink() {
@@ -124,8 +152,83 @@ fn ensure_mountpoint(mountpoint: &Path) -> Result<()> {
             );
         }
     }
+    if let Some(parent) = mountpoint
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        reject_symlinked_ancestors(parent)?;
+        hegn_shared::fs::create_private_dir(parent).with_context(|| {
+            format!(
+                "failed to create SSHFS mountpoint directory {}",
+                parent.display()
+            )
+        })?;
+    }
     hegn_shared::fs::create_private_dir(mountpoint)
         .with_context(|| format!("failed to create SSHFS mountpoint {}", mountpoint.display()))
+}
+
+/// Reject symlinked or non-directory ancestors at `parent` and
+/// `parent.parent()`, before any private parent directory is created.
+fn reject_symlinked_ancestors(parent: &Path) -> Result<()> {
+    let mut current = Some(parent);
+    for _ in 0..2 {
+        let Some(path) = current.filter(|path| !path.as_os_str().is_empty()) else {
+            break;
+        };
+        match fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.file_type().is_symlink() => bail!(
+                "refusing symlinked SSHFS mountpoint parent {}",
+                path.display()
+            ),
+            Ok(metadata) if !metadata.is_dir() => bail!(
+                "refusing SSHFS mountpoint parent {}: not a directory",
+                path.display()
+            ),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!(
+                        "failed to inspect SSHFS mountpoint parent {}",
+                        path.display()
+                    )
+                });
+            }
+        }
+        current = path.parent();
+    }
+    Ok(())
+}
+
+/// Refuse a symlinked leaf mountpoint before reading mount state.
+///
+/// Errors from probing a stale FUSE mount (`ENOTCONN`/`EIO`/`ESTALE`) pass
+/// through because those paths are not symlinks and `mount_state_from` must
+/// classify them as [`MountState::Stale`].
+fn reject_symlinked_mountpoint(mountpoint: &Path) -> Result<()> {
+    match fs::symlink_metadata(mountpoint) {
+        Ok(metadata) if metadata.file_type().is_symlink() => bail!(
+            "refusing symlinked SSHFS mountpoint {}",
+            mountpoint.display()
+        ),
+        Ok(_) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                || matches!(
+                    error.raw_os_error(),
+                    Some(libc::ENOTCONN) | Some(libc::EIO) | Some(libc::ESTALE)
+                ) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "failed to inspect SSHFS mountpoint {}",
+                mountpoint.display()
+            )
+        }),
+    }
 }
 
 /// Current mount state of `mountpoint` from `/proc/self/mountinfo`.
@@ -160,7 +263,10 @@ fn is_sshfs_mounted_in(mountpoint: &Path, mountinfo: &Path) -> bool {
 fn path_matches_sshfs_mount(contents: &[u8], mountpoint: &Path) -> bool {
     let mut candidates = Vec::with_capacity(2);
     candidates.push(os_bytes(mountpoint.as_os_str()).into_owned());
-    if let Ok(canonical) = fs::canonicalize(mountpoint) {
+    let leaf_is_symlink = fs::symlink_metadata(mountpoint)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false);
+    if !leaf_is_symlink && let Ok(canonical) = fs::canonicalize(mountpoint) {
         let canonical = os_bytes(canonical.as_os_str()).into_owned();
         if !candidates.contains(&canonical) {
             candidates.push(canonical);
@@ -169,7 +275,8 @@ fn path_matches_sshfs_mount(contents: &[u8], mountpoint: &Path) -> bool {
         && let Ok(canonical_parent) = fs::canonicalize(parent)
     {
         // A dead mountpoint cannot be canonicalized itself; resolve its parent
-        // so a symlinked state/runtime prefix still matches mountinfo.
+        // so a symlinked state/runtime prefix still matches mountinfo. Never
+        // canonicalize a symlinked leaf: that would follow the symlink target.
         let candidate = canonical_parent.join(name);
         let candidate = os_bytes(candidate.as_os_str()).into_owned();
         if !candidates.contains(&candidate) {
@@ -271,6 +378,7 @@ pub fn mount_vm(config: &Config, vm: &VmConfig) -> Result<PathBuf> {
 
 fn mount_vm_with(config: &Config, vm: &VmConfig, backend: &MountBackend) -> Result<PathBuf> {
     let mountpoint = resolve_mountpoint(config, &vm.name, backend.runtime_dir.as_deref())?;
+    reject_symlinked_mountpoint(&mountpoint)?;
 
     match mount_state_from(&mountpoint, &backend.mountinfo) {
         MountState::Mounted => return Ok(mountpoint),
@@ -332,6 +440,7 @@ pub fn unmount_vm(config: &Config, vm: &str, lazy: bool) -> Result<()> {
 
 fn unmount_vm_with(config: &Config, vm: &str, lazy: bool, backend: &MountBackend) -> Result<()> {
     let mountpoint = resolve_mountpoint(config, vm, backend.runtime_dir.as_deref())?;
+    reject_symlinked_mountpoint(&mountpoint)?;
     let state = mount_state_from(&mountpoint, &backend.mountinfo);
     if state == MountState::NotMounted {
         remove_mountpoint_dir_if_empty(&mountpoint)?;
@@ -950,6 +1059,74 @@ mod tests {
     }
 
     #[test]
+    fn ensure_mountpoint_refuses_symlinked_parent_components() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Symlinked grandparent (`runtime/hegn -> elsewhere`).
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let runtime = dir.path().join("runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, runtime.join("hegn")).unwrap();
+        let mountpoint = runtime.join("hegn/mnt/demo");
+        let error = ensure_mountpoint(&mountpoint).unwrap_err().to_string();
+        assert!(error.contains("symlinked SSHFS mountpoint"), "{error}");
+        assert!(
+            !elsewhere.join("mnt").exists() && !elsewhere.join("mnt/demo").exists(),
+            "parent creation must not follow the symlinked hegn directory"
+        );
+
+        // Symlinked immediate parent (`runtime2/hegn/mnt -> elsewhere2`).
+        let elsewhere2 = dir.path().join("elsewhere2");
+        fs::create_dir_all(&elsewhere2).unwrap();
+        let runtime2 = dir.path().join("runtime2");
+        fs::create_dir_all(runtime2.join("hegn")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere2, runtime2.join("hegn/mnt")).unwrap();
+        let mountpoint2 = runtime2.join("hegn/mnt/demo");
+        let error = ensure_mountpoint(&mountpoint2).unwrap_err().to_string();
+        assert!(error.contains("symlinked SSHFS mountpoint"), "{error}");
+        assert!(
+            !elsewhere2.join("demo").exists(),
+            "parent creation must not follow the symlinked mnt directory"
+        );
+    }
+
+    #[test]
+    fn runtime_dir_validation_requires_a_private_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("runtime");
+        fs::create_dir(&valid).unwrap();
+        fs::set_permissions(&valid, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(validated_runtime_dir(&valid), Some(valid.clone()));
+
+        let loose = dir.path().join("loose");
+        fs::create_dir(&loose).unwrap();
+        fs::set_permissions(&loose, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            validated_runtime_dir(&loose),
+            None,
+            "a loose runtime directory is rejected"
+        );
+
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&valid, &link).unwrap();
+        assert_eq!(
+            validated_runtime_dir(&link),
+            None,
+            "a symlinked runtime directory is rejected"
+        );
+
+        let file = dir.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert_eq!(validated_runtime_dir(&file), None);
+        assert_eq!(
+            validated_runtime_dir(Path::new("relative/runtime")),
+            None,
+            "a relative runtime directory is rejected"
+        );
+    }
+
+    #[test]
     fn mountinfo_parser_unescapes_octal_mountpoints_and_filters_fuse_sshfs() {
         let cases = [
             ("/mnt/plain", "/mnt/plain"),
@@ -1044,6 +1221,45 @@ mod tests {
             mount_state_from(&linked_parent.join("gone"), &mountinfo),
             MountState::Stale
         );
+    }
+
+    #[test]
+    fn symlinked_mountpoint_never_matches_a_live_mount_and_mount_unmount_refuse_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = test_config(dir.path());
+        let runtime = dir.path().join("runtime");
+        let mountpoint = runtime.join("hegn/mnt/demo");
+        fs::create_dir_all(mountpoint.parent().unwrap()).unwrap();
+        let real_mount = dir.path().join("real-mount");
+        fs::create_dir_all(&real_mount).unwrap();
+        std::os::unix::fs::symlink(&real_mount, &mountpoint).unwrap();
+        let mountinfo = dir.path().join("mountinfo");
+        fs::write(&mountinfo, mountinfo_line(&real_mount, "fuse.sshfs")).unwrap();
+
+        assert_eq!(
+            mount_state_from(&mountpoint, &mountinfo),
+            MountState::NotMounted,
+            "a symlinked mountpoint must not match the target's live mount"
+        );
+
+        let backend = backend_with(
+            dir.path(),
+            runtime,
+            mountinfo,
+            missing(dir.path(), "sshfs"),
+            missing(dir.path(), "fusermount3"),
+            missing(dir.path(), "fusermount"),
+            missing(dir.path(), "umount"),
+        );
+        let vm = test_vm();
+        let error = mount_vm_with(&config, &vm, &backend)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlinked SSHFS mountpoint"), "{error}");
+        let error = unmount_vm_with(&config, "demo", false, &backend)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlinked SSHFS mountpoint"), "{error}");
     }
 
     #[test]
