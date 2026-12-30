@@ -599,6 +599,29 @@ mod tests {
     }
 
     #[test]
+    fn project_vm_section_opens_vm_config_without_an_attached_console() {
+        let (_dir, mut app) = test_app();
+        selected_project_app(&mut app);
+        hegn_config::vm::VmStore::new(&app.config)
+            .save(&hegn_config::vm::VmConfig::from_config(
+                &app.config,
+                "rust",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        app.attached_vm = None;
+        app.focus = Focus::Vm;
+        app.handle_key(key(KeyCode::Char('e')));
+        match &app.modal {
+            Some(Modal::Config(form)) => {
+                assert_eq!(form.kind, ConfigKind::Vm);
+                assert_eq!(form.vm_name(), Some("rust"));
+            }
+            other => panic!("expected VM settings from the project VM section, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn invalid_inline_edit_keeps_the_settings_page() {
         let (dir, mut app) = test_app();
         app.handle_action(ActionId::GlobalConfig);

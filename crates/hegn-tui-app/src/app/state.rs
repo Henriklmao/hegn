@@ -385,17 +385,12 @@ impl App {
 
     /// The one VM the UI may act on without asking, if any.
     ///
-    /// Only an explicitly attached console or the VM screen's open VM is
-    /// unambiguous. The dashboard's filtered VM list and the first entry are
-    /// not: using them let delete/config/launch act on an arbitrary VM.
+    /// An explicitly attached console, the VM screen's open VM, or the VM
+    /// assigned to the active/selected project is unambiguous. The dashboard's
+    /// filtered VM list and the first entry are not: using them let
+    /// delete/config/launch act on an arbitrary VM.
     pub fn active_vm_summary(&self) -> Option<&VmSummary> {
-        let name = if let Some(vm) = &self.attached_vm {
-            Some(vm.as_str())
-        } else if self.screen == Screen::Vm {
-            self.vm_open.as_deref()
-        } else {
-            None
-        }?;
+        let name = self.attached_vm.clone().or_else(|| self.active_vm_name())?;
         self.vms.iter().find(|summary| summary.name == name)
     }
 
@@ -1633,6 +1628,17 @@ mod tests {
         app.screen = Screen::Vm;
         app.vm_open = Some("one".into());
         assert_eq!(app.active_vm_summary().unwrap().name, "one");
+
+        app.screen = Screen::Project;
+        let project = app.config.projects_root.join("demo");
+        std::fs::create_dir_all(&project).unwrap();
+        assign_fake_project(&mut app, &project, "two");
+        app.open_project = Some(project);
+        assert_eq!(
+            app.active_vm_summary().unwrap().name,
+            "two",
+            "the project screen's assigned VM is an unambiguous target"
+        );
     }
 
     #[test]
