@@ -495,7 +495,7 @@ runcmd:
   - systemctl enable hegn-mounts.service || true
   - /usr/local/sbin/hegn-mounts
   - systemctl enable --now hegn-provision.service || true
-  - {claude_hooks_path} {ssh_home}
+  - '{claude_hooks_path} {ssh_home} || echo "hegn: Claude hooks merge failed" >&2'
   - systemctl enable --now hegn-update.service || true
   - systemctl enable hegn-health.service || true
   - systemctl start --no-block hegn-health.service || true
@@ -1831,15 +1831,13 @@ mod tests {
         assert!(data.contains("HEGN_HERDR_BRIDGE"), "{data}");
         assert!(data.contains("7337;hegn-herdr;v1;"), "{data}");
         assert!(data.contains("DEFAULT_HOME=/root"), "{data}");
-        assert!(
-            data.contains("  - /usr/local/libexec/hegn-install-claude-hooks /root\n"),
-            "{data}"
-        );
+        let runcmd_merge = "  - '/usr/local/libexec/hegn-install-claude-hooks /root || echo \"hegn: Claude hooks merge failed\" >&2'\n";
+        assert!(data.contains(runcmd_merge), "{data}");
         let provision = data
             .rfind("  - systemctl enable --now hegn-provision.service || true\n")
             .expect("provision service must be started");
         let merge = data
-            .rfind("  - /usr/local/libexec/hegn-install-claude-hooks /root\n")
+            .rfind(runcmd_merge)
             .expect("hooks must be merged in runcmd");
         assert!(
             provision < merge,
@@ -1927,7 +1925,9 @@ mod tests {
         }
         assert!(data.contains("DEFAULT_HOME=/home/hegn"), "{data}");
         assert!(
-            data.contains("  - /usr/local/libexec/hegn-install-claude-hooks /home/hegn\n"),
+            data.contains(
+                "  - '/usr/local/libexec/hegn-install-claude-hooks /home/hegn || echo \"hegn: Claude hooks merge failed\" >&2'\n"
+            ),
             "{data}"
         );
         assert!(
