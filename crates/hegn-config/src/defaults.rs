@@ -7,7 +7,9 @@ use crate::launch::LaunchConfig;
 use crate::updates::UpdateConfig;
 
 use super::Config;
-use super::types::{BackendKind, Harness, NetworkMode, QuitAction, SecurityMode, VirtiofsSandbox};
+use super::types::{
+    BackendKind, FileManagerMode, Harness, NetworkMode, QuitAction, SecurityMode, VirtiofsSandbox,
+};
 
 impl Default for Config {
     fn default() -> Self {
@@ -49,6 +51,8 @@ impl Default for Config {
             virtiofs_sandbox: VirtiofsSandbox::Namespace,
             backend: BackendKind::Auto,
             harness: Harness::Shell,
+            file_manager: "auto".to_string(),
+            file_manager_mode: FileManagerMode::Auto,
             launch: LaunchConfig::default(),
             network: NetworkMode::Guarded,
             local_endpoints: Vec::new(),
@@ -124,5 +128,7 @@ mod tests {
         assert_eq!(config.idle_timeout_secs, 900);
         assert_eq!(config.idle_cpu_percent, 5);
         assert_eq!(config.quit_action, QuitAction::Ask);
+        assert_eq!(config.file_manager, "auto");
+        assert_eq!(config.file_manager_mode, FileManagerMode::Auto);
     }
 }
