@@ -36,12 +36,6 @@ pub(crate) fn project_hints(app: &App) -> Vec<Hint<'static>> {
         Hint::new("c", "new", ActionId::Create, "hegn project create"),
         Hint::new("h", "link", ActionId::Import, "hegn project import"),
         Hint::new("/", "filter", ActionId::Filter, "hegn projects"),
-        Hint::new(
-            "F",
-            "files",
-            ActionId::OpenFileManager,
-            "hegn vm files <vm>",
-        ),
     ]
 }
 
@@ -57,14 +51,8 @@ pub(crate) fn vm_hints(app: &App) -> Vec<Hint<'static>> {
             ActionId::AssignProject,
             "hegn project assign",
         ),
-        Hint::new(
-            "F",
-            "files",
-            ActionId::OpenFileManager,
-            "hegn vm files <vm>",
-        ),
-        Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
         Hint::new("s", "attach", ActionId::StartVm, "hegn attach --vm <vm>"),
+        Hint::new("S", "stop", ActionId::StopVm, "hegn vm stop"),
     ]
 }
 
@@ -81,12 +69,6 @@ pub(crate) fn details_hints(app: &App) -> Vec<Hint<'static>> {
         ),
         Hint::new("e", "editor", ActionId::Edit, "hegn edit <project>"),
         Hint::new("g", "lazygit", ActionId::Lazygit, "hegn lazygit <project>"),
-        Hint::new(
-            "F",
-            "files",
-            ActionId::OpenFileManager,
-            "hegn vm files <vm>",
-        ),
     ]
 }
 
@@ -97,12 +79,6 @@ pub(crate) fn preview_hints(app: &App) -> Vec<Hint<'static>> {
     vec![
         Hint::new("Enter", "open", ActionId::Open, "hegn open <project>"),
         Hint::new("v", "VM screen", ActionId::FocusVm, "hegn vm show <vm>"),
-        Hint::new(
-            "F",
-            "files",
-            ActionId::OpenFileManager,
-            "hegn vm files <vm>",
-        ),
     ]
 }
 
@@ -514,43 +490,6 @@ mod tests {
         });
         assert!(app.searching, "clicking the filter line starts the search");
         assert_eq!(app.focus, Focus::Projects, "filtering targets the projects");
-    }
-
-    #[test]
-    fn dashboard_exposes_file_manager_hints_in_project_and_vm_panes() {
-        let (_dir, mut app) = app();
-        app.focus = Focus::Projects;
-        let project_hints = super::project_hints(&app);
-        assert!(
-            project_hints.iter().any(|hint| hint.key == "F"
-                && hint.label == "files"
-                && hint.action == ActionId::OpenFileManager),
-            "{project_hints:?}"
-        );
-        let (text, hits) = render(&app);
-        assert!(text.contains("<F> files"), "{text}");
-        assert!(
-            hits.hints
-                .iter()
-                .any(|hit| hit.action == ActionId::OpenFileManager)
-        );
-
-        app.vms = vec![vm_summary(&app)];
-        app.focus = Focus::Vms;
-        let vm_hints = super::vm_hints(&app);
-        assert!(
-            vm_hints
-                .iter()
-                .any(|hint| hint.key == "F" && hint.action == ActionId::OpenFileManager),
-            "{vm_hints:?}"
-        );
-        let (text, hits) = render(&app);
-        assert!(text.contains("<F> files"), "{text}");
-        assert!(
-            hits.hints
-                .iter()
-                .any(|hit| hit.action == ActionId::OpenFileManager)
-        );
     }
 
     #[test]

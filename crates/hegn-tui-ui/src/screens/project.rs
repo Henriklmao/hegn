@@ -33,12 +33,6 @@ pub(crate) fn hints(section: ProjectSection) -> Vec<Hint<'static>> {
                 ActionId::StartVm,
                 "hegn attach --vm <vm>",
             ),
-            Hint::new(
-                "F",
-                "files",
-                ActionId::OpenFileManager,
-                "hegn vm files <vm>",
-            ),
             Hint::new("L", "launch", ActionId::Launch, "hegn launch <project>"),
             Hint::new(
                 "e",
@@ -139,7 +133,7 @@ pub(crate) fn render_project_panel(frame: &mut Frame, app: &App, area: Rect) {
             ),
         ]),
         Line::from(Span::styled(
-            " e Editor · g Lazygit · F Files · Enter open + attach",
+            " e Editor · g Lazygit · Enter open + attach",
             Style::default().fg(MUTED),
         )),
     ];
@@ -346,26 +340,6 @@ mod tests {
         assert!(hits.terminal.is_some());
         assert!(hits.terminal_strip.is_none());
         assert!(!hits.hints.is_empty(), "sections carry hint chips");
-    }
-
-    #[test]
-    fn project_screen_exposes_the_file_manager_hint() {
-        let (_dir, mut app) = project_app();
-        app.focus = Focus::Vm;
-        let vm_hints = hints(ProjectSection::Vm);
-        assert!(
-            vm_hints.iter().any(|hint| hint.key == "F"
-                && hint.label == "files"
-                && hint.action == ActionId::OpenFileManager),
-            "{vm_hints:?}"
-        );
-        let (text, hits) = render(&app);
-        assert!(text.contains("<F> files"), "{text}");
-        assert!(
-            hits.hints
-                .iter()
-                .any(|hit| hit.action == ActionId::OpenFileManager)
-        );
     }
 
     #[test]
