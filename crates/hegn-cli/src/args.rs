@@ -464,6 +464,27 @@ pub enum VmCommands {
         #[arg(long)]
         serial: bool,
     },
+    /// Open a running VM's filesystem in the configured file manager (SSHFS).
+    #[command(visible_alias = "fm")]
+    Files {
+        name: String,
+        /// Guest path to open (defaults to /projects when present, else /).
+        #[arg(long, value_name = "GUEST_PATH")]
+        path: Option<String>,
+        /// Start the VM when it is stopped.
+        #[arg(long)]
+        start: bool,
+        /// Mount and print the host path without launching a file manager.
+        #[arg(long)]
+        mount_only: bool,
+    },
+    /// Unmount a VM's SSHFS guest filesystem.
+    Unmount {
+        name: String,
+        /// Force a lazy unmount (for example while a file manager window is open).
+        #[arg(long)]
+        lazy: bool,
+    },
     /// Delete a VM after unassigning its projects.
     Delete {
         name: String,
@@ -1009,6 +1030,75 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Attach { serial: false, .. })
+        ));
+    }
+
+    #[test]
+    fn vm_files_and_unmount_parse_flags_and_alias() {
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "vm",
+            "files",
+            "rust",
+            "--path",
+            "/projects/demo",
+            "--start",
+            "--mount-only",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command:
+                    VmCommands::Files {
+                        name,
+                        path,
+                        start,
+                        mount_only,
+                    },
+            }) => {
+                assert_eq!(name, "rust");
+                assert_eq!(path.as_deref(), Some("/projects/demo"));
+                assert!(start);
+                assert!(mount_only);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "fm", "rust"]).unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command:
+                    VmCommands::Files {
+                        name,
+                        path,
+                        start,
+                        mount_only,
+                    },
+            }) => {
+                assert_eq!(name, "rust");
+                assert!(path.is_none());
+                assert!(!start);
+                assert!(!mount_only);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "unmount", "rust", "--lazy"]).unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command: VmCommands::Unmount { name, lazy },
+            }) => {
+                assert_eq!(name, "rust");
+                assert!(lazy);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["hegn", "vm", "unmount", "rust"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Vm {
+                command: VmCommands::Unmount { lazy: false, .. }
+            })
         ));
     }
 

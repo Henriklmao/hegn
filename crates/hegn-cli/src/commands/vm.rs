@@ -468,6 +468,75 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                 }
             }
         }
+        VmCommands::Files {
+            name,
+            path,
+            start,
+            mount_only,
+        } => {
+            let vm = registry.store().load(&name)?;
+            let manager = registry.manager(vm.clone())?;
+            let mut started = false;
+            if !manager.is_running() {
+                if !start {
+                    bail!(
+                        "VM '{name}' is not running; start it with 'hegn vm start {name}' or \
+                         pass --start"
+                    );
+                }
+                manager.start()?;
+                started = true;
+            }
+            if let Some(warning) = manager.membership_warning() {
+                eprintln!("warning: {warning}");
+            }
+            if started {
+                let session = running_session(&manager, &vm)?;
+                let target = ssh_target(&config, &vm, &session)?;
+                ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
+            }
+            let mountpoint = hegn_vm::manager::mount_vm(&config, &vm)?;
+            let target_path = hegn_vm::manager::resolve_open_path(&mountpoint, path.as_deref())?;
+            if mount_only {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "vm": vm.name,
+                            "mountpoint": mountpoint,
+                            "target_path": target_path,
+                        }))?
+                    );
+                } else {
+                    println!("{}", target_path.display());
+                }
+                return Ok(0);
+            }
+            let file_manager = hegn_vm::file_manager::FileManager::resolve(&config)?;
+            file_manager.open(&target_path)?;
+            Ok(0)
+        }
+        VmCommands::Unmount { name, lazy } => {
+            let mountpoint = hegn_vm::manager::mountpoint(&config, &name)?;
+            let was_mounted = hegn_vm::manager::mount_state(&mountpoint)
+                != hegn_vm::manager::MountState::NotMounted;
+            hegn_vm::manager::unmount_vm(&config, &name, lazy)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "vm": name,
+                        "unmounted": was_mounted,
+                        "lazy": lazy,
+                    })
+                );
+            } else if was_mounted {
+                println!("VM '{name}' unmounted.");
+            } else {
+                println!("VM '{name}' is not mounted.");
+            }
+            Ok(0)
+        }
         VmCommands::Delete {
             name,
             yes,
@@ -1209,6 +1278,59 @@ mod tests {
             no_primary_member_warning("rust"),
             "hegn: rust has no primary member; starting in $HOME"
         );
+    }
+
+    #[test]
+    fn vm_files_refuses_a_stopped_vm_without_start() {
+        let (_dir, config) = config();
+        VmStore::new(&config)
+            .save(&VmConfig::from_config(
+                &config,
+                "rust",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        let err = vm_command(
+            VmCommands::Files {
+                name: "rust".into(),
+                path: None,
+                start: false,
+                mount_only: false,
+            },
+            config,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "VM 'rust' is not running; start it with 'hegn vm start rust' or pass --start"
+        );
+    }
+
+    #[test]
+    fn vm_unmount_is_a_no_op_when_nothing_is_mounted() {
+        let (_dir, config) = config();
+        let code = vm_command(
+            VmCommands::Unmount {
+                name: "rust".into(),
+                lazy: false,
+            },
+            config.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let code = vm_command(
+            VmCommands::Unmount {
+                name: "rust".into(),
+                lazy: true,
+            },
+            config,
+            true,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
     }
 
     #[test]
