@@ -236,7 +236,7 @@ Every path can be overridden in `config.toml` or by environment variables
 | `crates/hegn-config/src/vm/` | `vm.toml` model (version 2) and `VmStore` | Name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes |
 | `crates/hegn-vm/src/manager/` | Lifecycle, lock, boot plan, membership manifest, session record, autosave, idle, repair, update orchestration/state/backups/worker | One lifecycle lock per VM plus separate `run/update.lock`; preflight before spawn; every error path kills all daemons; backups are reflink-only and private |
 | `crates/hegn-vm/src/hypervisor/` | Typed REST client over `/api/v1` | Frames by `Content-Length` or chunked encoding; bounded responses; pause, resume, info, snapshot only |
-| `crates/hegn-cloud-init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block, guest update helper install | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud; `SEED_VERSION` 18 binds update plan/helper into seed identity |
+| `crates/hegn-cloud-init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block, guest update helper install | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud; `SEED_VERSION` 19 binds update plan/helper into seed identity |
 | `crates/hegn-vm/src/virtiofs/` | virtiofsd argv and process construction | One daemon per member; directory canonicalized; always sandboxed; `--cache never` |
 | `crates/hegn-images/src/rootfs/` | Per-VM disk growth and provenance recording | Sparse raw growth; qcow2 virtual size grown in place; floor of 16 GiB; new copy writes `base-image.json` |
 | `crates/hegn-images/` | Streaming download, SHA-256 verify, install, asset status, provenance and pin-update planning | Pins live in `hegn-config`; HTTPS only; checksum before rename; 4 GiB cap; no overwrite without `--force`; pin update never touches customized values; config backups `0600` |
@@ -298,7 +298,7 @@ Every path can be overridden in `config.toml` or by environment variables
     helper and `hegn-update.service` unit, control and data netplan (static, by
     MAC), the public-key-only sshd drop-in, and the authorized key for
     `ssh_user`. The update plan id and helper script are part of the seed
-    identity (`SEED_VERSION` 18). Member mounts live in one marked `/etc/fstab`
+    identity (`SEED_VERSION` 19). Member mounts live in one marked `/etc/fstab`
     block that `hegn-mounts.service` rewrites on every boot; it also drops any
     other virtiofs row below the guest projects base and remounts every member
     from the current plan so stale tags or modes cannot survive.
@@ -383,7 +383,7 @@ read-only, kind), vCPUs, memory, rootfs path and format, `network_index`, profil
 share presence, `seed_version`, `network_mode`, `seed_generation`, `ssh_user`,
 a hash of the client public key, and `update_epoch` from `updates.json` **only
 when greater than zero** (epoch `0` stays bit-identical to legacy snapshots).
-The profile share is always present, and `SEED_VERSION` 18 changes seed identity,
+The profile share is always present, and `SEED_VERSION` 19 changes seed identity,
 so upgrades may invalidate pre-update snapshots once (cold boot).
 
 **Automatic resume** selects the newest autosave whose fingerprint matches. Any
@@ -582,7 +582,7 @@ non-empty `update` commands; a stable `plan_id` hashes the plan. `plan.rs` /
 `hegn-update.service` (`0644`, enabled after provisioning, poll every 2 s,
 `Restart=always`). Only validated plan values are interpolated. Cloud-init
 installs them and binds the plan id/script into the seed identity
-(`SEED_VERSION` 18), so changing the plan or updating hegn makes the next cold
+(`SEED_VERSION` 19), so changing the plan or updating hegn makes the next cold
 boot / `vm apply` re-provision the helper. `hegn-agent/src/provision/helpers.rs`
 shares DNS/IPv4/apt lock/retry helpers between provisioning and updates. The
 helper keeps volatile state (lock, freeze watchdog pid, recent request ids) in
@@ -1213,7 +1213,7 @@ crates/
                       privilege, script, service (boot unit)
   hegn-images/        asset status, download, verify; provenance.rs (base-image.json),
                       update.rs (pin planning/rewrite); rootfs/ sparse raw and qcow2 growth
-  hegn-cloud-init/    NoCloud seed (SEED_VERSION 18, update helper + plan binding),
+  hegn-cloud-init/    NoCloud seed (SEED_VERSION 19, update helper + plan binding),
                       user-data, netplan, network config
   hegn-vm/            manager/ lifecycle: start, stop, plan, args, session, membership,
                       snapshot, autosave, idle, repair, cleanup, paths, process,
