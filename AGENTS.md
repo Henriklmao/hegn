@@ -9,6 +9,8 @@ Working agreement for agents and contributors in this repository.
 2. **Always run the open-code-review delegate check after every commit.** Use
    the `open-code-review-delegate` skill (invoked as
    `@open-code-review-delegate`) to review the commit you just created.
+3. **Always commit all changes.** Never leave work uncommitted; stage and commit
+   every change (`git add -A`).
 
 ### Build prerequisites
 

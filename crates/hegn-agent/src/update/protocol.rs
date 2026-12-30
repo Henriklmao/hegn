@@ -20,7 +20,7 @@ pub const UPDATE_PROTOCOL_VERSION: u32 = 1;
 /// Version of the generated guest helper implementation advertised in
 /// `helper.json`. Bump whenever the installed helper must be reprovisioned so
 /// running VMs with an older helper are rejected until restart.
-pub const UPDATE_HELPER_VERSION: u32 = 2;
+pub const UPDATE_HELPER_VERSION: u32 = 3;
 pub const MAX_RESULT_BYTES: usize = 64 * 1024;
 pub const MAX_HELPER_BYTES: usize = 4 * 1024;
 
