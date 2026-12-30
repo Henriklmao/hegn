@@ -368,6 +368,36 @@ case "$TARGET_HOME" in
     exit 1
     ;;
 esac
+# Never write into another user's home as root. Drop to the home's owner
+# before touching .claude so a symlink planted by that user cannot redirect
+# root's writes or ownership changes. Root-owned homes (including /root) run
+# directly.
+if [ "$(id -u)" -eq 0 ]; then
+  if [ ! -d "$TARGET_HOME" ]; then
+    echo "hegn: Claude hooks target home is not a directory: $TARGET_HOME" >&2
+    exit 1
+  fi
+  home_uid=$(stat -L -c '%u' -- "$TARGET_HOME" 2>/dev/null) || {
+    echo "hegn: cannot determine the owner of $TARGET_HOME" >&2
+    exit 1
+  }
+  if [ "$home_uid" != "0" ]; then
+    home_owner=$(id -nu "$home_uid" 2>/dev/null || true)
+    if [ -z "$home_owner" ]; then
+      echo "hegn: cannot determine the user owning $TARGET_HOME" >&2
+      exit 1
+    fi
+    if ! command -v runuser >/dev/null 2>&1; then
+      echo "hegn: runuser is required to install Claude hooks for $home_owner" >&2
+      exit 1
+    fi
+    if ! runuser -u "$home_owner" -- "$0" "$TARGET_HOME"; then
+      echo "hegn: cannot run Claude hooks installer as $home_owner" >&2
+      exit 1
+    fi
+    exit 0
+  fi
+fi
 CLAUDE_DIR="$TARGET_HOME/.claude"
 SETTINGS="$CLAUDE_DIR/settings.json"
 if [ -L "$CLAUDE_DIR" ]; then
@@ -472,13 +502,7 @@ except BaseException:
         pass
     raise
 HEGN_CLAUDE_HOOKS_PY
-  status=$?
-  if [ "$status" -eq 0 ]; then
-    if [ "$(id -u)" -eq 0 ]; then
-      chown --reference="$TARGET_HOME" "$CLAUDE_DIR" "$SETTINGS" 2>/dev/null || true
-    fi
-  fi
-  exit "$status"
+  exit $?
 fi
 
 if command -v jq >/dev/null 2>&1; then
@@ -534,9 +558,6 @@ HEGN_CLAUDE_HOOKS_JQ
     rm -f -- "$tmp"
     exit 1
   }
-  if [ "$(id -u)" -eq 0 ]; then
-    chown --reference="$TARGET_HOME" "$CLAUDE_DIR" "$SETTINGS" 2>/dev/null || true
-  fi
   exit 0
 fi
 
@@ -845,40 +866,29 @@ mod tests {
     }
 
     #[test]
-    fn claude_hook_installer_restores_home_ownership_in_both_backends() {
+    fn claude_hook_installer_drops_root_privileges_for_non_root_homes() {
         let script = claude_hooks_installer("/home/hegn");
-        let chown =
-            "chown --reference=\"$TARGET_HOME\" \"$CLAUDE_DIR\" \"$SETTINGS\" 2>/dev/null || true";
-        let guard = "if [ \"$(id -u)\" -eq 0 ]; then";
-        assert_eq!(
-            script.matches(chown).count(),
-            2,
-            "both merge backends must restore ownership: {script}"
-        );
-        let python_branch = script
-            .find("if command -v python3")
-            .expect("python backend");
-        let jq_branch = script.find("if command -v jq").expect("jq backend");
-        let python_end = script
-            .find("\nfi\n\nif command -v jq")
-            .expect("python backend end");
-        let first_chown = script.find(chown).expect("python chown");
-        let second_chown = script.rfind(chown).expect("jq chown");
         assert!(
-            python_branch < first_chown && first_chown < python_end,
-            "python backend must restore ownership after merging: {script}"
+            !script.contains("chown"),
+            "the installer must never chown from root: {script}"
         );
+        for needle in [
+            "if [ \"$(id -u)\" -eq 0 ]; then",
+            "if [ ! -d \"$TARGET_HOME\" ]; then",
+            "home_uid=$(stat -L -c '%u' -- \"$TARGET_HOME\" 2>/dev/null)",
+            "if [ \"$home_uid\" != \"0\" ]; then",
+            "home_owner=$(id -nu \"$home_uid\" 2>/dev/null || true)",
+            "runuser -u \"$home_owner\" -- \"$0\" \"$TARGET_HOME\"",
+        ] {
+            assert!(script.contains(needle), "missing {needle:?}: {script}");
+        }
+        let drop = script
+            .find("runuser -u \"$home_owner\"")
+            .expect("privilege drop");
+        let claude_dir = script.find("CLAUDE_DIR=").expect("CLAUDE_DIR");
         assert!(
-            jq_branch < second_chown,
-            "jq backend must restore ownership after merging: {script}"
-        );
-        assert!(
-            script[python_branch..python_end].contains(guard),
-            "python backend must gate ownership restoration on euid 0: {script}"
-        );
-        assert!(
-            script[jq_branch..].contains(guard),
-            "jq backend must gate ownership restoration on euid 0: {script}"
+            drop < claude_dir,
+            "privileges must be dropped before touching the home: {script}"
         );
     }
 
@@ -986,6 +996,7 @@ mod tests {
     fn claude_hooks_merge_creates_missing_settings_and_refuses_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("fresh");
+        fs::create_dir_all(&home).unwrap();
         let script_path = dir.path().join("install-hooks");
         fs::write(&script_path, claude_hooks_installer("/root")).unwrap();
 
@@ -1031,9 +1042,11 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let home = dir.path().join("home");
             fs::create_dir_all(&home).unwrap();
+            fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).unwrap();
             fs::set_permissions(&home, fs::Permissions::from_mode(0o755)).unwrap();
             let script_path = dir.path().join("install-hooks");
             fs::write(&script_path, claude_hooks_installer("/root")).unwrap();
+            fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).unwrap();
             // SAFETY: geteuid has no preconditions and cannot fail.
             let root = unsafe { libc::geteuid() } == 0;
             if root {
