@@ -40,6 +40,9 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// active on every boot. Version 18 drops every legacy virtiofs row below the
 /// guest projects base and remounts every planned member afresh, so stale
 /// fstab rows or reordered membership can never bind the wrong share at a path.
+/// Version 19 installs the guest herdr hook helper, shell hook, OpenCode
+/// plugin template and Claude hooks installer so resumed snapshots pick them
+/// up on the next cold boot.
 pub const SEED_VERSION: u32 = 19;
 
 /// Guest identity rendered into the cloud-init seed.
