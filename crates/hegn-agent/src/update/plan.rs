@@ -21,8 +21,15 @@ pub const UPDATE_SERVICE_NAME: &str = "hegn-update.service";
 /// How the selected harness is installed and updated inside the guest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HarnessManager {
-    Npm { package: &'static str },
-    Pip { package: &'static str },
+    Npm {
+        package: &'static str,
+        /// Previous package name still accepted for installed-version
+        /// detection on VMs provisioned before a package rename.
+        legacy_package: Option<&'static str>,
+    },
+    Pip {
+        package: &'static str,
+    },
     Manual,
 }
 
@@ -45,8 +52,18 @@ impl HarnessRecipe {
 
     fn package(&self) -> &'static str {
         match self.manager {
-            HarnessManager::Npm { package } | HarnessManager::Pip { package } => package,
+            HarnessManager::Npm { package, .. } | HarnessManager::Pip { package } => package,
             HarnessManager::Manual => "",
+        }
+    }
+
+    fn legacy_package(&self) -> &'static str {
+        match self.manager {
+            HarnessManager::Npm {
+                legacy_package: Some(package),
+                ..
+            } => package,
+            _ => "",
         }
     }
 }
@@ -144,19 +161,24 @@ fn harness_recipe(harness: Harness) -> Option<HarnessRecipe> {
     let manager = match harness {
         Harness::Shell => return None,
         Harness::Opencode => HarnessManager::Npm {
-            package: "opencode-ai",
+            package: "@opencode/cli",
+            legacy_package: Some("opencode-ai"),
         },
         Harness::ClaudeCode => HarnessManager::Npm {
             package: "@anthropic-ai/claude-code",
+            legacy_package: None,
         },
         Harness::Codex => HarnessManager::Npm {
             package: "@openai/codex",
+            legacy_package: None,
         },
         Harness::Pi => HarnessManager::Npm {
             package: "@earendil-works/pi-coding-agent",
+            legacy_package: None,
         },
         Harness::GeminiCli => HarnessManager::Npm {
             package: "@google/gemini-cli",
+            legacy_package: None,
         },
         Harness::Aider => HarnessManager::Pip {
             package: "aider-chat",
@@ -171,7 +193,7 @@ fn harness_recipe(harness: Harness) -> Option<HarnessRecipe> {
 }
 
 fn canonical_description(plan: &UpdatePlan) -> String {
-    let mut out = String::from("hegn-update-plan\0v1\0");
+    let mut out = String::from("hegn-update-plan\0v2\0");
     match &plan.harness {
         Some(recipe) => {
             out.push_str("harness\0");
@@ -180,6 +202,8 @@ fn canonical_description(plan: &UpdatePlan) -> String {
             out.push_str(recipe.manager_kind());
             out.push('\0');
             out.push_str(recipe.package());
+            out.push('\0');
+            out.push_str(recipe.legacy_package());
             out.push('\0');
             out.push_str(recipe.command);
             out.push('\n');
@@ -246,7 +270,8 @@ mod tests {
         assert_eq!(
             harness.manager,
             HarnessManager::Npm {
-                package: "opencode-ai"
+                package: "@opencode/cli",
+                legacy_package: Some("opencode-ai"),
             }
         );
 
@@ -254,28 +279,32 @@ mod tests {
         assert_eq!(
             claude.harness.unwrap().manager,
             HarnessManager::Npm {
-                package: "@anthropic-ai/claude-code"
+                package: "@anthropic-ai/claude-code",
+                legacy_package: None,
             }
         );
         let codex = UpdatePlan::for_vm(&config, &vm(Harness::Codex, &[])).unwrap();
         assert_eq!(
             codex.harness.unwrap().manager,
             HarnessManager::Npm {
-                package: "@openai/codex"
+                package: "@openai/codex",
+                legacy_package: None,
             }
         );
         let pi = UpdatePlan::for_vm(&config, &vm(Harness::Pi, &[])).unwrap();
         assert_eq!(
             pi.harness.unwrap().manager,
             HarnessManager::Npm {
-                package: "@earendil-works/pi-coding-agent"
+                package: "@earendil-works/pi-coding-agent",
+                legacy_package: None,
             }
         );
         let gemini = UpdatePlan::for_vm(&config, &vm(Harness::GeminiCli, &[])).unwrap();
         assert_eq!(
             gemini.harness.unwrap().manager,
             HarnessManager::Npm {
-                package: "@google/gemini-cli"
+                package: "@google/gemini-cli",
+                legacy_package: None,
             }
         );
         let aider = UpdatePlan::for_vm(&config, &vm(Harness::Aider, &[])).unwrap();

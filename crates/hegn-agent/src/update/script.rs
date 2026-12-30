@@ -35,23 +35,28 @@ WantedBy=multi-user.target
 
 pub(super) fn render_script(plan: &UpdatePlan) -> String {
     let mut script = String::new();
-    let (harness_name, harness_command, manager, package, ignore_scripts) = match &plan.harness {
-        Some(recipe) => {
-            let (manager, package) = match recipe.manager {
-                HarnessManager::Npm { package } => ("npm", package),
-                HarnessManager::Pip { package } => ("pip", package),
-                HarnessManager::Manual => ("manual", ""),
-            };
-            (
-                recipe.harness.slug(),
-                recipe.command,
-                manager,
-                package.to_string(),
-                matches!(recipe.harness, Harness::Pi),
-            )
-        }
-        None => ("", "", "none", String::new(), false),
-    };
+    let (harness_name, harness_command, manager, package, legacy_package, ignore_scripts) =
+        match &plan.harness {
+            Some(recipe) => {
+                let (manager, package, legacy_package) = match recipe.manager {
+                    HarnessManager::Npm {
+                        package,
+                        legacy_package,
+                    } => ("npm", package, legacy_package.unwrap_or("")),
+                    HarnessManager::Pip { package } => ("pip", package, ""),
+                    HarnessManager::Manual => ("manual", "", ""),
+                };
+                (
+                    recipe.harness.slug(),
+                    recipe.command,
+                    manager,
+                    package.to_string(),
+                    legacy_package.to_string(),
+                    matches!(recipe.harness, Harness::Pi),
+                )
+            }
+            None => ("", "", "none", String::new(), String::new(), false),
+        };
 
     let _ = write!(
         script,
@@ -68,6 +73,7 @@ HARNESS_NAME={harness_name}
 HARNESS_COMMAND={harness_command}
 HARNESS_MANAGER={manager}
 HARNESS_PACKAGE={package}
+HARNESS_LEGACY_PACKAGE={legacy_package}
 HARNESS_IGNORE_SCRIPTS={ignore_scripts}
 TOOLCHAIN_COUNT={toolchain_count}
 EXCLUDE_PKG_RE='^linux-(image|headers|generic|modules|firmware|virtual|kvm|signed|hwe|lowlatency|oem|cloud|intel|raspi|aws|gcp|azure|oracle|ibm|riscv|nvidia|starfive|allwinner|tools|base|realtime|gke)(-|$)
@@ -83,6 +89,7 @@ EXCLUDE_PKG_RE='^linux-(image|headers|generic|modules|firmware|virtual|kvm|signe
         harness_command = quote(harness_command),
         manager = manager,
         package = quote(&package),
+        legacy_package = quote(&legacy_package),
         ignore_scripts = u8::from(ignore_scripts),
         toolchain_count = plan.toolchains.len(),
     );
@@ -561,18 +568,25 @@ sys.exit(0)
 
 "##;
 
-const SCRIPT_HARNESS: &str = r##"harness_current() {
-  case "$HARNESS_MANAGER" in
-    npm)
-      local raw=""
-      raw=$(npm list -g --depth=0 --json 2>/dev/null | python3 -c 'import json,sys
+const SCRIPT_HARNESS: &str = r##"npm_package_version() {
+  npm list -g --depth=0 --json 2>/dev/null | python3 -c 'import json,sys
 try:
     data = json.load(sys.stdin)
     deps = data.get("dependencies", {})
     print(deps.get(sys.argv[1], {}).get("version", ""))
 except Exception:
     pass
-' "$HARNESS_PACKAGE" 2>/dev/null || true)
+' "$1" 2>/dev/null || true
+}
+
+harness_current() {
+  case "$HARNESS_MANAGER" in
+    npm)
+      local raw=""
+      raw=$(npm_package_version "$HARNESS_PACKAGE")
+      if [ -z "$raw" ] && [ -n "${HARNESS_LEGACY_PACKAGE:-}" ]; then
+        raw=$(npm_package_version "$HARNESS_LEGACY_PACKAGE")
+      fi
       if [ -z "$raw" ] && command -v "$HARNESS_COMMAND" >/dev/null 2>&1; then
         raw=$("$HARNESS_COMMAND" --version 2>/dev/null | extract_version || true)
       fi
@@ -763,7 +777,7 @@ const SCRIPT_APPLY_HARNESS: &str = r##"apply_harness_step() {
   if [ "$HARNESS_MANAGER" = "none" ]; then
     return 0
   fi
-  local current latest needs_major verify="" rolled_back=false
+  local current latest needs_major verify="" rolled_back=false rollback_package="$HARNESS_PACKAGE"
   current=$(harness_current)
   if [ "$HARNESS_MANAGER" = "manual" ]; then
     latest="installer"
@@ -810,11 +824,22 @@ const SCRIPT_APPLY_HARNESS: &str = r##"apply_harness_step() {
   if [ "${HARNESS_IGNORE_SCRIPTS:-0}" = "1" ]; then
     npm_flags+=(--ignore-scripts)
   fi
+  if [ "$HARNESS_MANAGER" = "npm" ] && [ -n "${HARNESS_LEGACY_PACKAGE:-}" ]; then
+    if [ -z "$(npm_package_version "$HARNESS_PACKAGE")" ] && [ -n "$(npm_package_version "$HARNESS_LEGACY_PACKAGE")" ]; then
+      rollback_package="$HARNESS_LEGACY_PACKAGE"
+    fi
+  fi
   case "$HARNESS_MANAGER" in
     npm)
       if ! npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${latest}" >/dev/null 2>&1; then
         APPLY_ERROR="harness update failed"
         return 1
+      fi
+      if [ -n "${HARNESS_LEGACY_PACKAGE:-}" ] && [ -n "$(npm_package_version "$HARNESS_LEGACY_PACKAGE")" ]; then
+        if npm uninstall --global --no-fund --no-audit "$HARNESS_LEGACY_PACKAGE" >/dev/null 2>&1; then
+          npm rebuild --global "$HARNESS_PACKAGE" >/dev/null 2>&1 || \
+            npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${latest}" >/dev/null 2>&1 || true
+        fi
       fi
       ;;
     pip)
@@ -838,7 +863,10 @@ const SCRIPT_APPLY_HARNESS: &str = r##"apply_harness_step() {
   if ! verify_harness_version "$current" "$latest" "$verify"; then
     case "$HARNESS_MANAGER" in
       npm)
-        if [ -n "$current" ] && npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${current}" >/dev/null 2>&1; then
+        if [ "$rollback_package" != "$HARNESS_PACKAGE" ]; then
+          npm uninstall --global --no-fund --no-audit "$HARNESS_PACKAGE" >/dev/null 2>&1 || true
+        fi
+        if [ -n "$current" ] && npm install "${npm_flags[@]}" "${rollback_package}@${current}" >/dev/null 2>&1; then
           rolled_back=true
         fi
         ;;
@@ -1190,8 +1218,68 @@ mod tests {
         assert!(!script.contains("\"-security\" in line"));
         assert!(!script.contains("autoremove"));
         assert!(script.contains("rustup update stable"));
-        assert!(script.contains("opencode-ai"));
+        assert!(script.contains("HARNESS_PACKAGE='@opencode/cli'"));
+        assert!(script.contains("HARNESS_LEGACY_PACKAGE='opencode-ai'"));
         assert!(!script.contains("request.json\":"));
+    }
+
+    #[test]
+    fn opencode_detects_legacy_package_version_until_new_package_is_installed() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config(dir.path());
+        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let script = plan.script();
+        let main_index = script.find("if [ -L \"$CONTROL\" ]").unwrap();
+        let defs_path = dir.path().join("defs.sh");
+        std::fs::write(&defs_path, &script[..main_index]).unwrap();
+
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir(&bin_dir).unwrap();
+        let npm = bin_dir.join("npm");
+        std::fs::write(
+            &npm,
+            "#!/bin/bash\n\
+             if [ \"${1:-}\" = list ]; then\n\
+               printf '%s\\n' \"$FAKE_NPM_LIST\"\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&npm, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = format!(
+            "{}:{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        for (listing, expected) in [
+            (
+                r#"{"dependencies":{"opencode-ai":{"version":"1.19.6"}}}"#,
+                "1.19.6",
+            ),
+            (
+                r#"{"dependencies":{"@opencode/cli":{"version":"2.7.0"},"opencode-ai":{"version":"1.19.6"}}}"#,
+                "2.7.0",
+            ),
+        ] {
+            let output = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "set -eu; source {}; harness_current",
+                    defs_path.display()
+                ))
+                .env("PATH", &path)
+                .env("FAKE_NPM_LIST", listing)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+        }
     }
 
     #[test]
@@ -1207,7 +1295,7 @@ mod tests {
             "{script}"
         );
         assert!(
-            script.contains(r#"npm install "${npm_flags[@]}" "${HARNESS_PACKAGE}@${current}""#),
+            script.contains(r#"npm install "${npm_flags[@]}" "${rollback_package}@${current}""#),
             "{script}"
         );
         assert_bash_syntax("pi", &script);
