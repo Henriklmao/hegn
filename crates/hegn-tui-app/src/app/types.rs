@@ -523,6 +523,8 @@ pub enum ActionId {
     SubmitFork,
     Edit,
     Lazygit,
+    /// Open the selected VM's filesystem in the configured file manager.
+    OpenFileManager,
     Refresh,
     Help,
     HelpSearch,
@@ -769,6 +771,11 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
         label: "Open lazygit",
         action: ActionId::Lazygit,
         shortcut: Some("g"),
+    },
+    PaletteAction {
+        label: "Open VM in file manager",
+        action: ActionId::OpenFileManager,
+        shortcut: Some("F"),
     },
     PaletteAction {
         label: "Git checkpoint",
@@ -1827,6 +1834,21 @@ mod tests {
             entry.action,
             ActionId::ProjectConfig | ActionId::GlobalConfig | ActionId::Doctor
         )));
+    }
+
+    #[test]
+    fn palette_lists_the_open_file_manager_action() {
+        let entry = PALETTE_ACTIONS
+            .iter()
+            .find(|entry| entry.action == ActionId::OpenFileManager)
+            .expect("missing palette entry for OpenFileManager");
+        assert_eq!(entry.label, "Open VM in file manager");
+        assert_eq!(entry.shortcut, Some("F"));
+        assert!(
+            filter_palette("file manager")
+                .iter()
+                .any(|entry| entry.action == ActionId::OpenFileManager)
+        );
     }
 
     #[test]
