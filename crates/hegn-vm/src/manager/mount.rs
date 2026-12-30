@@ -426,10 +426,15 @@ fn remove_mountpoint_dir_if_empty(mountpoint: &Path) -> Result<()> {
 /// Resolve the path to open inside a mounted guest filesystem.
 ///
 /// An explicit `guest_subpath` has leading slashes stripped and any `..`
-/// component rejected. Without an explicit path (or for an empty one), the
-/// mounted `/projects` directory is preferred when present, otherwise the
-/// filesystem root at `mountpoint`.
+/// component rejected. Symlinks at the mountpoint leaf or in any path component
+/// below it are refused because the guest controls the remote filesystem and
+/// could point them at host paths. Without an explicit path (or for an empty
+/// one), the mounted `/projects` directory is preferred when it is a real
+/// directory, otherwise the filesystem root at `mountpoint`.
 pub fn resolve_open_path(mountpoint: &Path, guest_subpath: Option<&str>) -> Result<PathBuf> {
+    refuse_symlinked_mountpoint(mountpoint)?;
+    let canonical_mountpoint = fs::canonicalize(mountpoint).ok();
+
     if let Some(subpath) = guest_subpath.map(str::trim).filter(|path| !path.is_empty()) {
         if subpath.contains('\0') {
             bail!("guest path contains a NUL byte");
@@ -451,14 +456,114 @@ pub fn resolve_open_path(mountpoint: &Path, guest_subpath: Option<&str>) -> Resu
         if relative.as_os_str().is_empty() {
             return Ok(mountpoint.to_path_buf());
         }
-        return Ok(mountpoint.join(relative));
+        reject_symlinked_guest_components(mountpoint, &relative, subpath)?;
+        let candidate = mountpoint.join(relative);
+        verify_inside_mountpoint(
+            mountpoint,
+            canonical_mountpoint.as_deref(),
+            &candidate,
+            subpath,
+        )?;
+        return Ok(candidate);
     }
+
     let projects = mountpoint.join("projects");
-    if projects.is_dir() {
-        Ok(projects)
-    } else {
-        Ok(mountpoint.to_path_buf())
+    match fs::symlink_metadata(&projects) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            bail!(
+                "refusing symlinked guest path /projects: {} is a symlink",
+                projects.display()
+            );
+        }
+        Ok(metadata) if metadata.is_dir() => {
+            verify_inside_mountpoint(
+                mountpoint,
+                canonical_mountpoint.as_deref(),
+                &projects,
+                "/projects",
+            )?;
+            Ok(projects)
+        }
+        Ok(_) => Ok(mountpoint.to_path_buf()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(mountpoint.to_path_buf()),
+        Err(error) => Err(error)
+            .with_context(|| format!("failed to inspect guest path {}", projects.display())),
     }
+}
+
+/// Refuse a symlinked leaf mountpoint and any non-directory mountpoint.
+fn refuse_symlinked_mountpoint(mountpoint: &Path) -> Result<()> {
+    match fs::symlink_metadata(mountpoint) {
+        Ok(metadata) if metadata.file_type().is_symlink() => bail!(
+            "refusing symlinked SSHFS mountpoint {}",
+            mountpoint.display()
+        ),
+        Ok(metadata) if !metadata.is_dir() => bail!(
+            "refusing SSHFS mountpoint {}: not a directory",
+            mountpoint.display()
+        ),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "failed to inspect SSHFS mountpoint {}",
+                mountpoint.display()
+            )
+        }),
+    }
+}
+
+/// Reject any existing component of `relative` below `mountpoint` that is a
+/// symlink. Missing components end the walk because nothing deeper can exist.
+fn reject_symlinked_guest_components(
+    mountpoint: &Path,
+    relative: &Path,
+    display: &str,
+) -> Result<()> {
+    let mut prefix = mountpoint.to_path_buf();
+    for component in relative.components() {
+        let Component::Normal(part) = component else {
+            continue;
+        };
+        prefix.push(part);
+        match fs::symlink_metadata(&prefix) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                bail!(
+                    "refusing symlinked guest path {display}: {} is a symlink",
+                    prefix.display()
+                );
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("failed to inspect guest path {}", prefix.display()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Defense in depth: if `candidate` resolves, its canonical path must stay
+/// inside the canonical mountpoint.
+fn verify_inside_mountpoint(
+    mountpoint: &Path,
+    canonical_mountpoint: Option<&Path>,
+    candidate: &Path,
+    display: &str,
+) -> Result<()> {
+    let Some(canonical_mountpoint) = canonical_mountpoint else {
+        return Ok(());
+    };
+    if let Ok(canonical_candidate) = fs::canonicalize(candidate)
+        && !canonical_candidate.starts_with(canonical_mountpoint)
+    {
+        bail!(
+            "refusing guest path {display} that escapes the SSHFS mountpoint {}",
+            mountpoint.display()
+        );
+    }
+    Ok(())
 }
 
 fn load_session(config: &Config, vm: &VmConfig) -> Result<SessionRecord> {
@@ -596,6 +701,9 @@ fn sshfs_args(target: &SshTarget, mountpoint: &Path) -> Vec<OsString> {
     push_option(&mut args, OsString::from("ServerAliveInterval=15"));
     push_option(&mut args, OsString::from("ServerAliveCountMax=3"));
     push_option(&mut args, OsString::from("reconnect"));
+    push_option(&mut args, OsString::from("noexec"));
+    push_option(&mut args, OsString::from("nosuid"));
+    push_option(&mut args, OsString::from("nodev"));
 
     args.push(format!("{}@{}:/", target.user, target.host).into());
     args.push(mountpoint.as_os_str().to_os_string());
@@ -991,6 +1099,56 @@ mod tests {
         }
     }
 
+    #[test]
+    fn resolve_open_path_refuses_symlinked_mountpoint_and_guest_components() {
+        let dir = tempfile::tempdir().unwrap();
+        let mountpoint = dir.path().join("mnt");
+        fs::create_dir_all(&mountpoint).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret"), b"host secret").unwrap();
+
+        // A symlinked leaf mountpoint is refused for explicit and default paths.
+        let linked_mountpoint = dir.path().join("mnt-link");
+        std::os::unix::fs::symlink(&mountpoint, &linked_mountpoint).unwrap();
+        for path in [Some("/projects/demo"), None] {
+            let error = resolve_open_path(&linked_mountpoint, path)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("symlinked SSHFS mountpoint"), "{error}");
+        }
+
+        // A symlinked /projects is refused instead of followed.
+        std::os::unix::fs::symlink(&outside, mountpoint.join("projects")).unwrap();
+        let error = resolve_open_path(&mountpoint, None)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("symlinked guest path /projects"), "{error}");
+        let explicit = resolve_open_path(&mountpoint, Some("/projects/demo"));
+        let error = explicit.unwrap_err().to_string();
+        assert!(error.contains("refusing symlinked guest path"), "{error}");
+
+        // A symlink in any component of an explicit subpath is refused, and
+        // the target outside the mountpoint is never returned.
+        std::os::unix::fs::symlink(&outside, mountpoint.join("escape")).unwrap();
+        for subpath in ["/escape/secret", "escape", "/escape"] {
+            let error = resolve_open_path(&mountpoint, Some(subpath))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("refusing symlinked guest path"),
+                "{subpath}: {error}"
+            );
+        }
+
+        // Missing explicit subpaths stay allowed when no existing component
+        // is a symlink.
+        assert_eq!(
+            resolve_open_path(&mountpoint, Some("/missing/demo")).unwrap(),
+            mountpoint.join("missing/demo")
+        );
+    }
+
     fn ssh_target(key: &Path, known_hosts: &Path) -> SshTarget {
         SshTarget::new(
             "demo",
@@ -1078,6 +1236,9 @@ mod tests {
             "ServerAliveInterval=15",
             "ServerAliveCountMax=3",
             "reconnect",
+            "noexec",
+            "nosuid",
+            "nodev",
         ] {
             assert!(
                 options.contains(&required),
@@ -1157,6 +1318,9 @@ mod tests {
         assert!(lines.contains(&"ssh_command=ssh -F /dev/null"), "{logged}");
         assert!(lines.contains(&"ForwardAgent=no"), "{logged}");
         assert!(lines.contains(&"ClearAllForwardings=yes"), "{logged}");
+        assert!(lines.contains(&"noexec"), "{logged}");
+        assert!(lines.contains(&"nosuid"), "{logged}");
+        assert!(lines.contains(&"nodev"), "{logged}");
         let source = format!("root@{}:/", hegn_network::control_guest_ip(0));
         assert_eq!(lines[lines.len() - 2], source.as_str(), "{logged}");
         assert_eq!(
