@@ -696,6 +696,13 @@ impl App {
         self.vms.get(self.dashboard_vm_selected)
     }
 
+    /// Whether the cached VM summary list reports `vm` as running.
+    pub fn vm_is_running(&self, vm: &str) -> bool {
+        self.vms
+            .iter()
+            .any(|summary| summary.name == vm && summary.state == "running")
+    }
+
     /// Keep the dashboard VM selection inside the list after a refresh.
     pub fn clamp_dashboard_vm_selection(&mut self) {
         if self.vms.is_empty() {
