@@ -26,6 +26,7 @@ pub use plan::{
     UPDATE_SERVICE_NAME, UPDATE_SERVICE_PATH, UpdatePlan,
 };
 pub use protocol::{
-    HelperReady, MAX_HELPER_BYTES, MAX_RESULT_BYTES, UPDATE_PROTOCOL_VERSION, UpdateOp,
-    UpdateRequest, UpdateResult, is_valid_request_id, new_request_id,
+    HelperReady, MAX_HELPER_BYTES, MAX_RESULT_BYTES, UPDATE_HELPER_VERSION,
+    UPDATE_PROTOCOL_VERSION, UpdateOp, UpdateRequest, UpdateResult, is_valid_request_id,
+    new_request_id,
 };

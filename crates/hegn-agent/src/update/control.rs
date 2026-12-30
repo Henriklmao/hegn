@@ -13,8 +13,8 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 
 use super::protocol::{
-    HelperReady, MAX_HELPER_BYTES, MAX_RESULT_BYTES, UPDATE_PROTOCOL_VERSION, UpdateRequest,
-    UpdateResult, is_valid_request_id,
+    HelperReady, MAX_HELPER_BYTES, MAX_RESULT_BYTES, UPDATE_HELPER_VERSION,
+    UPDATE_PROTOCOL_VERSION, UpdateRequest, UpdateResult, is_valid_request_id,
 };
 use crate::profile::fs::{DirFd, EntryKind, temporary_name};
 
@@ -187,7 +187,7 @@ pub fn read_helper(bundle_dir: &Path) -> Result<Option<HelperReady>> {
     let Ok(helper) = serde_json::from_slice::<HelperReady>(&raw) else {
         return Ok(None);
     };
-    if helper.version != UPDATE_PROTOCOL_VERSION || !is_valid_plan_id(&helper.plan_id) {
+    if helper.version != UPDATE_HELPER_VERSION || !is_valid_plan_id(&helper.plan_id) {
         return Ok(None);
     }
     Ok(Some(helper))
@@ -413,7 +413,7 @@ mod tests {
         assert!(read_helper(&bundle).unwrap().is_none());
         ensure_control_dir(&bundle).unwrap();
         let helper = HelperReady {
-            version: UPDATE_PROTOCOL_VERSION,
+            version: UPDATE_HELPER_VERSION,
             plan_id: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".into(),
         };
         fs::write(
@@ -423,9 +423,21 @@ mod tests {
         .unwrap();
         assert_eq!(read_helper(&bundle).unwrap(), Some(helper.clone()));
 
+        // Helpers from an older implementation must not be treated as ready.
+        let old = HelperReady {
+            version: UPDATE_HELPER_VERSION - 1,
+            plan_id: helper.plan_id.clone(),
+        };
+        fs::write(
+            bundle.join("control/helper.json"),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        assert!(read_helper(&bundle).unwrap().is_none());
+
         for bad_plan in ["abc123", "plan-a", &helper.plan_id.to_uppercase()] {
             let bad = HelperReady {
-                version: UPDATE_PROTOCOL_VERSION,
+                version: UPDATE_HELPER_VERSION,
                 plan_id: bad_plan.into(),
             };
             fs::write(

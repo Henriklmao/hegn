@@ -1159,7 +1159,7 @@ mod tests {
     use chrono::Utc;
     use hegn_agent::update::{
         ApplyOutcome as StoredApplyOutcome, HarnessUpdate, HelperReady, PackageSummary,
-        ToolchainUpdate, UPDATE_PROTOCOL_VERSION, UpdateState,
+        ToolchainUpdate, UPDATE_HELPER_VERSION, UpdateState,
     };
     use hegn_config::Harness;
     use std::fs;
@@ -1292,7 +1292,7 @@ mod tests {
         let bundle = profile::bundle_dir(&config, &vm).unwrap();
         hegn_agent::update::ensure_control_dir(&bundle).unwrap();
         let helper = HelperReady {
-            version: UPDATE_PROTOCOL_VERSION,
+            version: UPDATE_HELPER_VERSION,
             plan_id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
         };
         fs::write(
@@ -1398,7 +1398,7 @@ mod tests {
         let bundle = profile::bundle_dir(&config, manager.vm()).unwrap();
         hegn_agent::update::ensure_control_dir(&bundle).unwrap();
         let helper = HelperReady {
-            version: UPDATE_PROTOCOL_VERSION,
+            version: UPDATE_HELPER_VERSION,
             plan_id: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc".into(),
         };
         fs::write(
