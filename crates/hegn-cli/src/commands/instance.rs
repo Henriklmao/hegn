@@ -24,6 +24,7 @@ use super::vm::{
     no_primary_member_warning, only_attachable_vm, only_running_vm, primary_guest_path,
     resolve_project_entry, run_ssh_session, running_session, ssh_ready_context,
     ssh_session_command, ssh_target, vm_for_entry, wait_for_provision,
+    with_herdr_agent_from_command,
 };
 use crate::args::LegacyMappingCommands;
 
@@ -160,7 +161,8 @@ pub(crate) fn open(
             let target = ssh_target(&config, &vm, &session)?;
             ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
             let remote = ssh_session_command(Some(&guest_path), command.as_deref());
-            run_ssh_session(&target, remote.as_deref())
+            let target = with_herdr_agent_from_command(target, command.as_deref());
+            run_ssh_session(&target, remote.as_deref(), config.launch.herdr_agent_bridge)
         }
     }
 }
@@ -263,7 +265,8 @@ pub(crate) fn attach(
                 eprintln!("{}", no_primary_member_warning(&vm.name));
             }
             let remote = ssh_session_command(guest_path.as_deref(), command.as_deref());
-            run_ssh_session(&target, remote.as_deref())
+            let target = with_herdr_agent_from_command(target, command.as_deref());
+            run_ssh_session(&target, remote.as_deref(), config.launch.herdr_agent_bridge)
         }
     }
 }
@@ -355,7 +358,14 @@ pub(crate) fn launch_command(
                 if guest_path.is_none() {
                     eprintln!("{}", no_primary_member_warning(&vm.name));
                 }
-                ssh_launch(&config, &vm, &manager, started_now, ssh_command.as_deref())
+                ssh_launch(
+                    &config,
+                    &vm,
+                    &manager,
+                    started_now,
+                    ssh_command.as_deref(),
+                    original_command.as_deref(),
+                )
             }
         },
         LaunchAction::External {
@@ -372,7 +382,14 @@ pub(crate) fn launch_command(
                 if guest_path.is_none() {
                     eprintln!("{}", no_primary_member_warning(&vm.name));
                 }
-                ssh_launch(&config, &vm, &manager, started_now, ssh_command.as_deref())
+                ssh_launch(
+                    &config,
+                    &vm,
+                    &manager,
+                    started_now,
+                    ssh_command.as_deref(),
+                    original_command.as_deref(),
+                )
             }
         },
         LaunchAction::Spawn { program, args } => {
@@ -429,13 +446,15 @@ fn ssh_launch(
     manager: &hegn_vm::manager::VmManager,
     started_now: bool,
     command: Option<&str>,
+    herdr_agent_command: Option<&str>,
 ) -> Result<i32> {
     let session = running_session(manager, vm)?;
     let target = ssh_target(config, vm, &session)?;
     if started_now {
         ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
     }
-    run_ssh_session(&target, command)
+    let target = with_herdr_agent_from_command(target, herdr_agent_command);
+    run_ssh_session(&target, command, config.launch.herdr_agent_bridge)
 }
 
 /// Forward `--serial` to the `hegn attach` command a spawn integration runs.
