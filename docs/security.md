@@ -169,8 +169,11 @@ sideband rides the existing SSH PTY and works with `network = "off"`.
   and writes only the OSC sequence to `/dev/tty` (stdout and stderr are untouched).
   `/etc/profile.d/hegn-herdr.sh` is active only in interactive shells with the bridge env var;
   the OpenCode plugin and the Claude hooks write the same fixed agent id through a try/catch /
-  best-effort path. The Claude merge script refuses symlinked `.claude`/settings files and keeps
-  existing user hooks.
+  best-effort path. The OpenCode plugin is installed from the root-owned template
+  `/usr/local/share/hegn/opencode-herdr.js` as the SSH user during first boot. The Claude merge
+  script refuses symlinked `.claude`/settings files, keeps existing user hooks, and drops to the
+  home's owner when the target home is not root-owned instead of writing or changing ownership as
+  root.
 - **Host side.** The parser removes only complete sequences with the exact OSC 7337 prefix,
   enforces a 512-byte bound, and deserializes a strict tagged JSON enum with unknown fields
   rejected. Agent names and states are a hard allowlist; the host always reports with its own
