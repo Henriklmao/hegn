@@ -14,7 +14,7 @@ use anyhow::{Context, Result, bail};
 use hegn_config::launch::Integration;
 
 use super::command::LaunchSpec;
-use super::herdr_agent::herdr_agent_for_command;
+use super::herdr_agent::{herdr_agent_for_command, is_known_herdr_agent};
 #[cfg(test)]
 use hegn_shared::text::shell_quote;
 
@@ -311,6 +311,11 @@ fn spawn_herdr_tab_with(
     label: &str,
     herdr_agent: Option<&str>,
 ) -> Result<()> {
+    if let Some(agent) = herdr_agent
+        && !is_known_herdr_agent(agent)
+    {
+        bail!("unknown herdr agent id {agent:?}");
+    }
     let mut create = Command::new(program);
     create.args(herdr_tab_args(cwd, label));
     let output = command_output_retrying_busy(&mut create)
@@ -853,6 +858,22 @@ mod tests {
             "clearing must happen before exec: {start_call}"
         );
         assert!(!calls.contains("; exec touch '"), "{calls}");
+    }
+
+    #[test]
+    fn herdr_tab_rejects_unknown_agent_ids_before_spawning() {
+        let err = spawn_herdr_tab_with(
+            Path::new("/nonexistent/herdr"),
+            "true",
+            Path::new("/tmp"),
+            "hegn-demo",
+            Some("opencode\nrm -rf /"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown herdr agent id"), "{err}");
+        assert!(is_known_herdr_agent("opencode"));
+        assert!(!is_known_herdr_agent("unknown"));
     }
 
     #[test]
