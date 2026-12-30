@@ -40,7 +40,7 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// active on every boot. Version 18 drops every legacy virtiofs row below the
 /// guest projects base and remounts every planned member afresh, so stale
 /// fstab rows or reordered membership can never bind the wrong share at a path.
-pub const SEED_VERSION: u32 = 18;
+pub const SEED_VERSION: u32 = 19;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -1435,8 +1435,8 @@ mod tests {
     }
 
     #[test]
-    fn seed_version_is_eighteen_and_binds_the_instance_id() {
-        assert_eq!(SEED_VERSION, 18);
+    fn seed_version_is_nineteen_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 19);
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
         let id = instance_id(
             &mounts(),
