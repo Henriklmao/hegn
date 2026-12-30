@@ -83,6 +83,8 @@ Notes:
 | `hegn vm primary NAME PROJECT` | Set the member that attaches enter by default. |
 | `hegn vm projects NAME` | List members, read-only flags and guest paths. |
 | `hegn vm shell NAME` | Open the VM's harness, or a shell, in a member project. Boots the VM if needed. |
+| `hegn vm files NAME` | Open a running VM's filesystem in the configured file manager via SSHFS. Alias: `fm`. |
+| `hegn vm unmount NAME` | Unmount the VM's SSHFS guest filesystem. |
 | `hegn vm delete NAME` | Unassign the projects and remove the VM. |
 
 Flags:
@@ -93,6 +95,8 @@ Flags:
 | `vm config` | `--path` (print only the path), `--edit` (open in `$EDITOR`) |
 | `vm rebuild` | `--yes` |
 | `vm shell` | `--project PROJECT` (default: primary member), `--serial` |
+| `vm files` | `--path GUEST_PATH` (guest path to open; default: `/projects` when present, else `/`), `--start` (boot a stopped VM first), `--mount-only` (mount and print the host path without launching a file manager) |
+| `vm unmount` | `--lazy` (lazy unmount via `fusermount -z` / `umount -l`) |
 | `vm delete` | `--yes`, `--delete-files` (also removes the VM directory and its clone and worktree workspaces) |
 
 Harness values for `--harness`: `shell` (default), `opencode`, `claude-code`,
@@ -106,6 +110,33 @@ Notes:
   It refuses VMs that use an explicit `rootfs_image`.
 - `vm delete` and `vm rebuild` ask for confirmation in a terminal. `--yes` skips
   the prompt. With `--json`, pass `--yes`.
+- `vm files` mounts the running guest's entire filesystem read-write over SSHFS
+  using the per-VM SSH identity (the host `ssh_config` is ignored). Without
+  `--start` a stopped VM fails with
+  `VM '<name>' is not running; start it with 'hegn vm start <name>' or pass --start`.
+  With `--start` hegn boots the VM, waits for SSH readiness, then mounts and
+  opens. `--path` is resolved inside the mount and `..` components are refused;
+  without it `/projects` is preferred, falling back to the mount root.
+  `--mount-only` skips the launcher and prints the resolved host target path;
+  with `--json` it prints `{ "vm", "mountpoint", "target_path" }`.
+- `vm unmount` is a no-op when the VM is not mounted. `--lazy` detaches a busy
+  mount (for example while a file manager window is still open). With `--json`
+  it prints `{ "vm", "unmounted", "lazy" }`; `unmounted` is `false` when nothing
+  was mounted. Stopping a VM also unmounts its SSHFS filesystem automatically,
+  falling back to a lazy unmount when the mount is busy.
+- `vm files` uses the `file_manager` and `file_manager_mode` settings from
+  `config.toml`. In `auto` mode `"auto"` means `xdg-open`, and known terminal
+  file managers such as `yazi`, `ranger`, `lf` or `mc` are detected. GUI
+  commands are spawned detached; terminal file managers inherit the terminal.
+  The TUI binds the same flow to `F` for the selected VM or project and warns
+  when the VM is not running.
+
+```bash
+hegn vm files rust
+hegn vm fm rust --path /projects/demo --start
+hegn vm files rust --mount-only --json
+hegn vm unmount rust --lazy
+```
 
 ## Updates
 
