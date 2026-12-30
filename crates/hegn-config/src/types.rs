@@ -233,6 +233,42 @@ impl Harness {
     }
 }
 
+/// How `hegn` treats the configured file manager command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FileManagerMode {
+    /// `"auto"` means `xdg-open`; otherwise detect terminal file managers
+    /// from the command name.
+    #[default]
+    Auto,
+    /// Launch a graphical file manager detached.
+    Gui,
+    /// Run a terminal file manager with the terminal attached.
+    Tui,
+}
+
+impl FileManagerMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Gui, Self::Tui];
+
+    /// Stable TOML/CLI spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gui => "gui",
+            Self::Tui => "tui",
+        }
+    }
+
+    /// Human-readable label for settings UIs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Gui => "GUI",
+            Self::Tui => "TUI",
+        }
+    }
+}
+
 /// Whether the guest gets a guarded network device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -464,6 +500,39 @@ mod tests {
     #[test]
     fn quit_action_rejects_unknown_values() {
         let err = toml::from_str::<QuitWrapper>("quit_action = \"reboot\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant"), "{err}");
+    }
+
+    /// TOML documents are tables, so a bare enum value needs a wrapper key.
+    #[derive(Debug, Deserialize, Serialize)]
+    struct FileManagerModeWrapper {
+        file_manager_mode: FileManagerMode,
+    }
+
+    #[test]
+    fn file_manager_mode_defaults_to_auto_and_serializes_lowercase() {
+        assert_eq!(FileManagerMode::default(), FileManagerMode::Auto);
+        for mode in FileManagerMode::ALL {
+            let raw = format!("file_manager_mode = \"{}\"", mode.as_str());
+            let parsed: FileManagerModeWrapper = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.file_manager_mode, mode);
+            assert_eq!(
+                toml::to_string(&FileManagerModeWrapper {
+                    file_manager_mode: mode
+                })
+                .unwrap()
+                .trim(),
+                raw
+            );
+            assert!(!mode.label().is_empty());
+        }
+    }
+
+    #[test]
+    fn file_manager_mode_rejects_unknown_values() {
+        let err = toml::from_str::<FileManagerModeWrapper>("file_manager_mode = \"terminal\"")
             .unwrap_err()
             .to_string();
         assert!(err.contains("unknown variant"), "{err}");

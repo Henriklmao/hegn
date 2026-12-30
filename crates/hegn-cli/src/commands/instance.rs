@@ -24,6 +24,7 @@ use super::vm::{
     no_primary_member_warning, only_attachable_vm, only_running_vm, primary_guest_path,
     resolve_project_entry, run_ssh_session, running_session, ssh_ready_context,
     ssh_session_command, ssh_target, vm_for_entry, wait_for_provision,
+    with_herdr_agent_from_command,
 };
 use crate::args::LegacyMappingCommands;
 
@@ -160,7 +161,8 @@ pub(crate) fn open(
             let target = ssh_target(&config, &vm, &session)?;
             ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
             let remote = ssh_session_command(Some(&guest_path), command.as_deref());
-            run_ssh_session(&target, remote.as_deref())
+            let target = with_herdr_agent_from_command(target, command.as_deref());
+            run_ssh_session(&target, remote.as_deref(), config.launch.herdr_agent_bridge)
         }
     }
 }
@@ -263,7 +265,8 @@ pub(crate) fn attach(
                 eprintln!("{}", no_primary_member_warning(&vm.name));
             }
             let remote = ssh_session_command(guest_path.as_deref(), command.as_deref());
-            run_ssh_session(&target, remote.as_deref())
+            let target = with_herdr_agent_from_command(target, command.as_deref());
+            run_ssh_session(&target, remote.as_deref(), config.launch.herdr_agent_bridge)
         }
     }
 }
@@ -343,6 +346,7 @@ pub(crate) fn launch_command(
     let hegn =
         hegn_shared::process::current_exe().context("failed to locate the hegn executable")?;
     let action = launch::action(&spec, &vm.name, &host_path, &hegn, None, None)?;
+    let action = with_herdr_agent_hint(action, original_command.as_deref());
     let action = forward_serial_transport(action, transport.is_serial());
     match action {
         LaunchAction::Embedded { command } => match transport {
@@ -355,7 +359,14 @@ pub(crate) fn launch_command(
                 if guest_path.is_none() {
                     eprintln!("{}", no_primary_member_warning(&vm.name));
                 }
-                ssh_launch(&config, &vm, &manager, started_now, ssh_command.as_deref())
+                ssh_launch(
+                    &config,
+                    &vm,
+                    &manager,
+                    started_now,
+                    ssh_command.as_deref(),
+                    original_command.as_deref(),
+                )
             }
         },
         LaunchAction::External {
@@ -372,7 +383,14 @@ pub(crate) fn launch_command(
                 if guest_path.is_none() {
                     eprintln!("{}", no_primary_member_warning(&vm.name));
                 }
-                ssh_launch(&config, &vm, &manager, started_now, ssh_command.as_deref())
+                ssh_launch(
+                    &config,
+                    &vm,
+                    &manager,
+                    started_now,
+                    ssh_command.as_deref(),
+                    original_command.as_deref(),
+                )
             }
         },
         LaunchAction::Spawn { program, args } => {
@@ -389,10 +407,36 @@ pub(crate) fn launch_command(
             command,
             cwd,
             label,
+            herdr_agent,
         } => {
-            launch::spawn_herdr_tab(&command, &cwd, &label)?;
+            launch::spawn_herdr_tab(&command, &cwd, &label, herdr_agent.as_deref())?;
             Ok(0)
         }
+    }
+}
+
+/// Attach the Herdr agent hint detected from the unprefixed launch command.
+///
+/// The guest cwd wrapper prefixes the command with a `cd ...;` line, which
+/// hides the wrapped executable from [`launch::herdr_agent_for_command`]. The
+/// CLI already has the bare command, so restore the hint for herdr tabs.
+fn with_herdr_agent_hint(action: LaunchAction, launch_command: Option<&str>) -> LaunchAction {
+    let Some(agent) = launch_command.and_then(launch::herdr_agent_for_command) else {
+        return action;
+    };
+    match action {
+        LaunchAction::HerdrTab {
+            command,
+            cwd,
+            label,
+            herdr_agent: None,
+        } => LaunchAction::HerdrTab {
+            command,
+            cwd,
+            label,
+            herdr_agent: Some(agent.to_string()),
+        },
+        other => other,
     }
 }
 
@@ -403,13 +447,15 @@ fn ssh_launch(
     manager: &hegn_vm::manager::VmManager,
     started_now: bool,
     command: Option<&str>,
+    herdr_agent_command: Option<&str>,
 ) -> Result<i32> {
     let session = running_session(manager, vm)?;
     let target = ssh_target(config, vm, &session)?;
     if started_now {
         ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
     }
-    run_ssh_session(&target, command)
+    let target = with_herdr_agent_from_command(target, herdr_agent_command);
+    run_ssh_session(&target, command, config.launch.herdr_agent_bridge)
 }
 
 /// Forward `--serial` to the `hegn attach` command a spawn integration runs.
@@ -431,12 +477,14 @@ fn forward_serial_transport(action: LaunchAction, serial: bool) -> LaunchAction 
             mut command,
             cwd,
             label,
+            herdr_agent,
         } => {
             command.push_str(" --serial");
             LaunchAction::HerdrTab {
                 command,
                 cwd,
                 label,
+                herdr_agent,
             }
         }
         other => other,
@@ -759,11 +807,18 @@ mod tests {
             command: "hegn attach --vm demo".into(),
             cwd: std::path::PathBuf::from("/tmp/demo"),
             label: "hegn-demo".into(),
+            herdr_agent: Some("opencode".into()),
         };
-        let LaunchAction::HerdrTab { command, .. } = forward_serial_transport(herdr, true) else {
+        let LaunchAction::HerdrTab {
+            command,
+            herdr_agent,
+            ..
+        } = forward_serial_transport(herdr, true)
+        else {
             panic!("expected a herdr action");
         };
         assert_eq!(command, "hegn attach --vm demo --serial");
+        assert_eq!(herdr_agent.as_deref(), Some("opencode"));
 
         let ssh = LaunchAction::Spawn {
             program: "tmux".into(),
@@ -773,5 +828,32 @@ mod tests {
             panic!("expected a spawn action");
         };
         assert_eq!(args.last().unwrap(), "hegn attach --vm demo");
+    }
+
+    #[test]
+    fn herdr_agent_hint_comes_from_the_unprefixed_launch_command() {
+        let action = LaunchAction::HerdrTab {
+            command: "hegn attach --vm demo --command 'cd /projects/demo; opencode'".into(),
+            cwd: std::path::PathBuf::from("/tmp/demo"),
+            label: "hegn-demo".into(),
+            herdr_agent: None,
+        };
+        let LaunchAction::HerdrTab { herdr_agent, .. } =
+            with_herdr_agent_hint(action, Some("FOO=1 opencode --model x"))
+        else {
+            panic!("expected a herdr action");
+        };
+        assert_eq!(herdr_agent.as_deref(), Some("opencode"));
+
+        let shell = LaunchAction::HerdrTab {
+            command: "hegn attach --vm demo".into(),
+            cwd: std::path::PathBuf::from("/tmp/demo"),
+            label: "hegn-demo".into(),
+            herdr_agent: None,
+        };
+        let LaunchAction::HerdrTab { herdr_agent, .. } = with_herdr_agent_hint(shell, None) else {
+            panic!("expected a herdr action");
+        };
+        assert_eq!(herdr_agent, None);
     }
 }

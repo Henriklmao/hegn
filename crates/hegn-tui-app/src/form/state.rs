@@ -10,8 +10,8 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use hegn_config::vm::{SshUser, VM_CONFIG_FILE, VmConfig};
 use hegn_config::{
-    BackendKind, BackupMode, Config, Harness, NetworkMode, QuitAction, RootfsFormat, SecurityMode,
-    UpdateMode, VmUpdates,
+    BackendKind, BackupMode, Config, FileManagerMode, Harness, NetworkMode, QuitAction,
+    RootfsFormat, SecurityMode, UpdateMode, VmUpdates,
 };
 use hegn_shared::math::cycle_value;
 
@@ -237,6 +237,9 @@ impl ConfigForm {
                 ConfigField::ProfilesDir => config.profiles_dir.display().to_string(),
                 ConfigField::ExtraPackages => list_value(&config.extra_packages),
                 ConfigField::LocalEndpoints => endpoints_value(&config.local_endpoints),
+                ConfigField::FileManager => config.file_manager.clone(),
+                ConfigField::FileManagerMode => config.file_manager_mode.label().to_string(),
+                ConfigField::HerdrAgentBridge => on_off(config.launch.herdr_agent_bridge),
                 ConfigField::UpdateMode => config.updates.mode.label().to_string(),
                 ConfigField::UpdateInterval => config.updates.check_interval_hours.to_string(),
                 ConfigField::UpdatePromptOnAttach => on_off(config.updates.prompt_on_attach),
@@ -574,6 +577,10 @@ impl ConfigForm {
                     config.updates.backup =
                         cycle_value(&BackupMode::ALL, &config.updates.backup, dir.into());
                 }
+                ConfigField::FileManagerMode => {
+                    config.file_manager_mode =
+                        cycle_value(&FileManagerMode::ALL, &config.file_manager_mode, dir.into());
+                }
                 _ => {}
             },
             Draft::Vm(vm) => match field {
@@ -703,6 +710,9 @@ impl ConfigForm {
                 config.updates.prompt_on_attach
             }
             (Draft::Global(config), ConfigField::UpdateAllowMajor) => config.updates.allow_major,
+            (Draft::Global(config), ConfigField::HerdrAgentBridge) => {
+                config.launch.herdr_agent_bridge
+            }
             (Draft::Vm(vm), ConfigField::SuspendOnIdle) => vm.suspend_on_idle,
             _ => false,
         }
@@ -725,6 +735,9 @@ impl ConfigForm {
             }
             (Draft::Global(config), ConfigField::UpdateAllowMajor) => {
                 config.updates.allow_major = value
+            }
+            (Draft::Global(config), ConfigField::HerdrAgentBridge) => {
+                config.launch.herdr_agent_bridge = value
             }
             (Draft::Vm(vm), ConfigField::SuspendOnIdle) => vm.suspend_on_idle = value,
             _ => anyhow::bail!("{} is not a toggle", field.label()),
@@ -855,6 +868,36 @@ mod tests {
         select(&mut form, ConfigField::SuspendOnIdle);
         form.activate();
         assert_eq!(form.value(ConfigField::SuspendOnIdle), "off");
+    }
+
+    #[test]
+    fn file_manager_and_herdr_bridge_settings_display_and_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut form =
+            ConfigForm::global(global_config(dir.path()), dir.path().join("config.toml"));
+        assert_eq!(form.value(ConfigField::FileManager), "auto");
+        assert_eq!(form.value(ConfigField::FileManagerMode), "Auto");
+        assert_eq!(form.value(ConfigField::HerdrAgentBridge), "on");
+
+        select(&mut form, ConfigField::FileManagerMode);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::FileManagerMode), "GUI");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::FileManagerMode), "TUI");
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::FileManagerMode), "Auto");
+
+        select(&mut form, ConfigField::HerdrAgentBridge);
+        form.activate();
+        assert_eq!(form.value(ConfigField::HerdrAgentBridge), "off");
+
+        select(&mut form, ConfigField::FileManager);
+        form.activate();
+        if let Some(edit) = form.edit.as_mut() {
+            edit.buffer = "yazi --hidden".into();
+        }
+        assert!(form.commit_edit());
+        assert_eq!(form.value(ConfigField::FileManager), "yazi --hidden");
     }
 
     #[test]

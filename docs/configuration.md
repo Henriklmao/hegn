@@ -44,6 +44,8 @@ Edit settings interactively without touching TOML:
 On the **Profiles** page, pressing `Enter` on a `(missing)` harness creates a `0600` template and
 opens it in `$EDITOR`. The **Updates** page (`4`) edits the global `[updates]` policy; the VM
 editor shows the same update fields as optional overrides with an explicit **inherit** value.
+The **General** page's **Integration** group edits `file_manager`, `file_manager_mode` and
+`launch.herdr_agent_bridge` (global config only).
 
 ---
 
@@ -82,6 +84,8 @@ backend                   = "auto"          # "auto" | "cloud-hypervisor"
 cloud_init                = true            # NoCloud seed for cloud images
 guest_credential_hardening = false          # true: non-root console & ssh_user default = "hegn"
 harness                   = "shell"         # default for new VMs
+file_manager              = "auto"          # "auto" = xdg-open; or program + args (e.g. "yazi")
+file_manager_mode         = "auto"          # "auto" | "gui" | "tui"
 network                   = "guarded"       # "guarded" (web+DNS) | "off" (SSH control TAP only)
 extra_packages            = []              # seeded into new VMs (additive to harness/profile)
 auto_branch               = false           # true: create agent/hegn-session-* branch on `open`
@@ -100,6 +104,7 @@ security                  = "enforce"       # "off" | "warn" | "enforce"
 default     = "harness"                     # "harness" | "shell" | command name
 integration = "auto"                        # "auto" | "embedded" | "external" | "tmux" | "herdr"
 auto_start  = true
+herdr_agent_bridge = true                   # report guest agents to Herdr on attach
 
 [updates]
 mode                 = "prompt"             # "off" | "prompt" | "security"
@@ -131,6 +136,21 @@ allow_major          = false                # true: allow major guest upgrades
   checkbox writes the chosen action to that VM's `vm.toml` and never to `config.toml`.
 - `network = "off"` still attaches the SSH control TAP (`hegnc<i>`); only the data NIC, default
   route, and DNS are omitted.
+- `file_manager` (default `"auto"`) is the host command used to open a running VM's mounted
+  filesystem. `"auto"` opens the directory with `xdg-open`; any other value is a program plus
+  optional arguments, analogous to `$EDITOR` (for example `"nautilus"`, `"dolphin"`, `"yazi"`,
+  `"ranger --choosedir"`). The command is split on whitespace and executed without a shell, so
+  shell metacharacters stay inert; empty values, control characters/newlines and values over 512
+  bytes are rejected. Override with `HEGN_FILE_MANAGER`.
+- `file_manager_mode` (default `"auto"`; values `"auto"` | `"gui"` | `"tui"`) controls how the
+  command is launched. `"auto"` treats a command as a terminal UI (the terminal is suspended while
+  it runs) when the basename of its first token is one of `yazi`, `ranger`, `lf`, `mc`, `nnn`,
+  `vifm`, `broot`, `superfile`, or `joshuto`; all other commands are spawned detached as GUI
+  programs. `"gui"` and `"tui"` override that detection.
+- `launch.herdr_agent_bridge` (default `true`) enables the isolated SSH PTY/OSC sideband bridge
+  that reports guest agent states to the host Herdr pane when `hegn attach` runs inside Herdr
+  (`HERDR_ENV=1`). Set `herdr_agent_bridge = false` under `[launch]` to disable the bridge and the
+  guest-side reporting hooks.
 - **Deprecated v1 aliases** (`instances_dir` / `sandboxes_dir` → `vms_dir`, `shared_tag` →
   `share_tag_prefix`, `guest_mount` → `guest_projects_base`) still parse with a stderr/doctor
   warning; rewrite them to the modern names.
@@ -290,3 +310,4 @@ Place `~/.config/hegn/templates/AGENTS.md` to seed every newly created project (
 | `HEGN_KERNEL_URL`, `HEGN_KERNEL_SHA256` | `kernel_url`, `kernel_sha256` |
 | `HEGN_ROOTFS_URL`, `HEGN_ROOTFS_SHA256` | `rootfs_url`, `rootfs_sha256` |
 | `HEGN_NETWORK` | `network` |
+| `HEGN_FILE_MANAGER` | `file_manager` |

@@ -188,6 +188,12 @@ pub enum Effect {
     /// Open a harness profile template; missing templates are created first.
     OpenProfileEditor(Harness),
     OpenLazygit(PathBuf),
+    /// Mount a running VM over SSHFS and open the path in the configured file
+    /// manager. The optional guest path selects the directory inside the mount.
+    OpenVmFileManager {
+        vm: String,
+        guest_path: Option<String>,
+    },
     RefreshProjects,
     RestoreSnapshot(SnapshotMeta),
     DownloadImages,
@@ -314,6 +320,14 @@ impl Toast {
     pub fn expired(&self, now: Instant) -> bool {
         now.duration_since(self.created) > TOAST_TTL
     }
+}
+
+/// A mounted VM path waiting for the event loop to launch the file manager.
+#[derive(Debug, Clone)]
+pub struct PendingFileManager {
+    pub vm: String,
+    pub mountpoint: PathBuf,
+    pub target_path: PathBuf,
 }
 
 /// A launch request held back until the first-boot provisioner is done.
@@ -509,6 +523,8 @@ pub enum ActionId {
     SubmitFork,
     Edit,
     Lazygit,
+    /// Open the selected VM's filesystem in the configured file manager.
+    OpenFileManager,
     Refresh,
     Help,
     HelpSearch,
@@ -755,6 +771,11 @@ pub const PALETTE_ACTIONS: &[PaletteAction] = &[
         label: "Open lazygit",
         action: ActionId::Lazygit,
         shortcut: Some("g"),
+    },
+    PaletteAction {
+        label: "Open VM in file manager",
+        action: ActionId::OpenFileManager,
+        shortcut: Some("F"),
     },
     PaletteAction {
         label: "Git checkpoint",
@@ -1580,6 +1601,8 @@ pub struct App {
     pub pending_attach: Option<PendingAttach>,
     /// SSH attach worker that is still waiting for sshd.
     pub(super) ssh_attach_in_flight: Option<SshAttachRequest>,
+    /// Mounted VM path waiting for the event loop to start the file manager.
+    pub(super) pending_file_manager: Option<PendingFileManager>,
     /// Monotonic generation for [`App::ssh_attach_in_flight`].
     pub(super) ssh_attach_sequence: u64,
     /// Provisioning progress arrived before the console was attached.
@@ -1811,6 +1834,21 @@ mod tests {
             entry.action,
             ActionId::ProjectConfig | ActionId::GlobalConfig | ActionId::Doctor
         )));
+    }
+
+    #[test]
+    fn palette_lists_the_open_file_manager_action() {
+        let entry = PALETTE_ACTIONS
+            .iter()
+            .find(|entry| entry.action == ActionId::OpenFileManager)
+            .expect("missing palette entry for OpenFileManager");
+        assert_eq!(entry.label, "Open VM in file manager");
+        assert_eq!(entry.shortcut, Some("F"));
+        assert!(
+            filter_palette("file manager")
+                .iter()
+                .any(|entry| entry.action == ActionId::OpenFileManager)
+        );
     }
 
     #[test]

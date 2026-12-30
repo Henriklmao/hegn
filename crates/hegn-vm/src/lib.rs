@@ -13,6 +13,7 @@
 //! generation lives in `hegn-cloud-init`; `vm.toml` lives in `hegn-config::vm`.
 
 pub mod console;
+pub mod file_manager;
 pub mod hypervisor;
 pub mod manager;
 pub mod registry;

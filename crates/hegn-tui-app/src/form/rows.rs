@@ -78,6 +78,12 @@ pub enum ConfigField {
     ExtraPackages,
     /// Host-loopback LLM endpoints exposed through the guarded network.
     LocalEndpoints,
+    /// Host program used to open a VM's mounted filesystem.
+    FileManager,
+    /// How the configured file manager is launched (auto/gui/tui).
+    FileManagerMode,
+    /// Forward guest agent state to Herdr from `hegn attach`.
+    HerdrAgentBridge,
     /// Automatic guest update policy.
     UpdateMode,
     UpdateInterval,
@@ -151,6 +157,9 @@ impl ConfigField {
             Self::ProfilesDir => "Profiles dir",
             Self::ExtraPackages => "Extra packages",
             Self::LocalEndpoints => "Endpoints (name=port)",
+            Self::FileManager => "File manager",
+            Self::FileManagerMode => "File manager mode",
+            Self::HerdrAgentBridge => "Herdr agent bridge",
             Self::UpdateMode => "Update mode",
             Self::UpdateInterval => "Update interval (h)",
             Self::UpdatePromptOnAttach => "Update prompt on attach",
@@ -174,6 +183,7 @@ impl ConfigField {
             | Self::SshUser
             | Self::Backend
             | Self::QuitAction
+            | Self::FileManagerMode
             | Self::UpdateMode
             | Self::UpdateBackup => FieldKind::Choice,
             Self::UpdateInterval => FieldKind::Integer {
@@ -233,6 +243,7 @@ impl ConfigField {
             | Self::PeriodicSnapshots
             | Self::SuspendOnIdle
             | Self::AutoResume
+            | Self::HerdrAgentBridge
             | Self::UpdatePromptOnAttach
             | Self::UpdateAllowMajor => FieldKind::Bool,
             Self::Profile(_) => FieldKind::Action,
@@ -306,6 +317,10 @@ const GENERAL_ROWS: &[ConfigRow] = &[
     ConfigRow::Field(ConfigField::Backend),
     ConfigRow::Field(ConfigField::CloudHypervisorBin),
     ConfigRow::Field(ConfigField::VirtiofsdBin),
+    ConfigRow::Group("Integration"),
+    ConfigRow::Field(ConfigField::FileManager),
+    ConfigRow::Field(ConfigField::FileManagerMode),
+    ConfigRow::Field(ConfigField::HerdrAgentBridge),
     ConfigRow::Group("Directories"),
     ConfigRow::Field(ConfigField::ProjectsRoot),
     ConfigRow::Field(ConfigField::StateDir),
@@ -467,5 +482,30 @@ mod tests {
         let form = ConfigForm::vm(vm, config);
         assert_eq!(form.pages(), &[super::ConfigPage::General]);
         assert_eq!(form.value(super::ConfigField::LocalEndpoints), "—");
+    }
+
+    #[test]
+    fn global_only_integration_fields_stay_off_the_vm_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = global_config(dir.path());
+        let store = VmStore::new(&config);
+        let vm = VmConfig::from_config(&config, "demo", None);
+        store.save(&vm).unwrap();
+        let form = ConfigForm::vm(vm, config);
+        for field in [
+            super::ConfigField::FileManager,
+            super::ConfigField::FileManagerMode,
+            super::ConfigField::HerdrAgentBridge,
+        ] {
+            assert!(
+                super::row_of(super::ConfigKind::Vm, field).is_none(),
+                "{field:?} must not be listed on the VM form"
+            );
+            assert!(
+                super::row_of(super::ConfigKind::Global, field).is_some(),
+                "{field:?} must be listed on the global form"
+            );
+            assert_eq!(form.value(field), "—");
+        }
     }
 }

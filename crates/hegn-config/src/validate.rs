@@ -111,6 +111,7 @@ impl Config {
         {
             bail!("root_device must be a guest device path such as /dev/vda1");
         }
+        validate_file_manager(&self.file_manager)?;
         // Cloud Hypervisor's CLI packs paths into comma-separated option
         // values. A comma in one of these paths would silently change the
         // device configuration, so refuse it up front.
@@ -171,6 +172,27 @@ impl Config {
     pub fn max_rootfs_bytes(&self) -> u64 {
         u64::from(self.max_rootfs_gib) * 1024 * 1024 * 1024
     }
+}
+
+/// Maximum length of the `file_manager` command line in bytes.
+const MAX_FILE_MANAGER_LEN: usize = 512;
+
+/// Validate the configured file manager command.
+///
+/// The command is later split on ASCII whitespace and executed without a
+/// shell, so shell metacharacters are inert. Control characters (including
+/// newlines), empty values and overlong values are rejected up front.
+pub fn validate_file_manager(value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("file_manager must not be empty");
+    }
+    if value.len() > MAX_FILE_MANAGER_LEN {
+        bail!("file_manager must be at most {MAX_FILE_MANAGER_LEN} bytes");
+    }
+    if value.chars().any(char::is_control) {
+        bail!("file_manager must not contain control characters or newlines");
+    }
+    Ok(())
 }
 
 /// Why a [`LocalEndpoint`] is invalid.
@@ -327,6 +349,35 @@ mod tests {
         assert!(config.validate().is_err());
         config.snapshot_keep = 2;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn file_manager_commands_are_bounded_and_reject_control_characters() {
+        let mut config = Config::default();
+        assert!(config.validate().is_ok());
+        for good in [
+            "auto",
+            "nautilus",
+            "dolphin --new-window",
+            "/usr/bin/yazi --hidden",
+            &"a".repeat(512),
+        ] {
+            config.file_manager = good.into();
+            assert!(config.validate().is_ok(), "{good:?} must be valid");
+        }
+        for bad in [
+            "",
+            "   ",
+            "yazi\nrm -rf /",
+            "yazi\r",
+            "yazi\t--hidden",
+            "yazi\0",
+            "yazi\u{1b}[2J",
+            &"a".repeat(513),
+        ] {
+            config.file_manager = bad.into();
+            assert!(config.validate().is_err(), "{bad:?} must be rejected");
+        }
     }
 
     #[test]

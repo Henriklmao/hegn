@@ -460,13 +460,85 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                     if started {
                         ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
                     }
-                    let command = ssh_session_command(
-                        Some(&guest_path),
-                        (!spec.is_shell()).then_some(spec.command.as_str()),
-                    );
-                    run_ssh_session(&target, command.as_deref())
+                    let original_command = (!spec.is_shell()).then_some(spec.command.as_str());
+                    let command = ssh_session_command(Some(&guest_path), original_command);
+                    let target = with_herdr_agent_from_command(target, original_command);
+                    run_ssh_session(
+                        &target,
+                        command.as_deref(),
+                        config.launch.herdr_agent_bridge,
+                    )
                 }
             }
+        }
+        VmCommands::Files {
+            name,
+            path,
+            start,
+            mount_only,
+        } => {
+            let vm = registry.store().load(&name)?;
+            let manager = registry.manager(vm.clone())?;
+            let mut started = false;
+            if !manager.is_running() {
+                if !start {
+                    bail!(
+                        "VM '{name}' is not running; start it with 'hegn vm start {name}' or \
+                         pass --start"
+                    );
+                }
+                manager.start()?;
+                started = true;
+            }
+            if let Some(warning) = manager.membership_warning() {
+                eprintln!("warning: {warning}");
+            }
+            if started {
+                let session = running_session(&manager, &vm)?;
+                let target = ssh_target(&config, &vm, &session)?;
+                ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
+            }
+            let mountpoint = hegn_vm::manager::mount_vm(&config, &vm)?;
+            let target_path = hegn_vm::manager::resolve_open_path(&mountpoint, path.as_deref())?;
+            if mount_only {
+                if json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "vm": vm.name,
+                            "mountpoint": mountpoint,
+                            "target_path": target_path,
+                        }))?
+                    );
+                } else {
+                    println!("{}", target_path.display());
+                }
+                return Ok(0);
+            }
+            let file_manager = hegn_vm::file_manager::FileManager::resolve(&config)?;
+            file_manager.open(&target_path)?;
+            Ok(0)
+        }
+        VmCommands::Unmount { name, lazy } => {
+            let mountpoint = hegn_vm::manager::mountpoint(&config, &name)?;
+            let was_mounted = hegn_vm::manager::mount_state(&mountpoint)
+                != hegn_vm::manager::MountState::NotMounted;
+            hegn_vm::manager::unmount_vm(&config, &name, lazy)?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "vm": name,
+                        "unmounted": was_mounted,
+                        "lazy": lazy,
+                    })
+                );
+            } else if was_mounted {
+                println!("VM '{name}' unmounted.");
+            } else {
+                println!("VM '{name}' is not mounted.");
+            }
+            Ok(0)
         }
         VmCommands::Delete {
             name,
@@ -926,7 +998,7 @@ fn ssh_record_hint(vm: &str) -> String {
 }
 
 /// Guest session context forwarded over SSH.
-pub(crate) fn session_guest_env(vm: &str, session: &SessionRecord) -> GuestEnv {
+pub(crate) fn session_guest_env(vm: &str, session: &SessionRecord, herdr_bridge: bool) -> GuestEnv {
     let project = session
         .project
         .file_name()
@@ -943,6 +1015,7 @@ pub(crate) fn session_guest_env(vm: &str, session: &SessionRecord) -> GuestEnv {
         project,
         harness: session.harness.label().to_string(),
         workspace: workspace.display().to_string(),
+        herdr_bridge,
     }
 }
 
@@ -982,7 +1055,26 @@ pub(crate) fn ssh_target(
         identity.known_hosts().to_path_buf(),
     )
     .with_context(|| format!("invalid SSH target for VM '{}'", vm.name))?;
-    Ok(target.with_env(session_guest_env(&vm.name, session)))
+    Ok(target.with_env(session_guest_env(
+        &vm.name,
+        session,
+        config.launch.herdr_agent_bridge,
+    )))
+}
+
+/// Attach the Herdr agent hint implied by an unprefixed launch command.
+///
+/// Wrapped guest commands (`cd ...; <command>`) must be mapped before
+/// wrapping, so callers pass the bare command they received or resolved.
+pub(crate) fn with_herdr_agent_from_command(target: SshTarget, command: Option<&str>) -> SshTarget {
+    let Some(agent) = command
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .and_then(launch::herdr_agent_for_command)
+    else {
+        return target;
+    };
+    target.with_herdr_agent(agent)
 }
 
 /// The remote command for an SSH session, anchored in the guest project path.
@@ -1010,8 +1102,15 @@ pub(crate) fn ssh_session_command(
 /// Run an SSH session and propagate the remote exit code.
 ///
 /// Transport failures become a hegn error that names the VM and destination.
-pub(crate) fn run_ssh_session(target: &SshTarget, command: Option<&str>) -> Result<i32> {
-    ssh_failure_context(target, target.interactive(command))
+pub(crate) fn run_ssh_session(
+    target: &SshTarget,
+    command: Option<&str>,
+    herdr_agent_bridge: bool,
+) -> Result<i32> {
+    ssh_failure_context(
+        target,
+        target.interactive_with_options(Path::new("ssh"), command, herdr_agent_bridge),
+    )
 }
 
 /// Attach the VM/destination context to an SSH result, for callers and tests.
@@ -1209,6 +1308,59 @@ mod tests {
             no_primary_member_warning("rust"),
             "hegn: rust has no primary member; starting in $HOME"
         );
+    }
+
+    #[test]
+    fn vm_files_refuses_a_stopped_vm_without_start() {
+        let (_dir, config) = config();
+        VmStore::new(&config)
+            .save(&VmConfig::from_config(
+                &config,
+                "rust",
+                Some(Harness::Shell),
+            ))
+            .unwrap();
+        let err = vm_command(
+            VmCommands::Files {
+                name: "rust".into(),
+                path: None,
+                start: false,
+                mount_only: false,
+            },
+            config,
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert_eq!(
+            err,
+            "VM 'rust' is not running; start it with 'hegn vm start rust' or pass --start"
+        );
+    }
+
+    #[test]
+    fn vm_unmount_is_a_no_op_when_nothing_is_mounted() {
+        let (_dir, config) = config();
+        let code = vm_command(
+            VmCommands::Unmount {
+                name: "rust".into(),
+                lazy: false,
+            },
+            config.clone(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
+        let code = vm_command(
+            VmCommands::Unmount {
+                name: "rust".into(),
+                lazy: true,
+            },
+            config,
+            true,
+        )
+        .unwrap();
+        assert_eq!(code, 0);
     }
 
     #[test]
@@ -1490,11 +1642,54 @@ mod tests {
     #[test]
     fn guest_env_uses_the_recorded_project_and_workspace() {
         let record = session_record();
-        let env = session_guest_env("rust", &record);
+        let env = session_guest_env("rust", &record, true);
         assert_eq!(env.vm, "rust");
         assert_eq!(env.project, "parser");
         assert_eq!(env.harness, "shell");
         assert_eq!(env.workspace, "/projects/parser");
+        assert!(env.herdr_bridge);
+        assert!(!session_guest_env("rust", &record, false).herdr_bridge);
+    }
+
+    #[test]
+    fn ssh_target_herdr_agent_comes_from_the_unprefixed_command() {
+        let base = || {
+            SshTarget::new(
+                "rust",
+                std::net::Ipv4Addr::new(10, 214, 0, 2),
+                "root",
+                PathBuf::from("/tmp/key"),
+                PathBuf::from("/tmp/known_hosts"),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            with_herdr_agent_from_command(base(), Some("FOO=1 opencode --model x"))
+                .herdr_agent
+                .as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(
+            with_herdr_agent_from_command(base(), Some("/usr/local/bin/claude -p"))
+                .herdr_agent
+                .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            with_herdr_agent_from_command(base(), Some("cd /projects/demo && opencode"))
+                .herdr_agent,
+            None,
+            "wrapped guest commands must not be mapped"
+        );
+        assert_eq!(
+            with_herdr_agent_from_command(base(), Some("bash -l")).herdr_agent,
+            None
+        );
+        assert_eq!(
+            with_herdr_agent_from_command(base(), None).herdr_agent,
+            None
+        );
     }
 
     #[test]
@@ -1593,6 +1788,13 @@ mod tests {
         assert_eq!(target.key, identity.key());
         assert_eq!(target.known_hosts, identity.known_hosts());
         assert_eq!(target.env.project, "parser");
+        assert!(target.env.herdr_bridge);
+        assert_eq!(target.herdr_agent, None);
+
+        let mut disabled = config.clone();
+        disabled.launch.herdr_agent_bridge = false;
+        let target = ssh_target(&disabled, &vm, &record).unwrap();
+        assert!(!target.env.herdr_bridge);
     }
 
     #[test]

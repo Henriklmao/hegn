@@ -104,6 +104,13 @@ pub(super) fn host_checks(
         &["--version"],
         false,
     ));
+    checks.push(check_tool(
+        "sshfs",
+        Path::new("sshfs"),
+        &["--version"],
+        false,
+    ));
+    checks.push(fusermount_check());
     checks.push(Check::new(
         "kvm",
         Path::new("/dev/kvm").exists(),
@@ -1162,6 +1169,59 @@ fn landlock_active() -> bool {
     }
 }
 
+/// Optional informational check for the FUSE unmount helper.
+///
+/// `hegn vm files` prefers `fusermount3` and falls back to `fusermount`; a
+/// missing helper only disables that convenience feature, never core VM use.
+fn fusermount_check() -> Check {
+    fusermount_check_with(&[PathBuf::from("fusermount3"), PathBuf::from("fusermount")])
+}
+
+fn fusermount_check_with(candidates: &[PathBuf]) -> Check {
+    let mut failures = Vec::new();
+    for binary in candidates {
+        match Command::new(binary).arg("--version").output() {
+            Ok(output) if output.status.success() => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let version = stdout
+                    .lines()
+                    .chain(stderr.lines())
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                let detail = if version.is_empty() {
+                    format!("{} available", binary.display())
+                } else {
+                    format!("{version} ({})", binary.display())
+                };
+                return Check::new("fusermount", true, false, detail);
+            }
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                failures.push(format!(
+                    "`{} --version` failed: {}",
+                    binary.display(),
+                    stderr.trim()
+                ));
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                failures.push(format!("{} not found", binary.display()));
+            }
+            Err(err) => failures.push(format!("{}: {err}", binary.display())),
+        }
+    }
+    Check::new(
+        "fusermount",
+        false,
+        false,
+        format!(
+            "{}; install fuse3 (fusermount3) to unmount `hegn vm files` mounts",
+            failures.join("; ")
+        ),
+    )
+}
+
 fn check_tool(name: &str, binary: &Path, args: &[&str], required: bool) -> Check {
     match Command::new(binary).args(args).output() {
         Ok(output) if output.status.success() => {
@@ -1264,6 +1324,25 @@ mod tests {
         };
         crate::host_tools::save_cache(&config, &report).unwrap();
         assert!(host_tools_check(&config).is_none());
+    }
+
+    #[test]
+    fn fusermount_check_falls_back_and_is_optional() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing-fusermount3");
+        let working = fusermount_check_with(&[missing, PathBuf::from("/bin/true")]);
+        assert!(working.ok, "{working:?}");
+        assert!(!working.required);
+        assert!(working.detail.contains("/bin/true"), "{working:?}");
+
+        let absent = fusermount_check_with(&[
+            dir.path().join("missing-fusermount3"),
+            dir.path().join("missing-fusermount"),
+        ]);
+        assert!(!absent.ok);
+        assert!(!absent.required, "missing fusermount never fails doctor");
+        assert!(absent.detail.contains("not found"), "{absent:?}");
+        assert!(absent.line().starts_with("! "));
     }
 
     #[test]

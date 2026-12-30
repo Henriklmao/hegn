@@ -6,6 +6,67 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use super::*;
 
 impl App {
+    /// Resolve the VM and guest directory for opening the file manager.
+    ///
+    /// Shared by the `F` key and the palette action: the dashboard VM pane and
+    /// the VM screen open `/projects`; project contexts open the cached
+    /// `/projects/<slug>` path (or its deterministic fallback). A stopped VM
+    /// produces a warning toast instead of an effect.
+    pub(super) fn open_file_manager(&mut self) -> Vec<Effect> {
+        let (vm, guest_path) = match self.screen {
+            Screen::Dashboard if self.focus == Focus::Vms => {
+                let Some(vm) = self.selected_dashboard_vm() else {
+                    self.toast("no VM selected", ToastLevel::Warn);
+                    return Vec::new();
+                };
+                (vm.name.clone(), None)
+            }
+            Screen::Dashboard | Screen::Project => {
+                let project = if self.screen == Screen::Dashboard {
+                    self.selected_project().map(|project| project.path.clone())
+                } else {
+                    self.active_project().map(|project| project.path.clone())
+                };
+                let Some(project) = project else {
+                    self.toast("no project selected", ToastLevel::Warn);
+                    return Vec::new();
+                };
+                let Some(vm) = self.project_vm_name(&project).map(str::to_string) else {
+                    self.toast(
+                        "the project is unassigned — press a to pick a VM",
+                        ToastLevel::Warn,
+                    );
+                    return Vec::new();
+                };
+                let guest_path = self.project_guest_path(&project).or_else(|| {
+                    self.project_entry(&project).map(|entry| {
+                        format!(
+                            "{}/{}",
+                            self.config.guest_projects_base.trim_end_matches('/'),
+                            hegn_vm::manager::slugify(&entry.name)
+                        )
+                    })
+                });
+                (vm, guest_path)
+            }
+            Screen::Vm => {
+                let Some(vm) = self.vm_open.clone() else {
+                    self.toast("no VM selected", ToastLevel::Warn);
+                    return Vec::new();
+                };
+                (vm, None)
+            }
+        };
+        if !self.vm_is_running(&vm) {
+            self.toast(
+                format!("VM '{vm}' is not running — start it first"),
+                ToastLevel::Warn,
+            );
+            return Vec::new();
+        }
+        vec![Effect::OpenVmFileManager { vm, guest_path }]
+    }
+
     /// Feed a synthetic key to the fork form (used by clickable hints).
     pub(super) fn fork_key(&mut self, code: KeyCode) -> Vec<Effect> {
         if matches!(self.modal, Some(Modal::ForkWorkspace(_))) {
@@ -174,6 +235,7 @@ impl App {
             ActionId::SubmitFork => self.fork_key(KeyCode::Enter),
             ActionId::Edit => self.effect_for_selected(Effect::OpenEditor),
             ActionId::Lazygit => self.effect_for_selected(Effect::OpenLazygit),
+            ActionId::OpenFileManager => self.open_file_manager(),
             ActionId::Refresh => vec![Effect::RefreshProjects, Effect::RefreshVms],
             ActionId::Doctor => {
                 self.modal = Some(Modal::Doctor(DoctorModal::new(

@@ -14,6 +14,7 @@ hegn logs                                 # list serial logs
 ```
 
 - [Terminal integrations (herdr and tmux)](#terminal-integrations-herdr-and-tmux)
+- [Herdr agent status inside the VM](#herdr-agent-status-inside-the-vm)
 - [Attaching over SSH](#attaching-over-ssh)
 - [The serial console](#the-serial-console)
 - [Session logs](#session-logs)
@@ -84,6 +85,42 @@ integration = "herdr"       # only this project
 In the TUI, press `P` (project settings) and change the **Integration** row with
 `←`/`→`. `r` saves and launches. The plain attach action in the TUI uses only the
 global `[launch] integration` value.
+
+### Herdr agent status inside the VM
+
+When a session is attached inside herdr (`HERDR_ENV=1` and `HERDR_PANE_ID` set), hegn bridges agent
+state from the guest to herdr without giving the guest access to the host herdr socket:
+
+- **Sideband over the SSH PTY.** The host starts `ssh` under a PTY proxy and forwards
+  `HEGN_HERDR_BRIDGE=1` with `SendEnv`. Guest hooks write only the OSC sequence
+  `\x1b]7337;hegn-herdr;v1;<json>\x07` to `/dev/tty`; the host proxy strips it from the output
+  stream and reports the validated state to the session's own `HERDR_PANE_ID`.
+- **VM-labelled Herdr display.** Each host report also sets pane metadata
+  `--display-agent "hegn · <vm> · <agent>"` (for example `hegn · main · opencode`) guarded by the
+  reported agent and the host report source. Herdr's Agent sidebar therefore marks agents that
+  come from hegn and names their VM; the guard hides the metadata automatically when the agent
+  exits or another source replaces it. To colour those rows, style the `agent` sidebar token in
+  Herdr's `config.toml` with a `contains = "hegn"` rule.
+- **Shell hook.** `/etc/profile.d/hegn-herdr.sh` watches interactive bash/zsh sessions for
+  manually started agents (`opencode`, `claude`, `codex`, ...). It reports `idle` when the agent
+  starts and `release` when control returns to the prompt.
+- **OpenCode plugin.** The root-owned template `/usr/local/share/hegn/opencode-herdr.js` is installed
+  as the SSH user into `<ssh_home>/.config/opencode/plugins/hegn-herdr.js` on first boot. It maps
+  OpenCode events to `working` (`session.status` busy/retry, `permission.replied`), `blocked`
+  (`permission.updated`/`permission.ask`) and `idle` (`session.status` idle, `session.idle`).
+- **Claude Code hooks.** `/usr/local/libexec/hegn-install-claude-hooks` merges hooks into
+  `<ssh_home>/.claude/settings.json` idempotently, preserving existing user hooks. When run as root
+  against a home not owned by root, it drops privileges to the home's owner before touching
+  `.claude`. It runs during provisioning and again after every profile apply, so synced user hooks
+  are kept. Mapping: `UserPromptSubmit`/`PreToolUse` → `working`,
+  `PermissionRequest`/`Notification` (permission/elicitation) → `blocked`, `Stop` → `idle`,
+  `SessionEnd` → `release`.
+
+The guest hooks are gated on `HEGN_HERDR_BRIDGE=1` and are no-ops without it. Set
+`[launch] herdr_agent_bridge = false` in `config.toml` to disable the bridge and the guest-side
+hooks; outside herdr the feature is inactive. Which home receives the OpenCode plugin and Claude
+hooks follows the VM's `ssh_user` (`/root` or `/home/hegn`; `/home/ubuntu` if selected). The
+feature needs no firewall, TCP-forwarding or virtiofs change and works with `network = "off"`.
 
 ### Errors and fallbacks
 

@@ -147,6 +147,7 @@ impl App {
             }
             KeyCode::Char('a') => self.assign_selected_project(),
             KeyCode::Char('f') => self.fork_selected_project(),
+            KeyCode::Char('F') => self.handle_action(ActionId::OpenFileManager),
             KeyCode::Char('D') if self.focus == Focus::Vms => self.confirm_delete_vm(),
             KeyCode::Char('D') => self.confirm_detach_project(),
             KeyCode::Char(number @ '1'..='4') => {
@@ -316,6 +317,7 @@ impl App {
                 self.handle_action(ActionId::NewSnapshot)
             }
             KeyCode::Char('M') | KeyCode::Char('f') => self.open_fork_workspace(),
+            KeyCode::Char('F') => self.handle_action(ActionId::OpenFileManager),
             KeyCode::Char('S') => self.stop_selected_vm(),
             KeyCode::Char('A') => self.apply_selected_vm(),
             KeyCode::Char('d') if self.focus == Focus::Snapshots => self.confirm_delete_snapshot(),
@@ -428,6 +430,7 @@ impl App {
             KeyCode::Char('p') => self.set_selected_primary(),
             KeyCode::Char('a') => self.assign_project_to_open_vm(),
             KeyCode::Char('f') => self.fork_selected_member(),
+            KeyCode::Char('F') => self.handle_action(ActionId::OpenFileManager),
             KeyCode::Char('d') if self.focus == Focus::Projects => self.detach_selected_member(),
             KeyCode::Char('d') if self.focus == Focus::Snapshots => self.confirm_delete_snapshot(),
             KeyCode::Char('D') => self.confirm_delete_vm(),
@@ -591,6 +594,7 @@ impl App {
                     self.toast("insert mode — Esc returns to normal", ToastLevel::Info);
                 }
                 KeyCode::Char('M') | KeyCode::Char('f') => return self.open_fork_workspace(),
+                KeyCode::Char('F') => return self.handle_action(ActionId::OpenFileManager),
                 KeyCode::Char('L') => return self.request_launch(None),
                 KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     self.terminal.clear();
@@ -2343,6 +2347,129 @@ mod tests {
         );
         assert!(app.update_busy.contains("demo"));
         assert!(matches!(&app.modal, Some(Modal::Updates(modal)) if modal.busy));
+    }
+
+    #[test]
+    fn dashboard_f_opens_the_project_vm_with_the_project_guest_path() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.vms[0].state = "running".into();
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Projects;
+
+        let effects = app.handle_key(key(KeyCode::Char('F')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::OpenVmFileManager { vm, guest_path }]
+                    if vm == "rust" && guest_path.as_deref() == Some("/projects/demo")
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn dashboard_vm_pane_f_opens_the_selected_vm_at_projects() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.vms[0].state = "running".into();
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Vms;
+        app.dashboard_vm_selected = 0;
+
+        let effects = app.handle_key(key(KeyCode::Char('F')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::OpenVmFileManager { vm, guest_path }]
+                    if vm == "rust" && guest_path.is_none()
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn project_screen_f_opens_the_active_project_guest_path() {
+        let (_dir, mut app) = test_app();
+        let project = project_with_vm(&mut app);
+        app.vms[0].state = "running".into();
+        app.screen = Screen::Project;
+        app.open_project = Some(project);
+        app.focus = Focus::Vm;
+
+        let effects = app.handle_key(key(KeyCode::Char('F')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::OpenVmFileManager { vm, guest_path }]
+                    if vm == "rust" && guest_path.as_deref() == Some("/projects/demo")
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn vm_screen_f_opens_the_open_vm_at_projects() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.vms[0].state = "running".into();
+        app.open_vm_screen("rust".into());
+
+        let effects = app.handle_key(key(KeyCode::Char('F')));
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::OpenVmFileManager { vm, guest_path }]
+                    if vm == "rust" && guest_path.is_none()
+            ),
+            "{effects:?}"
+        );
+    }
+
+    #[test]
+    fn f_warns_and_emits_nothing_when_the_target_vm_is_stopped() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Projects;
+
+        let effects = app.handle_key(key(KeyCode::Char('F')));
+        assert!(effects.is_empty(), "{effects:?}");
+        let toast = app.toast.as_ref().expect("expected a warning toast");
+        assert_eq!(toast.level, ToastLevel::Warn);
+        assert_eq!(toast.text, "VM 'rust' is not running — start it first");
+    }
+
+    #[test]
+    fn f_warns_when_the_project_is_unassigned() {
+        let (_dir, mut app) = test_app();
+        app.set_projects(vec![fake_project("demo")]);
+        app.focus = Focus::Projects;
+
+        let effects = app.handle_key(key(KeyCode::Char('F')));
+        assert!(effects.is_empty(), "{effects:?}");
+        let toast = app.toast.as_ref().expect("expected a warning toast");
+        assert_eq!(toast.level, ToastLevel::Warn);
+        assert!(toast.text.contains("unassigned"), "{}", toast.text);
+    }
+
+    #[test]
+    fn palette_file_manager_action_matches_the_f_key() {
+        let (_dir, mut app) = test_app();
+        project_with_vm(&mut app);
+        app.vms[0].state = "running".into();
+        app.screen = Screen::Dashboard;
+        app.focus = Focus::Projects;
+
+        let effects = app.handle_action(ActionId::OpenFileManager);
+        assert!(
+            matches!(
+                effects.as_slice(),
+                [Effect::OpenVmFileManager { vm, guest_path }]
+                    if vm == "rust" && guest_path.as_deref() == Some("/projects/demo")
+            ),
+            "{effects:?}"
+        );
     }
 
     #[test]

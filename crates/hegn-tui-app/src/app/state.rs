@@ -99,6 +99,7 @@ impl App {
             pending_launch: None,
             pending_attach: None,
             ssh_attach_in_flight: None,
+            pending_file_manager: None,
             ssh_attach_sequence: 0,
             provision_running: false,
             provision_ready_seen: false,
@@ -695,6 +696,13 @@ impl App {
         self.vms.get(self.dashboard_vm_selected)
     }
 
+    /// Whether the cached VM summary list reports `vm` as running.
+    pub fn vm_is_running(&self, vm: &str) -> bool {
+        self.vms
+            .iter()
+            .any(|summary| summary.name == vm && summary.state == "running")
+    }
+
     /// Keep the dashboard VM selection inside the list after a refresh.
     pub fn clamp_dashboard_vm_selection(&mut self) {
         if self.vms.is_empty() {
@@ -938,6 +946,25 @@ impl App {
             message: message.into(),
             scroll: 0,
         });
+    }
+
+    /// Queue a successfully mounted VM path for the event loop to open.
+    pub fn queue_file_manager(
+        &mut self,
+        vm: String,
+        mountpoint: std::path::PathBuf,
+        target_path: std::path::PathBuf,
+    ) {
+        self.pending_file_manager = Some(PendingFileManager {
+            vm,
+            mountpoint,
+            target_path,
+        });
+    }
+
+    /// Take the mounted VM path waiting for the file manager, if any.
+    pub fn take_pending_file_manager(&mut self) -> Option<PendingFileManager> {
+        self.pending_file_manager.take()
     }
 
     /// Ask whether to restart `vm` so a new assignment takes effect.

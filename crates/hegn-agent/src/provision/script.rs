@@ -71,6 +71,9 @@ if [ -x /usr/local/sbin/hegn-apply-profile ]; then
   echo "hegn: applying harness profile"
   /usr/local/sbin/hegn-apply-profile || echo "hegn: profile apply failed" >&2
 fi
+if [ -x /usr/local/libexec/hegn-install-claude-hooks ]; then
+  /usr/local/libexec/hegn-install-claude-hooks || echo "hegn: Claude hooks merge failed" >&2
+fi
 if [ -f "$MARKER" ] && [ "$(cat "$MARKER" 2>/dev/null || true)" != "$PROVISION_ID" ]; then
   # The cloud-init instance changed (for example after `hegn vm apply`). Drop
   # the marker so the harness setup runs again for this seed.
@@ -230,6 +233,29 @@ mod tests {
         assert!(script.contains("install -y --no-install-recommends"));
         assert!(script.contains("grow_rootfs"));
         assert!(script.contains("apt_network_ready"));
+    }
+
+    #[test]
+    fn claude_hooks_are_merged_after_the_profile_apply() {
+        let script = ProvisionPlan::new(Harness::ClaudeCode, &[])
+            .unwrap()
+            .script();
+        let apply = script
+            .find("/usr/local/sbin/hegn-apply-profile ||")
+            .expect("the provisioner applies the profile");
+        let merge = script
+            .find("/usr/local/libexec/hegn-install-claude-hooks")
+            .expect("the provisioner merges the Claude hooks");
+        assert!(
+            apply < merge,
+            "the Claude hooks must be merged after the profile apply: {script}"
+        );
+        assert!(
+            script.contains(
+                "/usr/local/libexec/hegn-install-claude-hooks || echo \"hegn: Claude hooks merge failed\" >&2"
+            ),
+            "{script}"
+        );
     }
 
     #[test]

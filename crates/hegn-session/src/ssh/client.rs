@@ -17,6 +17,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use super::SshError;
+use crate::herdr_bridge::{HerdrReporter, herdr_pane_context, run_pty_proxy};
 
 /// Guest-side session context forwarded through `SendEnv`.
 #[derive(Debug, Clone, Default)]
@@ -25,6 +26,7 @@ pub struct GuestEnv {
     pub project: String,
     pub harness: String,
     pub workspace: String,
+    pub herdr_bridge: bool,
 }
 
 /// One resolved SSH destination for a running VM.
@@ -37,6 +39,7 @@ pub struct SshTarget {
     pub known_hosts: PathBuf,
     pub port: u16,
     pub env: GuestEnv,
+    pub herdr_agent: Option<String>,
 }
 
 /// A stderr signature that maps to a user-facing SSH failure.
@@ -73,12 +76,19 @@ impl SshTarget {
             known_hosts,
             port: DEFAULT_PORT,
             env: GuestEnv::default(),
+            herdr_agent: None,
         })
     }
 
     /// Attach the guest session context forwarded to the remote command.
     pub fn with_env(mut self, env: GuestEnv) -> Self {
         self.env = env;
+        self
+    }
+
+    /// Set the Herdr agent hint forwarded on direct interactive launches.
+    pub fn with_herdr_agent(mut self, agent: impl Into<String>) -> Self {
+        self.herdr_agent = Some(agent.into());
         self
     }
 
@@ -148,19 +158,55 @@ impl SshTarget {
         program: &Path,
         command: Option<&str>,
     ) -> Result<i32, SshError> {
+        self.interactive_with_options(program, command, false)
+    }
+
+    /// Open an interactive session, optionally routing it through the Herdr
+    /// PTY/OSC sideband bridge.
+    ///
+    /// The proxy is used only when `herdr_agent_bridge` is requested, both
+    /// stdin and stdout are terminals, and the host runs inside a Herdr pane.
+    /// Otherwise the session uses inherited stdio exactly as before.
+    pub fn interactive_with_options(
+        &self,
+        program: &Path,
+        command: Option<&str>,
+        herdr_agent_bridge: bool,
+    ) -> Result<i32, SshError> {
         // A readiness probe turns auth/transport failures into targeted errors
         // before the terminal is handed over to the client.
         self.probe_with_program(program)?;
 
         let tty = std::io::stdin().is_terminal();
+        let bridge = herdr_agent_bridge
+            && tty
+            && std::io::stdout().is_terminal()
+            && herdr_pane_context().is_some();
+
         let mut client = Command::new(program);
         client.args(self.base_args(tty, command));
+        // Only advertise the guest bridge when the host proxy is actually
+        // active; guest hooks would otherwise emit unstripped OSC sequences.
+        self.apply_env_with_bridge(&mut client, bridge);
+        self.apply_herdr_agent_hint(&mut client);
+
+        if bridge {
+            let reporter = HerdrReporter::from_env_for_vm(&self.vm);
+            let status = run_pty_proxy(
+                client,
+                self.herdr_agent.as_deref(),
+                reporter,
+                libc::STDIN_FILENO,
+                libc::STDOUT_FILENO,
+            )
+            .map_err(|error| client_error(program, error))?;
+            return self.exit_code(status);
+        }
+
         client
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
-        self.apply_env(&mut client);
-
         let status = client
             .status()
             .map_err(|error| client_error(program, error))?;
@@ -197,7 +243,7 @@ impl SshTarget {
         args.push(self.key.clone().into_os_string());
 
         let known_hosts = format_ssh_known_hosts_option(&self.known_hosts);
-        let options: [OsString; 16] = [
+        let options: [OsString; 19] = [
             "IdentitiesOnly=yes".into(),
             known_hosts,
             "GlobalKnownHostsFile=/dev/null".into(),
@@ -214,12 +260,11 @@ impl SshTarget {
             "LogLevel=ERROR".into(),
             "SendEnv=HEGN_VM".into(),
             "SendEnv=HEGN_PROJECT".into(),
-        ];
-        // The two remaining SendEnv options keep the array readable above.
-        for option in options.into_iter().chain([
             "SendEnv=HEGN_HARNESS".into(),
             "SendEnv=HEGN_WORKSPACE".into(),
-        ]) {
+            "SendEnv=HEGN_HERDR_BRIDGE".into(),
+        ];
+        for option in options {
             args.push("-o".into());
             args.push(option);
         }
@@ -250,6 +295,10 @@ impl SshTarget {
     /// Forward only non-empty context and scrub inherited `HEGN_*` variables
     /// from the host environment so stale values never leak into the guest.
     fn apply_env(&self, command: &mut Command) {
+        self.apply_env_with_bridge(command, self.env.herdr_bridge);
+    }
+
+    fn apply_env_with_bridge(&self, command: &mut Command, herdr_bridge: bool) {
         for (name, value) in [
             ("HEGN_VM", &self.env.vm),
             ("HEGN_PROJECT", &self.env.project),
@@ -262,6 +311,38 @@ impl SshTarget {
                 command.env_remove(name);
             }
         }
+        if herdr_bridge {
+            command.env("HEGN_HERDR_BRIDGE", "1");
+        } else {
+            command.env_remove("HEGN_HERDR_BRIDGE");
+        }
+    }
+
+    /// Forward `HERDR_AGENT` to the ssh child so Herdr can detect direct
+    /// launches, unless the user already provided a non-empty value.
+    fn apply_herdr_agent_hint(&self, command: &mut Command) {
+        let herdr_env = std::env::var("HERDR_ENV").ok();
+        let existing_agent = std::env::var("HERDR_AGENT").ok();
+        self.apply_herdr_agent_hint_from(command, herdr_env.as_deref(), existing_agent.as_deref());
+    }
+
+    fn apply_herdr_agent_hint_from(
+        &self,
+        command: &mut Command,
+        herdr_env: Option<&str>,
+        existing_agent: Option<&str>,
+    ) {
+        if herdr_env != Some("1") || existing_agent.is_some_and(|value| !value.is_empty()) {
+            return;
+        }
+        let Some(agent) = self
+            .herdr_agent
+            .as_deref()
+            .filter(|agent| !agent.is_empty())
+        else {
+            return;
+        };
+        command.env("HERDR_AGENT", agent);
     }
 
     fn classified_error(&self, classified: Option<ClassifiedError>) -> Option<SshError> {
@@ -475,6 +556,8 @@ mod tests {
                 "SendEnv=HEGN_HARNESS",
                 "-o",
                 "SendEnv=HEGN_WORKSPACE",
+                "-o",
+                "SendEnv=HEGN_HERDR_BRIDGE",
                 "-T",
                 "--",
                 "hegn@10.0.0.2",
@@ -634,6 +717,122 @@ mod tests {
         );
         assert!(matches!(
             target.exit_code(ExitStatus::from_raw(255 << 8)),
+            Err(SshError::TransportAfterConnect { .. })
+        ));
+    }
+
+    fn write_fake(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&path, permissions).unwrap();
+        path
+    }
+
+    fn env_value(command: &Command, key: &str) -> Option<Option<String>> {
+        command
+            .get_envs()
+            .find(|(name, _)| name.to_str() == Some(key))
+            .map(|(_, value)| value.map(|value| value.to_string_lossy().into_owned()))
+    }
+
+    #[test]
+    fn herdr_agent_builder_and_env_hint_rules() {
+        let hinted = target("hegn").with_herdr_agent("claude");
+        assert_eq!(hinted.herdr_agent.as_deref(), Some("claude"));
+
+        let mut command = Command::new("ssh");
+        hinted.apply_herdr_agent_hint_from(&mut command, Some("1"), None);
+        assert_eq!(
+            env_value(&command, "HERDR_AGENT"),
+            Some(Some("claude".to_string()))
+        );
+
+        let mut command = Command::new("ssh");
+        hinted.apply_herdr_agent_hint_from(&mut command, Some("1"), Some(""));
+        assert_eq!(
+            env_value(&command, "HERDR_AGENT"),
+            Some(Some("claude".to_string()))
+        );
+
+        let mut command = Command::new("ssh");
+        hinted.apply_herdr_agent_hint_from(&mut command, Some("1"), Some("codex"));
+        assert_eq!(env_value(&command, "HERDR_AGENT"), None);
+
+        let mut command = Command::new("ssh");
+        hinted.apply_herdr_agent_hint_from(&mut command, None, None);
+        assert_eq!(env_value(&command, "HERDR_AGENT"), None);
+
+        let mut command = Command::new("ssh");
+        target("hegn").apply_herdr_agent_hint_from(&mut command, Some("1"), None);
+        assert_eq!(env_value(&command, "HERDR_AGENT"), None);
+    }
+
+    #[test]
+    fn probe_forwards_hegn_herdr_bridge_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("env");
+        let program = write_fake(
+            dir.path(),
+            "fake-ssh",
+            &format!(
+                "printf '%s' \"${{HEGN_HERDR_BRIDGE-unset}}\" > '{}'\n",
+                output.display()
+            ),
+        );
+
+        let mut active = target("hegn");
+        active.env.herdr_bridge = true;
+        active.probe_with_program(&program).unwrap();
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "1");
+
+        let mut inactive = target("hegn");
+        inactive.env.herdr_bridge = false;
+        inactive.probe_with_program(&program).unwrap();
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "unset");
+    }
+
+    #[test]
+    fn direct_interactive_path_never_advertises_a_bridge() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("env");
+        let program = write_fake(
+            dir.path(),
+            "fake-ssh",
+            &format!(
+                "for last; do :; done\n\
+                 if [ \"$last\" = true ]; then exit 0; fi\n\
+                 printf '%s' \"${{HEGN_HERDR_BRIDGE-unset}}\" > '{}'\n\
+                 exit 0\n",
+                output.display()
+            ),
+        );
+        let mut target = target("hegn");
+        target.env.herdr_bridge = true;
+        assert_eq!(
+            target
+                .interactive_with_options(&program, None, false)
+                .unwrap(),
+            0
+        );
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), "unset");
+    }
+
+    #[test]
+    fn interactive_maps_exit_255_to_transport_after_connect() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake(
+            dir.path(),
+            "fake-ssh",
+            "for last; do :; done\n\
+             if [ \"$last\" = true ]; then exit 0; fi\n\
+             exit 255\n",
+        );
+        let target = target("hegn");
+        assert!(matches!(
+            target.interactive_with_program(&program, None),
             Err(SshError::TransportAfterConnect { .. })
         ));
     }

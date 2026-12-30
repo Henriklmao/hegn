@@ -187,6 +187,13 @@ impl VmManager {
         let vm_binary = self.trusted_vm_binary(session.as_ref().and_then(|s| s.vm_binary.as_ref()));
         let virtiofsd_bin = super::process::resolved_virtiofsd_bin(&self.config);
 
+        unmount_sshfs_for_stop(
+            &self.config,
+            &self.vm.name,
+            &paths.event_log,
+            super::mount::unmount_vm,
+        );
+
         if let Some(pid) = vm_pid {
             terminate(pid, &vm_binary);
         }
@@ -218,14 +225,97 @@ impl VmManager {
     }
 }
 
+/// Best-effort unmount of a VM's SSHFS guest mount before stop tears it down.
+///
+/// A normal unmount that fails (for example because a file manager still holds
+/// the mount open) falls back to a lazy unmount. Errors are logged and never
+/// fail the VM stop; a VM that was never mounted is a cheap no-op.
+fn unmount_sshfs_for_stop(
+    config: &hegn_config::Config,
+    vm: &str,
+    event_log: &std::path::Path,
+    unmount: impl Fn(&hegn_config::Config, &str, bool) -> Result<()>,
+) {
+    match unmount(config, vm, false) {
+        Ok(()) => {}
+        Err(err) => match unmount(config, vm, true) {
+            Ok(()) => append_event_log(
+                event_log,
+                &format!("sshfs unmount for VM '{vm}' failed ({err:#}); fell back to lazy unmount"),
+            ),
+            Err(lazy_err) => append_event_log(
+                event_log,
+                &format!(
+                    "warning: could not unmount sshfs for VM '{vm}': {err:#}; lazy unmount also \
+                     failed: {lazy_err:#}"
+                ),
+            ),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::StopOptions;
+    use super::{StopOptions, unmount_sshfs_for_stop};
     use crate::manager::test_support::{config_with_assets, manager};
 
     #[test]
     fn stop_options_snapshot_by_default() {
         assert!(StopOptions::default().snapshot);
+    }
+
+    #[test]
+    fn stop_logs_a_busy_unmount_and_falls_back_to_lazy() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let log_path = dir.path().join("hegn.log");
+        let calls = std::cell::RefCell::new(Vec::new());
+
+        unmount_sshfs_for_stop(&config, "demo", &log_path, |_, vm, lazy| {
+            calls.borrow_mut().push((vm.to_string(), lazy));
+            if lazy {
+                Ok(())
+            } else {
+                Err(anyhow::anyhow!("Device or resource busy"))
+            }
+        });
+
+        assert_eq!(
+            *calls.borrow(),
+            vec![("demo".to_string(), false), ("demo".to_string(), true)]
+        );
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("fell back to lazy unmount"), "{log}");
+        assert!(log.contains("Device or resource busy"), "{log}");
+    }
+
+    #[test]
+    fn stop_ignores_total_unmount_failure_and_logs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let log_path = dir.path().join("hegn.log");
+        let calls = std::cell::RefCell::new(0);
+
+        unmount_sshfs_for_stop(&config, "demo", &log_path, |_, _, _| {
+            *calls.borrow_mut() += 1;
+            Err(anyhow::anyhow!("unmount failed"))
+        });
+
+        assert_eq!(*calls.borrow(), 2);
+        let log = std::fs::read_to_string(&log_path).unwrap();
+        assert!(log.contains("could not unmount sshfs"), "{log}");
+        assert!(log.contains("lazy unmount also failed"), "{log}");
+    }
+
+    #[test]
+    fn successful_stop_unmount_does_not_write_an_event_log_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let log_path = dir.path().join("hegn.log");
+
+        unmount_sshfs_for_stop(&config, "demo", &log_path, |_, _, _| Ok(()));
+
+        assert!(!log_path.exists());
     }
 
     #[test]
@@ -344,6 +434,10 @@ mod tests {
         assert!(!paths.cloud_init.exists());
         assert!(!paths.membership.exists());
         assert!(!paths.virtiofs_pid(0).exists());
+        assert!(
+            !paths.run_dir.join("mnt").exists(),
+            "stop must not create a mountpoint for a VM that was never mounted"
+        );
         assert!(project.join("README.md").is_file());
     }
 

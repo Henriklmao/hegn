@@ -23,8 +23,9 @@ use crate::App;
 use crate::jobs::{
     CreateVmRequest, spawn_apply_vm, spawn_assign_project, spawn_attach_ssh, spawn_attach_vm,
     spawn_clone, spawn_create_vm, spawn_delete_vm, spawn_fork_workspace, spawn_image_download,
-    spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm, spawn_stop_vm,
-    spawn_suspend_vm, spawn_unassign_project, spawn_update_apply, spawn_update_check,
+    spawn_mount_vm, spawn_restore_snapshot, spawn_scan, spawn_set_primary, spawn_start_vm,
+    spawn_stop_vm, spawn_suspend_vm, spawn_unassign_project, spawn_update_apply,
+    spawn_update_check,
 };
 use crate::launch::launch_agent;
 use crate::messages::ScanMessage;
@@ -32,7 +33,7 @@ use crate::terminal::with_suspended_terminal;
 use hegn_config::vm::{SshUser, VmConfig, VmStore};
 use hegn_project::{ProjectKind, ProjectRegistry};
 use hegn_session::ssh::{SshIdentity, SshTarget, TitleGuard};
-use hegn_tui_app::app::{Effect, ToastLevel};
+use hegn_tui_app::app::{Effect, PendingFileManager, ToastLevel};
 
 /// Delete one dashboard project, routing registry-only External projects through
 /// the domain helper and leaving clone/worktree removal to the VM surfaces.
@@ -131,6 +132,7 @@ pub(super) fn ssh_session_from_record(
             .unwrap_or_default(),
         harness: record.harness.label().to_string(),
         workspace: project.display().to_string(),
+        herdr_bridge: config.launch.herdr_agent_bridge,
     };
     let target = SshTarget::new(
         vm,
@@ -271,6 +273,21 @@ fn project_command(guest_path: &str, command: &str) -> String {
     )
 }
 
+/// Attach the Herdr agent hint implied by an unprefixed launch command.
+///
+/// Wrapped guest commands (`cd ... && <command>`) must be mapped before
+/// wrapping, so the caller passes the raw launch command.
+fn with_herdr_agent_hint(target: SshTarget, command: Option<&str>) -> SshTarget {
+    let Some(agent) = command
+        .map(str::trim)
+        .filter(|command| !command.is_empty())
+        .and_then(hegn_agent::launch::herdr_agent_for_command)
+    else {
+        return target;
+    };
+    target.with_herdr_agent(agent)
+}
+
 /// Hand the terminal to an external OpenSSH client and come back to the TUI.
 ///
 /// This is the only external attach transport: the embedded TUI console stays
@@ -283,7 +300,7 @@ pub(super) fn attach_ssh_session(
     guest_path: Option<&str>,
     command: Option<&str>,
 ) -> Result<()> {
-    let session = prepare_ssh_session(config, vm, project)?;
+    let SshSession { target, title } = prepare_ssh_session(config, vm, project)?;
     let remote = match (
         guest_path,
         command.map(str::trim).filter(|command| !command.is_empty()),
@@ -293,9 +310,14 @@ pub(super) fn attach_ssh_session(
         (None, Some(command)) => Some(command.to_string()),
         (None, None) => None,
     };
+    let target = with_herdr_agent_hint(target, command);
     with_suspended_terminal(terminal, || {
-        let _title = TitleGuard::set(&session.title)?;
-        session.target.interactive(remote.as_deref())?;
+        let _title = TitleGuard::set(&title)?;
+        target.interactive_with_options(
+            Path::new("ssh"),
+            remote.as_deref(),
+            config.launch.herdr_agent_bridge,
+        )?;
         Ok(())
     })
 }
@@ -452,6 +474,9 @@ pub(super) fn handle_effects(
                 if let Err(err) = with_suspended_terminal(terminal, || open_lazygit(&path)) {
                     app.toast(format!("lazygit failed: {err}"), ToastLevel::Error);
                 }
+            }
+            Effect::OpenVmFileManager { vm, guest_path } => {
+                spawn_mount_vm(app.config.clone(), vm, guest_path, scan_tx.clone());
             }
             Effect::StartVm { vm, project } => {
                 spawn_start_vm(app.config.clone(), vm, project, scan_tx.clone());
@@ -692,6 +717,44 @@ pub(super) fn handle_effects(
     Ok(())
 }
 
+/// Open an already mounted VM path in the configured file manager.
+///
+/// Terminal file managers take over the terminal inside
+/// [`with_suspended_terminal`] and always restore it afterwards; GUI managers
+/// are spawned detached. Both outcomes surface as a toast, and failures also
+/// open the error modal with the full chain.
+pub(super) fn launch_vm_file_manager(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    app: &mut App,
+    ready: PendingFileManager,
+) {
+    let manager = match hegn_vm::file_manager::FileManager::resolve(&app.config) {
+        Ok(manager) => manager,
+        Err(err) => {
+            let message = format!("file manager failed for {}: {err:#}", ready.vm);
+            app.toast(message.clone(), ToastLevel::Error);
+            app.show_error("File manager failed", message);
+            return;
+        }
+    };
+    let result = if manager.is_tui {
+        with_suspended_terminal(terminal, || manager.open(&ready.target_path))
+    } else {
+        manager.open(&ready.target_path)
+    };
+    match result {
+        Ok(()) => app.toast(
+            format!("opened {} in the file manager", ready.vm),
+            ToastLevel::Info,
+        ),
+        Err(err) => {
+            let message = format!("file manager failed for {}: {err:#}", ready.vm);
+            app.toast(message.clone(), ToastLevel::Error);
+            app.show_error("File manager failed", message);
+        }
+    }
+}
+
 fn open_editor(path: &Path) -> Result<()> {
     let editor = std::env::var("VISUAL")
         .or_else(|_| std::env::var("EDITOR"))
@@ -881,7 +944,67 @@ mod tests {
             session.target.known_hosts,
             config.vms_dir.join("rust/ssh/known_hosts")
         );
+        assert!(session.target.env.herdr_bridge);
         assert_eq!(session.title, "hegn: rust · demo");
+    }
+
+    #[test]
+    fn ssh_session_bridge_flag_follows_config() {
+        if !keygen_available() {
+            eprintln!("skipping: ssh-keygen is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.launch.herdr_agent_bridge = false;
+        write_vm_config(&config, Some(0), Some(SshUser::Hegn));
+        SshIdentity::new(&config.vms_dir, "rust").ensure().unwrap();
+        let record = session_record(
+            Path::new("/projects/demo"),
+            Some(std::net::Ipv4Addr::new(10, 214, 0, 2)),
+            Some("hegn"),
+        );
+
+        let session = ssh_session_from_record(&config, "rust", &record, None).unwrap();
+
+        assert!(!session.target.env.herdr_bridge);
+    }
+
+    #[test]
+    fn launch_command_herdr_agent_comes_from_the_unprefixed_command() {
+        let base = || {
+            SshTarget::new(
+                "rust",
+                std::net::Ipv4Addr::new(10, 214, 0, 2),
+                "root",
+                std::path::PathBuf::from("/tmp/key"),
+                std::path::PathBuf::from("/tmp/known_hosts"),
+            )
+            .unwrap()
+        };
+
+        assert_eq!(
+            with_herdr_agent_hint(base(), Some("FOO=1 opencode --model x"))
+                .herdr_agent
+                .as_deref(),
+            Some("opencode")
+        );
+        assert_eq!(
+            with_herdr_agent_hint(base(), Some("claude -p"))
+                .herdr_agent
+                .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            with_herdr_agent_hint(base(), Some("cd /projects/demo && opencode")).herdr_agent,
+            None,
+            "wrapped guest commands must not be mapped"
+        );
+        assert_eq!(
+            with_herdr_agent_hint(base(), Some("/bin/bash -l")).herdr_agent,
+            None
+        );
+        assert_eq!(with_herdr_agent_hint(base(), None).herdr_agent, None);
     }
 
     #[test]

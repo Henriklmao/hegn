@@ -97,7 +97,7 @@ The profile share is always exported, even for a VM with no profile files or ski
 `/run/hegn-update/` holds the update helper's volatile lock/watchdog/replay
 state (tmpfs, so freeze/thaw never blocks on the frozen root), `/var/lib/hegn/`
 is the helper's installer workspace, and `/usr/local/sbin/hegn-update` plus
-`hegn-update.service` are installed by cloud-init (`SEED_VERSION` 18).
+`hegn-update.service` are installed by cloud-init (`SEED_VERSION` 20).
 
 - **Mount management:** Guest mounts live in one marked `/etc/fstab` block rewritten on every boot;
   every virtiofs row below the guest projects base is replaced by that block, and every existing

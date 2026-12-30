@@ -52,7 +52,9 @@ mod tests {
     use crate::form::test_support::{global_config, select, select_on_page};
     use crate::form::{ConfigField, ConfigKind, ConfigPage};
     use hegn_config::vm::{VmConfig, VmStore};
-    use hegn_config::{BackupMode, Config, Harness, UpdateConfig, UpdateMode, VmUpdates};
+    use hegn_config::{
+        BackupMode, Config, FileManagerMode, Harness, UpdateConfig, UpdateMode, VmUpdates,
+    };
 
     #[test]
     fn saving_writes_the_global_config_and_clears_dirty() {
@@ -93,6 +95,39 @@ mod tests {
         assert!(raw.contains("suspend_on_idle = true"), "{raw}");
         assert!(raw.contains("idle_timeout_secs = 960"), "{raw}");
         assert!(raw.contains("quit_action = \"leave\""), "{raw}");
+    }
+
+    #[test]
+    fn saving_persists_file_manager_and_herdr_bridge_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut form = ConfigForm::global(global_config(dir.path()), path.clone());
+
+        select(&mut form, ConfigField::FileManager);
+        form.activate();
+        if let Some(edit) = form.edit.as_mut() {
+            edit.buffer = "yazi --hidden".into();
+        }
+        assert!(form.commit_edit());
+
+        select(&mut form, ConfigField::FileManagerMode);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::FileManagerMode), "GUI");
+
+        select(&mut form, ConfigField::HerdrAgentBridge);
+        form.activate();
+        assert_eq!(form.value(ConfigField::HerdrAgentBridge), "off");
+
+        assert!(form.save().is_some());
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("file_manager = \"yazi --hidden\""), "{raw}");
+        assert!(raw.contains("file_manager_mode = \"gui\""), "{raw}");
+        assert!(raw.contains("herdr_agent_bridge = false"), "{raw}");
+
+        let saved = Config::load_from(&path).unwrap();
+        assert_eq!(saved.file_manager, "yazi --hidden");
+        assert_eq!(saved.file_manager_mode, FileManagerMode::Gui);
+        assert!(!saved.launch.herdr_agent_bridge);
     }
 
     #[test]

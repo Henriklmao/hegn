@@ -107,6 +107,9 @@ pub struct LaunchConfig {
     pub integration: Integration,
     /// Launch the default command after the TUI starts a VM with Enter.
     pub auto_start: bool,
+    /// Forward guest agent state to Herdr through the SSH sideband bridge when
+    /// attaching from a Herdr pane (`HERDR_ENV=1`).
+    pub herdr_agent_bridge: bool,
     pub commands: Vec<LaunchCommand>,
 }
 
@@ -116,6 +119,7 @@ impl Default for LaunchConfig {
             default: Some(HARNESS.to_string()),
             integration: Integration::Auto,
             auto_start: true,
+            herdr_agent_bridge: true,
             commands: Vec::new(),
         }
     }
@@ -312,5 +316,29 @@ mod tests {
                 assert_eq!(integration.resolve().label(), integration.label());
             }
         }
+    }
+
+    #[test]
+    fn herdr_agent_bridge_defaults_on_and_parses_from_toml() {
+        assert!(LaunchConfig::default().herdr_agent_bridge);
+        assert!(Config::default().launch.herdr_agent_bridge);
+        let empty: Config = toml::from_str("").unwrap();
+        assert!(empty.launch.herdr_agent_bridge);
+
+        let parsed: Config = toml::from_str("[launch]\nherdr_agent_bridge = false\n").unwrap();
+        assert!(!parsed.launch.herdr_agent_bridge);
+        assert_eq!(parsed.launch.integration, Integration::Auto);
+        assert!(parsed.launch.auto_start);
+
+        let raw = toml::to_string(&parsed).unwrap();
+        assert!(raw.contains("herdr_agent_bridge = false"), "{raw}");
+    }
+
+    #[test]
+    fn launch_config_rejects_unknown_bridge_keys() {
+        let err = toml::from_str::<Config>("[launch]\nherdr_agent_bridg = false\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown field"), "{err}");
     }
 }

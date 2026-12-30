@@ -75,6 +75,9 @@ impl Config {
                 _ => self.network,
             };
         }
+        if let Ok(value) = std::env::var("HEGN_FILE_MANAGER") {
+            self.file_manager = value;
+        }
     }
 }
 
@@ -107,6 +110,7 @@ pub(super) const HEGN_ENV_VARS: &[&str] = &[
     "HEGN_ROOTFS_URL",
     "HEGN_ROOTFS_SHA256",
     "HEGN_NETWORK",
+    "HEGN_FILE_MANAGER",
     "HEGN_CONFIG",
 ];
 
@@ -194,6 +198,7 @@ mod tests {
                 ("HEGN_ROOTFS_URL", "https://example.test/rootfs"),
                 ("HEGN_ROOTFS_SHA256", "rootfs-digest"),
                 ("HEGN_NETWORK", " Disabled "),
+                ("HEGN_FILE_MANAGER", "yazi --hidden"),
             ],
         );
 
@@ -238,6 +243,7 @@ mod tests {
         assert_eq!(config.rootfs_url, "https://example.test/rootfs");
         assert_eq!(config.rootfs_sha256, "rootfs-digest");
         assert_eq!(config.network, NetworkMode::Off);
+        assert_eq!(config.file_manager, "yazi --hidden");
     }
 
     #[test]
@@ -297,6 +303,21 @@ mod tests {
         assert_eq!(config.projects_root, PathBuf::from("/from/env/projects"));
         assert_eq!(config.state_dir, PathBuf::from("/from/env/state"));
         assert_eq!(config.vcpus, 4, "unrelated file values must be preserved");
+    }
+
+    #[test]
+    fn file_manager_override_wins_over_values_loaded_from_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "file_manager = \"nautilus\"\n").unwrap();
+
+        let _lock = env_lock();
+        let _guard = EnvVarGuard::set(HEGN_ENV_VARS, &[("HEGN_FILE_MANAGER", "ranger")]);
+
+        let mut config = Config::load_from(&path).unwrap();
+        assert_eq!(config.file_manager, "nautilus");
+        config.apply_env_overrides();
+        assert_eq!(config.file_manager, "ranger");
     }
 
     #[test]

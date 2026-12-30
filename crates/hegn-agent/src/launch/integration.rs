@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use hegn_config::launch::Integration;
 
 use super::command::LaunchSpec;
+use super::herdr_agent::{herdr_agent_for_command, is_known_herdr_agent};
 #[cfg(test)]
 use hegn_shared::text::shell_quote;
 
@@ -35,7 +36,20 @@ pub enum LaunchAction {
         command: String,
         cwd: PathBuf,
         label: String,
+        herdr_agent: Option<String>,
     },
+}
+
+/// Herdr agent identifier implied by a launch spec.
+///
+/// Shell launches never carry a hint; named launches are mapped through the
+/// executable at the start of their command.
+fn herdr_agent_for_spec(spec: &LaunchSpec) -> Option<String> {
+    if spec.is_shell() {
+        None
+    } else {
+        herdr_agent_for_command(&spec.command).map(str::to_string)
+    }
 }
 
 /// Window/tab label for a multiplexer pane.
@@ -127,6 +141,7 @@ pub fn action(
                 ),
                 cwd: project.to_path_buf(),
                 label,
+                herdr_agent: herdr_agent_for_spec(spec),
             })
         }
         Integration::Auto => unreachable!("Auto is resolved before building an action"),
@@ -273,8 +288,13 @@ fn command_output_retrying_busy(command: &mut Command) -> std::io::Result<std::p
 }
 
 /// Create a herdr tab and run the attach command in its root pane.
-pub fn spawn_herdr_tab(command: &str, cwd: &Path, label: &str) -> Result<()> {
-    spawn_herdr_tab_with(Path::new("herdr"), command, cwd, label)
+pub fn spawn_herdr_tab(
+    command: &str,
+    cwd: &Path,
+    label: &str,
+    herdr_agent: Option<&str>,
+) -> Result<()> {
+    spawn_herdr_tab_with(Path::new("herdr"), command, cwd, label, herdr_agent)
 }
 
 /// Whether the `herdr` binary can be executed.
@@ -284,7 +304,18 @@ pub fn herdr_available() -> bool {
     command_output_retrying_busy(&mut command).is_ok_and(|output| output.status.success())
 }
 
-fn spawn_herdr_tab_with(program: &Path, command: &str, cwd: &Path, label: &str) -> Result<()> {
+fn spawn_herdr_tab_with(
+    program: &Path,
+    command: &str,
+    cwd: &Path,
+    label: &str,
+    herdr_agent: Option<&str>,
+) -> Result<()> {
+    if let Some(agent) = herdr_agent
+        && !is_known_herdr_agent(agent)
+    {
+        bail!("unknown herdr agent id {agent:?}");
+    }
     let mut create = Command::new(program);
     create.args(herdr_tab_args(cwd, label));
     let output = command_output_retrying_busy(&mut create)
@@ -296,7 +327,7 @@ fn spawn_herdr_tab_with(program: &Path, command: &str, cwd: &Path, label: &str) 
         );
     }
     let (tab, root_pane) = parse_tab_ids(&String::from_utf8_lossy(&output.stdout))?;
-    if let Err(err) = dispatch_herdr_command(program, &root_pane, command) {
+    if let Err(err) = dispatch_herdr_command(program, &root_pane, command, herdr_agent) {
         // Never leave a ready host shell in the project directory behind.
         let mut close = Command::new(program);
         close.args(["tab", "close", &tab]);
@@ -394,7 +425,12 @@ const CLEAR_PANE_DISPLAY: &str = r"printf '\033[2J\033[3J\033[H'";
 /// the project directory. An idempotent marker probe waits until the shell
 /// actually executes input. The final `exec` replaces the shell so an exiting
 /// or failed attach closes the pane instead of falling back to a host shell.
-fn dispatch_herdr_command(program: &Path, pane: &str, command: &str) -> Result<()> {
+fn dispatch_herdr_command(
+    program: &Path,
+    pane: &str,
+    command: &str,
+    herdr_agent: Option<&str>,
+) -> Result<()> {
     let markers = HerdrMarkers::new()?;
 
     let ready_quoted = shell_quote_cross_shell(&markers.ready.display().to_string());
@@ -412,7 +448,13 @@ fn dispatch_herdr_command(program: &Path, pane: &str, command: &str) -> Result<(
     let _ = std::fs::remove_file(&markers.ready);
 
     let started_quoted = shell_quote_cross_shell(&markers.started.display().to_string());
-    let wrapped = format!("printf '' > {started_quoted}; {CLEAR_PANE_DISPLAY}; exec {command}");
+    let wrapped = match herdr_agent {
+        Some(agent) => format!(
+            "printf '' > {started_quoted}; {CLEAR_PANE_DISPLAY}; exec env HERDR_AGENT={} {command}",
+            shell_quote_cross_shell(agent)
+        ),
+        None => format!("printf '' > {started_quoted}; {CLEAR_PANE_DISPLAY}; exec {command}"),
+    };
     run_herdr_pane(program, pane, &wrapped)?;
     if !wait_for_marker(&markers.started, Duration::from_secs(2)) {
         bail!("herdr pane '{pane}' did not execute the attach command");
@@ -667,6 +709,7 @@ mod tests {
             &format!("touch '{}'", target.display()),
             Path::new("/tmp"),
             "hegn-demo",
+            None,
         )
         .unwrap();
 
@@ -683,6 +726,10 @@ mod tests {
         assert!(
             calls.contains("; exec touch '"),
             "the command must replace the pane shell, not return to it: {calls}"
+        );
+        assert!(
+            !calls.contains("HERDR_AGENT"),
+            "a plain attach must not export an agent hint: {calls}"
         );
         let start_call = calls
             .lines()
@@ -724,6 +771,7 @@ mod tests {
             "hegn attach --vm demo",
             Path::new("/tmp"),
             "hegn-demo",
+            None,
         )
         .unwrap_err()
         .to_string();
@@ -731,6 +779,101 @@ mod tests {
         let calls = std::fs::read_to_string(&log).unwrap();
         assert!(calls.contains("tab create"), "{calls}");
         assert!(calls.contains("tab close t1"), "{calls}");
+    }
+
+    #[test]
+    fn herdr_specs_detect_agent_commands_and_skip_shells() {
+        let agent = LaunchSpec {
+            name: "opencode".into(),
+            command: "FOO=1 opencode --model x".into(),
+            integration: Integration::Herdr,
+            bar: false,
+        };
+        assert_eq!(herdr_agent_for_spec(&agent).as_deref(), Some("opencode"));
+
+        let shell = LaunchSpec {
+            name: "shell".into(),
+            command: String::new(),
+            integration: Integration::Herdr,
+            bar: true,
+        };
+        assert_eq!(herdr_agent_for_spec(&shell), None);
+
+        let unknown = LaunchSpec {
+            name: "build".into(),
+            command: "make test".into(),
+            integration: Integration::Herdr,
+            bar: false,
+        };
+        assert_eq!(herdr_agent_for_spec(&unknown), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn herdr_agent_launch_exports_the_hint_before_exec() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("calls.log");
+        let target = dir.path().join("attached");
+        let program = dir.path().join("herdr");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\ncase \"$1 $2\" in\n\
+                 'tab create') echo '{{\"result\":{{\"tab\":\"t1\",\"root_pane\":\"p1\"}}}}' ;;\n\
+                 'pane run') /bin/sh -c \"$4\" ;;\n\
+                 esac\nexit 0\n",
+                log.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        spawn_herdr_tab_with(
+            &program,
+            &format!("touch '{}'", target.display()),
+            Path::new("/tmp"),
+            "hegn-demo",
+            Some("opencode"),
+        )
+        .unwrap();
+
+        assert!(target.exists(), "the attach command must eventually run");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        let start_call = calls
+            .lines()
+            .find(|line| line.contains("exec env HERDR_AGENT=opencode "))
+            .unwrap_or_else(|| panic!("start command must carry the agent hint: {calls}"));
+        assert!(
+            start_call.contains("exec env HERDR_AGENT=opencode touch '"),
+            "the env hint must wrap the command: {start_call}"
+        );
+        assert!(
+            start_call.contains(CLEAR_PANE_DISPLAY),
+            "the echoed bootstrap lines must be cleared before attach: {start_call}"
+        );
+        assert!(
+            start_call.find(CLEAR_PANE_DISPLAY) < start_call.find("exec env HERDR_AGENT=opencode "),
+            "clearing must happen before exec: {start_call}"
+        );
+        assert!(!calls.contains("; exec touch '"), "{calls}");
+    }
+
+    #[test]
+    fn herdr_tab_rejects_unknown_agent_ids_before_spawning() {
+        let err = spawn_herdr_tab_with(
+            Path::new("/nonexistent/herdr"),
+            "true",
+            Path::new("/tmp"),
+            "hegn-demo",
+            Some("opencode\nrm -rf /"),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown herdr agent id"), "{err}");
+        assert!(is_known_herdr_agent("opencode"));
+        assert!(!is_known_herdr_agent("unknown"));
     }
 
     #[test]

@@ -32,13 +32,13 @@ pub use self::tools::{
     CLOUD_HYPERVISOR_FALLBACKS, CLOUD_HYPERVISOR_STATIC, QEMU_IMG_FALLBACKS, VIRTIOFSD_FALLBACKS,
 };
 pub use self::types::{
-    BackendKind, Harness, LocalEndpoint, NetworkMode, QuitAction, RootfsFormat, SecurityMode,
-    VirtiofsSandbox,
+    BackendKind, FileManagerMode, Harness, LocalEndpoint, NetworkMode, QuitAction, RootfsFormat,
+    SecurityMode, VirtiofsSandbox,
 };
 pub use self::updates::{BackupMode, EffectiveUpdates, UpdateConfig, UpdateMode, VmUpdates};
 pub use self::validate::{
-    safe_mount, safe_package_name, safe_profile_name, safe_token, validate_local_endpoints,
-    validate_project_name,
+    safe_mount, safe_package_name, safe_profile_name, safe_token, validate_file_manager,
+    validate_local_endpoints, validate_project_name,
 };
 
 use std::fs;
@@ -130,6 +130,13 @@ pub struct Config {
     pub backend: BackendKind,
     /// Harness launched when a project is opened.
     pub harness: Harness,
+    /// File manager used to open a VM's mounted filesystem. `"auto"` (the
+    /// default) means `xdg-open`; any other value is a program name plus
+    /// optional arguments, analogous to `$EDITOR`.
+    pub file_manager: String,
+    /// How the configured file manager is launched (`auto` detects terminal
+    /// file managers from the command).
+    pub file_manager_mode: FileManagerMode,
     /// Commands and terminal integrations launched after a VM starts.
     pub launch: LaunchConfig,
     /// Guest networking policy. `guarded` is an allow-listed TAP device;
@@ -177,7 +184,7 @@ impl Config {
     /// `HEGN_PROJECTS_ROOT`, `HEGN_STATE_DIR`, `HEGN_SNAPSHOTS_DIR`,
     /// `HEGN_VMS_DIR` (with the deprecated `HEGN_INSTANCES_DIR` fallback),
     /// `HEGN_TEMPLATES_DIR`, `HEGN_CLOUD_HYPERVISOR_BIN`, `HEGN_VIRTIOFSD_BIN`,
-    /// `HEGN_KERNEL_IMAGE` and `HEGN_ROOTFS_IMAGE`.
+    /// `HEGN_KERNEL_IMAGE`, `HEGN_ROOTFS_IMAGE` and `HEGN_FILE_MANAGER`.
     ///
     /// Deprecated keys (`instances_dir`, `shared_tag`, `guest_mount`) still
     /// parse, but each one used in the file prints a warning to stderr. The
@@ -449,6 +456,35 @@ impl Config {
         BackendKind::CloudHypervisor
     }
 
+    /// Resolve the file manager command and whether it needs the terminal.
+    ///
+    /// `"auto"` (the default) opens the directory with `xdg-open`. Any other
+    /// command is split on ASCII whitespace when launched; with
+    /// [`FileManagerMode::Auto`] its first token's basename is checked against
+    /// known terminal file managers. An explicit `gui` or `tui` mode overrides
+    /// that detection. Leading/trailing whitespace is ignored.
+    pub fn resolve_file_manager(&self) -> (String, bool) {
+        let raw = self.file_manager.trim();
+        let command = if raw.is_empty() { "auto" } else { raw };
+        let is_alias = command.eq_ignore_ascii_case("auto");
+        let resolved = if is_alias { "xdg-open" } else { command };
+        match self.file_manager_mode {
+            FileManagerMode::Auto => {
+                if is_alias {
+                    return (resolved.to_string(), false);
+                }
+                let is_tui = first_token_basename(command).is_some_and(|name| {
+                    TUI_FILE_MANAGERS
+                        .iter()
+                        .any(|tui| name.eq_ignore_ascii_case(tui))
+                });
+                (resolved.to_string(), is_tui)
+            }
+            FileManagerMode::Gui => (resolved.to_string(), false),
+            FileManagerMode::Tui => (resolved.to_string(), true),
+        }
+    }
+
     /// Assert that the VM assets required to do any work are present.
     pub fn require_vm_assets(&self) -> Result<()> {
         if !self.vm_assets_ready() {
@@ -461,6 +497,28 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Terminal file managers that take over the terminal when launched.
+const TUI_FILE_MANAGERS: &[&str] = &[
+    "yazi",
+    "ranger",
+    "lf",
+    "mc",
+    "nnn",
+    "vifm",
+    "broot",
+    "superfile",
+    "joshuto",
+];
+
+/// Basename of the first whitespace-separated token of a command line.
+fn first_token_basename(command: &str) -> Option<&str> {
+    let token = command.split_ascii_whitespace().next()?;
+    Path::new(token)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .or(Some(token))
 }
 
 /// Refuse a directory that is itself a symbolic link.
@@ -874,6 +932,106 @@ max_projects_per_vm = 4
         let config = Config::load_from(&path).unwrap();
         assert_eq!(config.max_projects_per_vm, 4);
         assert!(deprecated_keys(&raw).is_empty());
+    }
+
+    #[test]
+    fn file_manager_defaults_resolve_to_xdg_open() {
+        let config = Config::default();
+        assert_eq!(config.file_manager, "auto");
+        assert_eq!(config.file_manager_mode, FileManagerMode::Auto);
+        assert_eq!(
+            config.resolve_file_manager(),
+            ("xdg-open".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn auto_mode_detects_known_tui_file_managers() {
+        let mut config = Config::default();
+        for tui in [
+            "yazi",
+            "ranger",
+            "lf",
+            "mc",
+            "nnn",
+            "vifm",
+            "broot",
+            "superfile",
+            "joshuto",
+        ] {
+            config.file_manager = tui.to_string();
+            assert_eq!(
+                config.resolve_file_manager(),
+                (tui.to_string(), true),
+                "{tui} is a TUI file manager"
+            );
+        }
+    }
+
+    #[test]
+    fn auto_mode_uses_command_basename_and_first_token() {
+        let mut config = Config::default();
+        config.file_manager = "  /usr/bin/yazi --hidden  ".to_string();
+        assert_eq!(
+            config.resolve_file_manager(),
+            ("/usr/bin/yazi --hidden".to_string(), true)
+        );
+
+        config.file_manager = "nautilus --new-window".to_string();
+        assert_eq!(
+            config.resolve_file_manager(),
+            ("nautilus --new-window".to_string(), false)
+        );
+
+        config.file_manager = "  auto  ".to_string();
+        assert_eq!(
+            config.resolve_file_manager(),
+            ("xdg-open".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn explicit_file_manager_modes_override_auto_detection() {
+        let mut config = Config::default();
+        config.file_manager = "yazi".to_string();
+        config.file_manager_mode = FileManagerMode::Gui;
+        assert_eq!(config.resolve_file_manager(), ("yazi".to_string(), false));
+
+        config.file_manager = "nautilus".to_string();
+        config.file_manager_mode = FileManagerMode::Tui;
+        assert_eq!(
+            config.resolve_file_manager(),
+            ("nautilus".to_string(), true)
+        );
+
+        config.file_manager = "auto".to_string();
+        config.file_manager_mode = FileManagerMode::Gui;
+        assert_eq!(
+            config.resolve_file_manager(),
+            ("xdg-open".to_string(), false)
+        );
+    }
+
+    #[test]
+    fn file_manager_keys_parse_from_toml() {
+        let (_dir, path) = temp_config(
+            r#"
+file_manager = "dolphin"
+file_manager_mode = "gui"
+"#,
+        );
+        let config = Config::load_from(&path).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.file_manager, "dolphin");
+        assert_eq!(config.file_manager_mode, FileManagerMode::Gui);
+    }
+
+    #[test]
+    fn config_rejects_control_characters_in_file_manager() {
+        let (_dir, path) = temp_config("file_manager = \"yazi\\nrm -rf /\"\n");
+        let config = Config::load_from(&path).unwrap();
+        let err = config.validate().unwrap_err().to_string();
+        assert!(err.contains("control characters"), "{err}");
     }
 
     #[test]

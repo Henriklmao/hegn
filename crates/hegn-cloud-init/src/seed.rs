@@ -40,7 +40,12 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// active on every boot. Version 18 drops every legacy virtiofs row below the
 /// guest projects base and remounts every planned member afresh, so stale
 /// fstab rows or reordered membership can never bind the wrong share at a path.
-pub const SEED_VERSION: u32 = 18;
+/// Version 19 installs the guest herdr hook helper, shell hook, OpenCode
+/// plugin template and Claude hooks installer so resumed snapshots pick them
+/// up on the next cold boot. Version 20 also carries the `@opencode/cli`
+/// harness migration so snapshots from older seeds cold boot with the new
+/// provisioning script.
+pub const SEED_VERSION: u32 = 20;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -1435,8 +1440,8 @@ mod tests {
     }
 
     #[test]
-    fn seed_version_is_eighteen_and_binds_the_instance_id() {
-        assert_eq!(SEED_VERSION, 18);
+    fn seed_version_is_twenty_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 20);
         let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
         let id = instance_id(
             &mounts(),

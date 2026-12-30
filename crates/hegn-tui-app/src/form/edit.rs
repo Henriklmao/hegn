@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use super::parse::{
     expand_path, parse_local_endpoints, parse_number, parse_packages, set_global_path,
-    validate_guest_mount, validate_share_tag_prefix,
+    validate_file_manager, validate_guest_mount, validate_share_tag_prefix,
 };
 use super::rows::{ConfigField, FieldKind};
 use super::state::{
@@ -162,6 +162,10 @@ impl ConfigForm {
                 validate_guest_mount(text)?;
                 config.guest_projects_base = text.to_string();
             }
+            (Draft::Global(config), ConfigField::FileManager) => {
+                validate_file_manager(text)?;
+                config.file_manager = text.to_string();
+            }
             (Draft::Global(config), ConfigField::ExtraPackages) => {
                 config.extra_packages = parse_packages(text)?;
             }
@@ -221,6 +225,22 @@ mod tests {
         form.cancel_edit();
         assert!(!form.is_editing());
         assert!(!form.dirty());
+    }
+
+    #[test]
+    fn invalid_file_manager_text_keeps_the_editor_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut form =
+            ConfigForm::global(global_config(dir.path()), dir.path().join("config.toml"));
+        select(&mut form, ConfigField::FileManager);
+        form.activate();
+        if let Some(edit) = form.edit.as_mut() {
+            edit.buffer = "yazi\nid".into();
+        }
+        assert!(!form.commit_edit());
+        assert!(form.is_editing());
+        assert!(form.error.is_some());
+        assert_eq!(form.value(ConfigField::FileManager), "auto");
     }
 
     #[test]

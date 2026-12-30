@@ -13,10 +13,16 @@
 //! progress bar while the first boot installs the preset.
 
 pub(crate) mod helpers;
+mod herdr_hooks;
 mod presets;
 mod script;
 mod watcher;
 
+pub use herdr_hooks::{
+    CLAUDE_HOOKS_INSTALLER_PATH, HERDR_AGENT_IDS, HERDR_NOTIFY_PATH, HERDR_SHELL_HOOK_PATH,
+    OPENCODE_PLUGIN_RELATIVE_PATH, OPENCODE_PLUGIN_TEMPLATE_PATH, claude_hooks_installer,
+    herdr_notify_script, herdr_shell_hook, opencode_herdr_plugin,
+};
 pub use presets::{PROVISION_STATE_VERSION, ProvisionPlan, Stage};
 pub use watcher::{
     PROGRESS_PREFIX, ProvisionEvent, ProvisionProgress, ProvisionWatcher, parse_progress,

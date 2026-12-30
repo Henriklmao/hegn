@@ -27,7 +27,11 @@
 //! user-data, so `runcmd` removes it once when it is still a real symlink.
 
 use hegn_agent::profile::{PROFILE_GUEST_MOUNT, PROFILE_SHARE_TAG, ProfileShare, apply_script};
-use hegn_agent::provision::ProvisionPlan;
+use hegn_agent::provision::{
+    CLAUDE_HOOKS_INSTALLER_PATH, HERDR_NOTIFY_PATH, HERDR_SHELL_HOOK_PATH,
+    OPENCODE_PLUGIN_RELATIVE_PATH, OPENCODE_PLUGIN_TEMPLATE_PATH, ProvisionPlan,
+    claude_hooks_installer, herdr_notify_script, herdr_shell_hook, opencode_herdr_plugin,
+};
 use hegn_agent::update::UpdatePlan;
 use hegn_config::vm::SshUser;
 use hegn_shared::text::shell_quote;
@@ -168,6 +172,56 @@ pub(super) fn user_data_with_id(
         }
         None => String::new(),
     };
+    // Guest side of the herdr bridge. The plugin is written to a root-owned
+    // template and then installed into the active SSH user's home as that
+    // user, so root never writes through paths inside an unprivileged home.
+    let ssh_home = match ssh_user {
+        SshUser::Root => "/root",
+        SshUser::Hegn => "/home/hegn",
+        SshUser::Ubuntu => "/home/ubuntu",
+    };
+    let ssh_user_name = ssh_user.as_str();
+    let claude_hooks_path = CLAUDE_HOOKS_INSTALLER_PATH;
+    let opencode_config = format!("{ssh_home}/.config");
+    let opencode_dir = format!("{opencode_config}/opencode");
+    let opencode_plugins_dir = format!("{opencode_dir}/plugins");
+    let opencode_plugin_path = format!("{ssh_home}/{OPENCODE_PLUGIN_RELATIVE_PATH}");
+    let opencode_plugin_template = OPENCODE_PLUGIN_TEMPLATE_PATH;
+    let herdr_notify_file = indent(&herdr_notify_script(), 6);
+    let herdr_shell_file = indent(&herdr_shell_hook(), 6);
+    let claude_hooks_file = indent(&claude_hooks_installer(ssh_home), 6);
+    let opencode_plugin_file = indent(opencode_herdr_plugin(), 6);
+    let herdr_files = format!(
+        r#"  - path: {herdr_notify_path}
+    permissions: '0755'
+    owner: root:root
+    content: |
+{herdr_notify}
+  - path: {herdr_shell_hook_path}
+    permissions: '0644'
+    owner: root:root
+    content: |
+{herdr_shell}
+  - path: {claude_hooks_path}
+    permissions: '0755'
+    owner: root:root
+    content: |
+{claude_hooks}
+  - path: {opencode_plugin_template}
+    permissions: '0644'
+    owner: root:root
+    content: |
+{opencode_plugin}
+"#,
+        herdr_notify_path = HERDR_NOTIFY_PATH,
+        herdr_notify = herdr_notify_file,
+        herdr_shell_hook_path = HERDR_SHELL_HOOK_PATH,
+        herdr_shell = herdr_shell_file,
+        claude_hooks_path = CLAUDE_HOOKS_INSTALLER_PATH,
+        claude_hooks = claude_hooks_file,
+        opencode_plugin_template = opencode_plugin_template,
+        opencode_plugin = opencode_plugin_file,
+    );
     let guest_base = primary_guest
         .rsplit_once('/')
         .map(|(base, _)| base)
@@ -237,7 +291,7 @@ write_files:
           echo {primary_missing} >&2
         fi
       fi
-{endpoint_file}{profile_file}  - path: /etc/ssh/sshd_config.d/60-hegn.conf
+{endpoint_file}{profile_file}{herdr_files}  - path: /etc/ssh/sshd_config.d/60-hegn.conf
     permissions: '0644'
     owner: root:root
     content: |
@@ -436,9 +490,12 @@ runcmd:
   - systemctl daemon-reload || true
   - if [ -e /dev/ttyS0 ]; then systemctl enable serial-getty@ttyS0.service || true; systemctl restart serial-getty@ttyS0.service || true; else systemctl disable serial-getty@ttyS0.service || true; fi
   - if [ -e /dev/ttyAMA0 ]; then systemctl enable serial-getty@ttyAMA0.service || true; systemctl restart serial-getty@ttyAMA0.service || true; else systemctl disable serial-getty@ttyAMA0.service || true; fi
+  - 'runuser -u {ssh_user_name} -- install -d -m 0755 {opencode_config} {opencode_dir} {opencode_plugins_dir} || echo "hegn: OpenCode plugin directory setup failed" >&2'
+  - 'runuser -u {ssh_user_name} -- install -m 0644 {opencode_plugin_template} {opencode_plugin_path} || echo "hegn: OpenCode plugin install failed" >&2'
   - systemctl enable hegn-mounts.service || true
   - /usr/local/sbin/hegn-mounts
   - systemctl enable --now hegn-provision.service || true
+  - '{claude_hooks_path} {ssh_home} || echo "hegn: Claude hooks merge failed" >&2'
   - systemctl enable --now hegn-update.service || true
   - systemctl enable hegn-health.service || true
   - systemctl start --no-block hegn-health.service || true
@@ -1734,5 +1791,179 @@ mod tests {
         assert_eq!(indent("first\n\nlast\n", 2), "  first\n  \n  last");
         assert_eq!(indent("", 4), "");
         assert_eq!(indent("one line", 1), " one line");
+    }
+
+    #[test]
+    fn herdr_hooks_and_opencode_plugin_are_installed_for_root() {
+        let data = user_data(
+            &mounts(),
+            "/projects/parser",
+            &plan(),
+            &update_plan(Harness::Opencode),
+            None,
+            None,
+            false,
+            &identity(),
+        );
+        for (path, mode) in [
+            ("/usr/local/bin/hegn-herdr-notify", "0755"),
+            ("/etc/profile.d/hegn-herdr.sh", "0644"),
+            ("/usr/local/libexec/hegn-install-claude-hooks", "0755"),
+            (OPENCODE_PLUGIN_TEMPLATE_PATH, "0644"),
+        ] {
+            assert!(
+                data.contains(&format!(
+                    "  - path: {path}\n    permissions: '{mode}'\n    owner: root:root\n    content: |\n"
+                )),
+                "missing {path}: {data}"
+            );
+        }
+        for forbidden in [
+            "  - path: /root/.config/opencode/plugins/hegn-herdr.js\n",
+            "  - path: /home/hegn/.config/opencode/plugins/hegn-herdr.js\n",
+            "  - path: /home/ubuntu/.config/opencode/plugins/hegn-herdr.js\n",
+        ] {
+            assert!(
+                !data.contains(forbidden),
+                "the OpenCode plugin must be written to the root-owned template, not a home: {data}"
+            );
+        }
+        assert!(data.contains("HEGN_HERDR_BRIDGE"), "{data}");
+        assert!(data.contains("7337;hegn-herdr;v1;"), "{data}");
+        assert!(data.contains("DEFAULT_HOME=/root"), "{data}");
+        let runcmd_merge = "  - '/usr/local/libexec/hegn-install-claude-hooks /root || echo \"hegn: Claude hooks merge failed\" >&2'\n";
+        assert!(data.contains(runcmd_merge), "{data}");
+        let provision = data
+            .rfind("  - systemctl enable --now hegn-provision.service || true\n")
+            .expect("provision service must be started");
+        let merge = data
+            .rfind(runcmd_merge)
+            .expect("hooks must be merged in runcmd");
+        assert!(
+            provision < merge,
+            "the runcmd merge must run after provisioning applied the profile: {data}"
+        );
+        let apply = data
+            .find("/usr/local/sbin/hegn-apply-profile ||")
+            .expect("the provision script applies the profile");
+        let merge_in_script = data
+            .find("/usr/local/libexec/hegn-install-claude-hooks ||")
+            .expect("the provision script merges the Claude hooks");
+        assert!(
+            apply < merge_in_script,
+            "the provision script must merge hooks after applying the profile: {data}"
+        );
+        for needle in [
+            "UserPromptSubmit",
+            "PreToolUse",
+            "PermissionRequest",
+            "Notification",
+            "Stop",
+            "SessionEnd",
+            "hegn-herdr-notify state claude working",
+            "hegn-herdr-notify state claude blocked",
+            "hegn-herdr-notify state claude idle",
+            "hegn-herdr-notify release claude",
+            "session.status",
+            "session.idle",
+            "permission.updated",
+            "permission.ask",
+            "permission.replied",
+        ] {
+            assert!(data.contains(needle), "missing {needle:?}: {data}");
+        }
+        assert!(
+            data.contains(
+                "  - 'runuser -u root -- install -d -m 0755 /root/.config /root/.config/opencode /root/.config/opencode/plugins || echo \"hegn: OpenCode plugin directory setup failed\" >&2'\n"
+            ),
+            "{data}"
+        );
+        assert!(
+            data.contains(
+                "  - 'runuser -u root -- install -m 0644 /usr/local/share/hegn/opencode-herdr.js /root/.config/opencode/plugins/hegn-herdr.js || echo \"hegn: OpenCode plugin install failed\" >&2'\n"
+            ),
+            "{data}"
+        );
+        assert!(
+            !data
+                .lines()
+                .any(|line| line.contains("chown") && line.contains(".config")),
+            "root must not chown paths inside a user home: {data}"
+        );
+        assert!(
+            !data.contains("chmod 0644 /root/.config/opencode/plugins/hegn-herdr.js"),
+            "{data}"
+        );
+    }
+
+    #[test]
+    fn herdr_hooks_follow_the_hardened_ssh_user_home() {
+        let data = user_data(
+            &mounts(),
+            "/projects/parser",
+            &plan(),
+            &update_plan(Harness::Opencode),
+            None,
+            None,
+            true,
+            &identity_for(SshUser::Hegn),
+        );
+        assert!(
+            data.contains(
+                "  - path: /usr/local/share/hegn/opencode-herdr.js\n    permissions: '0644'\n    owner: root:root\n    content: |\n"
+            ),
+            "the OpenCode plugin template must stay root-owned: {data}"
+        );
+        for forbidden in [
+            "  - path: /home/hegn/.config/opencode/plugins/hegn-herdr.js\n",
+            "  - path: /root/.config/opencode/plugins/hegn-herdr.js\n",
+        ] {
+            assert!(
+                !data.contains(forbidden),
+                "the plugin must not be written directly into a home: {data}"
+            );
+        }
+        assert!(data.contains("DEFAULT_HOME=/home/hegn"), "{data}");
+        assert!(
+            data.contains(
+                "  - '/usr/local/libexec/hegn-install-claude-hooks /home/hegn || echo \"hegn: Claude hooks merge failed\" >&2'\n"
+            ),
+            "{data}"
+        );
+        assert!(
+            data.contains(
+                "  - 'runuser -u hegn -- install -d -m 0755 /home/hegn/.config /home/hegn/.config/opencode /home/hegn/.config/opencode/plugins || echo \"hegn: OpenCode plugin directory setup failed\" >&2'\n"
+            ),
+            "{data}"
+        );
+        assert!(
+            data.contains(
+                "  - 'runuser -u hegn -- install -m 0644 /usr/local/share/hegn/opencode-herdr.js /home/hegn/.config/opencode/plugins/hegn-herdr.js || echo \"hegn: OpenCode plugin install failed\" >&2'\n"
+            ),
+            "{data}"
+        );
+        assert!(
+            !data
+                .lines()
+                .any(|line| line.contains("chown") && line.contains(".config")),
+            "root must not chown paths inside a non-root home: {data}"
+        );
+        assert!(
+            !data.contains("chmod 0644 /home/hegn/.config/opencode/plugins/hegn-herdr.js"),
+            "{data}"
+        );
+        // The global helper and shell hook remain root-owned for both users.
+        assert!(
+            data.contains(
+                "  - path: /usr/local/bin/hegn-herdr-notify\n    permissions: '0755'\n    owner: root:root\n"
+            ),
+            "{data}"
+        );
+        assert!(
+            data.contains(
+                "  - path: /etc/profile.d/hegn-herdr.sh\n    permissions: '0644'\n    owner: root:root\n"
+            ),
+            "{data}"
+        );
     }
 }
