@@ -588,9 +588,9 @@ shares DNS/IPv4/apt lock/retry helpers between provisioning and updates. The
 helper keeps volatile state (lock, freeze watchdog pid, recent request ids) in
 tmpfs `/run/hegn-update/` and uses `/var/lib/hegn/` only for the installer
 workspace, guards requests with `flock`, suppresses replayed ids, and emits
-`hegn-update:` JSON progress lines on the serial console. `fsfreeze` and the
-watchdog avoid writing to the frozen root filesystem; thawing is the first
-filesystem write after a freeze.
+`hegn-update:` JSON progress lines on the serial console. `fsfreeze
+--freeze` / `--unfreeze` and the watchdog avoid writing to the frozen root
+filesystem; thawing is the first filesystem write after a freeze.
 
 **Control channel.** The profile bundle's `control/` directory
 (`/run/hegn/profile/control`, `0700`) is always created and repaired through
@@ -598,12 +598,14 @@ descriptor-relative helpers. Host writes `request.json` atomically via `DirFd`
 and `O_NOFOLLOW`: version, random 32-hex `id`, operation enum
 (`check|apply|sync|thaw`), category enums, package scope and `allow_major` —
 never package names or shell fragments. The guest writes `helper.json`
-(version + `plan_id`) and `result.json` with the same id. The host reads results
-via `DirFd`/`O_NOFOLLOW`, bounded to 64 KiB (helper 4 KiB), strictly
-deserialized, ignores stale ids/versions, and removes request/result only on a
-fresh matching result. Guest text is displayed, never executed. A missing or
-mismatched helper reports `helper_ready: false` with a restart / `hegn vm apply`
-hint; a running VM upgraded from an older seed must be restarted once.
+(helper implementation version + `plan_id`) and `result.json` with the same
+id. The host reads results via `DirFd`/`O_NOFOLLOW`, bounded to 64 KiB (helper
+4 KiB), strictly deserialized, ignores stale ids/versions, and removes
+request/result only on a fresh matching result. Older helper versions are
+rejected so a VM with a stale helper must be restarted to reprovision it.
+Guest text is displayed, never executed. A missing or mismatched helper
+reports `helper_ready: false` with a restart / `hegn vm apply` hint; a running
+VM upgraded from an older seed must be restarted once.
 
 **Apply, backups and rollback.** `hegn-vm/src/manager/update.rs` requires a
 running VM, takes `run/update.lock`, verifies the helper plan id, and for
