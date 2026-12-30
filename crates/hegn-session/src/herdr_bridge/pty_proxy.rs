@@ -350,37 +350,45 @@ fn current_winsize(fd: RawFd) -> Option<libc::winsize> {
 }
 
 fn open_pty(size: Option<&libc::winsize>) -> io::Result<(OwnedFd, OwnedFd)> {
-    let mut master = -1;
-    let mut slave = -1;
-    let size_ptr = size.map_or(std::ptr::null(), |size| size as *const libc::winsize);
-    let result = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            size_ptr,
+    let master_fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+    if master_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let master = unsafe { OwnedFd::from_raw_fd(master_fd) };
+    if unsafe { libc::grantpt(master.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::unlockpt(master.as_raw_fd()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut name = [0 as libc::c_char; 128];
+    let result = unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr(), name.len()) };
+    if result != 0 {
+        let code = if result > 0 {
+            result
+        } else {
+            io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EINVAL)
+        };
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    let slave_fd = unsafe {
+        libc::open(
+            name.as_ptr(),
+            libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC,
         )
     };
-    if result != 0 {
+    if slave_fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    let master = unsafe { OwnedFd::from_raw_fd(master) };
-    let slave = unsafe { OwnedFd::from_raw_fd(slave) };
-    set_cloexec(master.as_raw_fd())?;
-    set_cloexec(slave.as_raw_fd())?;
+    let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+    if let Some(size) = size
+        && unsafe { libc::ioctl(slave.as_raw_fd(), libc::TIOCSWINSZ, size) } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
     Ok((master, slave))
-}
-
-fn set_cloexec(fd: RawFd) -> io::Result<()> {
-    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
-    if flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
@@ -425,12 +433,14 @@ impl Drop for RawModeGuard {
 static WINCH_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
 
 extern "C" fn handle_sigwinch(_: libc::c_int) {
-    let fd = WINCH_WRITE_FD.load(Ordering::Relaxed);
-    if fd >= 0 {
-        let byte: u8 = 1;
-        unsafe {
+    unsafe {
+        let saved_errno = *libc::__errno_location();
+        let fd = WINCH_WRITE_FD.load(Ordering::Acquire);
+        if fd >= 0 {
+            let byte: u8 = 1;
             libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1);
         }
+        *libc::__errno_location() = saved_errno;
     }
 }
 
@@ -489,11 +499,11 @@ impl WinchGuard {
 
 impl Drop for WinchGuard {
     fn drop(&mut self) {
+        // Stop new signal writes before restoring the handler and closing the
+        // descriptors so a late signal never targets a reused fd number.
+        WINCH_WRITE_FD.store(-1, Ordering::Release);
         unsafe {
             libc::sigaction(libc::SIGWINCH, &self.previous, std::ptr::null_mut());
-        }
-        WINCH_WRITE_FD.store(-1, Ordering::SeqCst);
-        unsafe {
             libc::close(self.read_fd);
             libc::close(self.write_fd);
         }
