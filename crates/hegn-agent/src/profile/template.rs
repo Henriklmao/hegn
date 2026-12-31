@@ -3,13 +3,22 @@
 use std::path::PathBuf;
 
 use hegn_config::Harness;
+use hegn_config::vm::SshUser;
 
 use super::PROFILE_GUEST_MOUNT;
 use super::PROFILE_VERSION;
 use super::model::ProfileSkill;
 
 /// The shell script installed in the guest to apply the profile bundle.
-pub fn apply_script() -> String {
+///
+/// The installed environment snippets can contain API keys from the profile,
+/// so they are readable only by root and the active SSH account.
+pub fn apply_script(ssh_user: SshUser) -> String {
+    let (mode, group) = match ssh_user {
+        SshUser::Root => ("0600", "root"),
+        SshUser::Hegn => ("0640", "hegn"),
+        SshUser::Ubuntu => ("0640", "ubuntu"),
+    };
     format!(
         r#"#!/bin/bash
 set -euo pipefail
@@ -79,18 +88,22 @@ while IFS=$'\t' read -r kind bundle target mode; do
 done < "$PROFILE/manifest"
 if [ -f "$PROFILE/env.sh" ]; then
   if refuse_symlinked_parent /etc/profile.d/hegn-profile.sh; then
+    if [ -L /etc/profile.d/hegn-profile.sh ]; then rm -f -- /etc/profile.d/hegn-profile.sh; fi
     install -d -m 0755 -- /etc/profile.d
-    install -m 0644 "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
+    install -m {mode} -o root -g {group} "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
   fi
 fi
 if [ -f "$PROFILE/env.fish" ]; then
   if refuse_symlinked_parent /etc/fish/conf.d/hegn-profile.fish; then
+    if [ -L /etc/fish/conf.d/hegn-profile.fish ]; then rm -f -- /etc/fish/conf.d/hegn-profile.fish; fi
     install -d -m 0755 -- /etc/fish/conf.d
-    install -m 0644 "$PROFILE/env.fish" /etc/fish/conf.d/hegn-profile.fish
+    install -m {mode} -o root -g {group} "$PROFILE/env.fish" /etc/fish/conf.d/hegn-profile.fish
   fi
 fi
 "#,
-        mount = PROFILE_GUEST_MOUNT
+        mount = PROFILE_GUEST_MOUNT,
+        mode = mode,
+        group = group,
     )
 }
 
@@ -260,53 +273,67 @@ mod tests {
 
     #[test]
     fn apply_script_is_valid_bash() {
-        let script = apply_script();
-        let output = std::process::Command::new("bash")
-            .arg("-n")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .expect("bash is required for the profile apply script");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // Defence in depth: every parent component is inspected before an
-        // install, and a planted link is reported rather than followed.
-        assert!(script.contains("refusing to install"), "{script}");
-        assert!(script.contains("[ -L \"$p\" ]"), "{script}");
-        assert!(script.contains("mkdir -p --"), "{script}");
-        assert_eq!(
-            script
-                .matches("refuse_symlinked_parent \"$target\"")
-                .count(),
-            3,
-            "file, directory and skill entries are all guarded: {script}"
-        );
-        assert!(
-            script.contains(
-                "if [ -f \"$PROFILE/env.fish\" ]; then\n  if refuse_symlinked_parent /etc/fish/conf.d/hegn-profile.fish; then\n    install -d -m 0755 -- /etc/fish/conf.d\n    install -m 0644 \"$PROFILE/env.fish\" /etc/fish/conf.d/hegn-profile.fish"
-            ),
-            "the fish environment must be guarded and installed: {script}"
-        );
-        assert!(
-            script.contains("install -m 0644 \"$PROFILE/env.sh\" /etc/profile.d/hegn-profile.sh"),
-            "the sh environment must be readable by non-root login shells: {script}"
-        );
-        for snippet in ["hegn-profile.sh", "hegn-profile.fish"] {
+        for user in SshUser::ALL {
+            let script = apply_script(user);
+            let output = std::process::Command::new("bash")
+                .arg("-n")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .expect("bash is required for the profile apply script");
             assert!(
-                script.lines().any(|line| {
-                    line.trim_start().starts_with("install -m 0644 ") && line.contains(snippet)
-                }),
-                "the {snippet} environment snippet must be world-readable: {script}"
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
             );
+            // Defence in depth: every parent component is inspected before an
+            // install, and a planted link is reported rather than followed.
+            assert!(script.contains("refusing to install"), "{script}");
+            assert!(script.contains("[ -L \"$p\" ]"), "{script}");
+            assert!(script.contains("mkdir -p --"), "{script}");
+            assert_eq!(
+                script
+                    .matches("refuse_symlinked_parent \"$target\"")
+                    .count(),
+                3,
+                "file, directory and skill entries are all guarded: {script}"
+            );
+            for target in [
+                "/etc/profile.d/hegn-profile.sh",
+                "/etc/fish/conf.d/hegn-profile.fish",
+            ] {
+                assert!(
+                    script.contains(&format!(
+                        "if refuse_symlinked_parent {target}; then\n    if [ -L {target} ]; then rm -f -- {target}; fi"
+                    )),
+                    "the {target} environment snippet must guard its parent and unlink a planted target link: {script}"
+                );
+            }
             assert!(
                 !script.lines().any(|line| {
-                    line.trim_start().starts_with("install -m 0600 ") && line.contains(snippet)
+                    line.trim_start().starts_with("install -m 0644 ")
+                        && (line.contains("hegn-profile.sh") || line.contains("hegn-profile.fish"))
                 }),
-                "the {snippet} environment snippet must not be installed as 0600: {script}"
+                "a 0644 environment snippet would expose secrets to every guest account: {script}"
             );
+        }
+
+        for (user, mode, group) in [
+            (SshUser::Root, "0600", "root"),
+            (SshUser::Hegn, "0640", "hegn"),
+            (SshUser::Ubuntu, "0640", "ubuntu"),
+        ] {
+            let script = apply_script(user);
+            for (source, target) in [
+                ("$PROFILE/env.sh", "/etc/profile.d/hegn-profile.sh"),
+                ("$PROFILE/env.fish", "/etc/fish/conf.d/hegn-profile.fish"),
+            ] {
+                let install = format!("install -m {mode} -o root -g {group} \"{source}\" {target}");
+                assert!(
+                    script.lines().any(|line| line.trim() == install),
+                    "{user:?} must install {target} as {mode} root:{group}: {script}"
+                );
+            }
         }
     }
 }

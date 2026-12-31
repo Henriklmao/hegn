@@ -169,7 +169,7 @@ pub(super) fn user_data_with_id(
     };
     let profile_file = match profile {
         Some(_) => {
-            let apply = indent(&apply_script(), 6);
+            let apply = indent(&apply_script(ssh_user), 6);
             format!(
                 "  - path: /usr/local/sbin/hegn-apply-profile\n\
                  \x20   permissions: '0700'\n\
@@ -1145,6 +1145,27 @@ mod tests {
             ),
             "{data}"
         );
+        for (source, target) in [
+            ("$PROFILE/env.sh", "/etc/profile.d/hegn-profile.sh"),
+            ("$PROFILE/env.fish", "/etc/fish/conf.d/hegn-profile.fish"),
+        ] {
+            assert!(
+                data.contains(&format!(
+                    "          if [ -L {target} ]; then rm -f -- {target}; fi\n"
+                )),
+                "the apply script must unlink a planted symlink at {target}: {data}"
+            );
+            assert!(
+                data.contains(&format!(
+                    "          install -m 0600 -o root -g root \"{source}\" {target}\n"
+                )),
+                "the {target} environment snippet must be private to root: {data}"
+            );
+        }
+        assert!(
+            !data.contains("install -m 0644 \"$PROFILE/env."),
+            "profile secrets must not be world-readable: {data}"
+        );
         assert!(
             data.contains(
                 "mount -t virtiofs hegn-profile /run/hegn/profile || report mount tag hegn-profile at /run/hegn/profile"
@@ -1159,6 +1180,54 @@ mod tests {
             !data.contains("[ 'hegn-profile', '/run/hegn/profile', virtiofs"),
             "the profile share must not add an unmarked cloud-init mount row: {data}"
         );
+    }
+
+    #[test]
+    fn profile_environment_snippets_are_scoped_to_the_ssh_user() {
+        let profile = ProfileShare {
+            bundle_dir: PathBuf::from("/tmp/bundle"),
+            manifest_id: "c".repeat(64),
+        };
+        for (user, mode, group) in [
+            (SshUser::Root, "0600", "root"),
+            (SshUser::Hegn, "0640", "hegn"),
+            (SshUser::Ubuntu, "0640", "ubuntu"),
+        ] {
+            let data = user_data(
+                &mounts(),
+                "/projects/parser",
+                &plan(),
+                &update_plan(None),
+                Some(&profile),
+                None,
+                user != SshUser::Root,
+                &identity_for(user),
+            );
+            for (source, target) in [
+                ("$PROFILE/env.sh", "/etc/profile.d/hegn-profile.sh"),
+                ("$PROFILE/env.fish", "/etc/fish/conf.d/hegn-profile.fish"),
+            ] {
+                assert!(
+                    data.contains(&format!(
+                        "          install -m {mode} -o root -g {group} \"{source}\" {target}\n"
+                    )),
+                    "{user:?} must install {target} as {mode} root:{group}: {data}"
+                );
+                assert!(
+                    data.contains(&format!(
+                        "          if [ -L {target} ]; then rm -f -- {target}; fi\n"
+                    )),
+                    "{target} must unlink a planted final symlink: {data}"
+                );
+            }
+            assert!(
+                !data.lines().any(|line| {
+                    line.trim_start().starts_with("install -m 0644 ")
+                        && (line.contains("hegn-profile.sh") || line.contains("hegn-profile.fish"))
+                }),
+                "profile environment snippets must not be world-readable: {data}"
+            );
+        }
     }
 
     #[test]
