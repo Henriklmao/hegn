@@ -209,18 +209,22 @@ fixed no-forwarding argv and per-VM key.
   write, failures remove the temp file and success atomically replaces the
   target with `mv -fT` (a directory target is refused, a symlink is replaced
   itself). Stdin is written on a helper thread while stderr drains, so noisy
-  guest shell startup cannot deadlock the upload; captured guest stderr is
-  bounded to 8 KiB and has control/bidi characters replaced before it can reach
-  the host terminal. The target path is built from the static `SshUser::home()`
+  guest shell startup cannot deadlock the upload; captured guest stderr (for
+  uploads and readiness probes) is bounded to 8 KiB, capped again after lossy
+  decoding, and has control/bidi characters replaced before it can reach the
+  host terminal. The target path is built from the static `SshUser::home()`
   plus the `Shell` enum's relative path (`.bashrc`, `.zshrc`,
   `.config/fish/config.fish`) and embedded literally in the wrapper, never from
   guest `$HOME` or any guest-supplied path. Confirmed prompts bind the upload to
   the approved pending change: the re-read source hash, shell, user and target
-  must still match it, otherwise the upload fails closed without recording
-  `applied`. In the TUI, an already-running or snapshot-restored VM is probed
-  without touching `known_hosts` (like `hegn shell sync`); only a cold boot waits
-  for cloud-init's host-key rotation before refreshing the per-VM `known_hosts`,
-  and the upload worker never boots a VM itself.
+  must still match it (reloading `vm.toml` after any wait), otherwise the upload
+  fails closed without recording `applied`. SSH readiness waits preserve pinned
+  host keys for an already-running or snapshot-restored VM (`session.json`
+  `resumed`) and for an indeterminate log (missing, unreadable, non-regular or
+  beyond the bounded 3 MiB boot-marker scan window); only a cold boot whose
+  session log proves cloud-init has not finished waits for its host-key rotation
+  before refreshing the per-VM `known_hosts`. The upload worker never boots a VM
+  itself.
 - **Serial fallback is safe.** A serial attach uses the same prompt and uploads
   over the control-TAP SSH channel. If SSH is unreachable, hegn warns and
   continues the serial session without recording `applied`; the file stays

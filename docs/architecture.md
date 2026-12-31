@@ -599,17 +599,21 @@ NTP.
   creates an exclusive `0600` temp file in the target directory, `chmod 600`
   precedes the write, failures remove it and success uses atomic `mv -fT`; a
   directory target fails cleanly and a symlink is replaced itself). Captured
-  SSH stderr is bounded to 8 KiB, fully drained, and sanitized before it reaches
-  the host terminal. A confirmed upload checks that the re-read source hash,
-  shell, user and target still match the approved pending change, failing closed
-  without uploading or writing state. The TUI uses the `Modal::ShellDotfile`
-  confirmation modal (Apply/Skip, scrollable on small terminals) and resumes the
-  held attach immediately on decision while a background upload job waits for
-  the attach-started VM to accept SSH without booting a VM itself: an
-  already-running or snapshot-restored VM (`session.json` `resumed`) is probed
-  without touching `known_hosts`, while a cold boot waits for cloud-init's
-  host-key rotation before refreshing `known_hosts`; a failed upload is not
-  recorded as `applied`.
+  SSH stderr (readiness probes and uploads) is bounded to 8 KiB, fully drained,
+  capped again after lossy decoding and sanitized before it reaches the host
+  terminal. A confirmed upload checks that the re-read source hash, shell, user
+  and target still match the approved pending change (reloading `vm.toml` after
+  the wait), failing closed without uploading or writing state. The TUI uses the
+  `Modal::ShellDotfile` confirmation modal (Apply/Skip, scrollable on small
+  terminals) and resumes the held attach immediately on decision while a
+  background upload job waits for the attach-started VM to accept SSH without
+  booting a VM itself. SSH readiness waits preserve pinned host keys for an
+  already-running or snapshot-restored VM (`session.json` `resumed`) and when
+  the bounded, symlink-safe 3 MiB boot-marker scan of the current session log is
+  indeterminate (missing, non-regular, unreadable or marker outside the
+  window); only a cold boot whose log proves cloud-init has not finished waits
+  for its host-key rotation before refreshing `known_hosts`. A failed upload is
+  not recorded as `applied`.
   Serial attach uses the same prompt and uploads over the control-TAP SSH
   channel, warning and continuing serial if SSH is unreachable.
   `hegn shell sync <vm>` applies the current shell's dotfile immediately.
