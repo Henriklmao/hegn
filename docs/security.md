@@ -182,8 +182,10 @@ fixed no-forwarding argv and per-VM key.
   interpolated value with the fish helper; `hegn-workspace.fish` only runs in
   interactive fish, the guarded `fish_prompt` wrapper calls the original prompt
   first to preserve `$status`, and `/usr/local/sbin/hegn-apply-profile` installs
-  `env.sh`/`env.fish` (`0644`, readable by the non-root SSH user) behind the
-  existing symlinked-parent guard.
+  `env.sh`/`env.fish` behind both the symlinked-parent guard and a final-symlink
+  unlink, with mode `0600 root:root` for a root SSH user and `0640
+  root:<ssh_user>` otherwise, so only root and the active SSH account can read
+  profile API keys.
 - **Host dotfile safety.** `shell_dir` (default `~/.config/hegn/shell`, override
   `HEGN_SHELL_DIR`) is validated as an absolute protected path and created
   `0700`. Only the selected shell's fixed filename is read (`bashrc`, `zshrc` or
@@ -204,11 +206,19 @@ fixed no-forwarding argv and per-VM key.
   directory (no predictable name or symlink following), `chmod 0600` precedes the
   write, failures remove the temp file and success atomically replaces the
   target with `mv -fT` (a directory target is refused, a symlink is replaced
-  itself). Stdin is written on a helper thread while stderr drains,
-  so noisy guest shell startup cannot deadlock the upload. The target relative
-  path comes only from the `Shell` enum (`.bashrc`, `.zshrc`,
-  `.config/fish/config.fish`) in the effective SSH user's home; no guest-supplied
-  path or command is used.
+  itself). Stdin is written on a helper thread while stderr drains, so noisy
+  guest shell startup cannot deadlock the upload; captured guest stderr is
+  bounded to 8 KiB and has control/bidi characters replaced before it can reach
+  the host terminal. The target path is built from the static `SshUser::home()`
+  plus the `Shell` enum's relative path (`.bashrc`, `.zshrc`,
+  `.config/fish/config.fish`) and embedded literally in the wrapper, never from
+  guest `$HOME` or any guest-supplied path. Confirmed prompts bind the upload to
+  the approved pending change: the re-read source hash, shell, user and target
+  must still match it, otherwise the upload fails closed without recording
+  `applied`. In the TUI, an already-running or snapshot-restored VM is probed
+  without touching `known_hosts` (like `hegn shell sync`); only a cold boot waits
+  for cloud-init's host-key rotation before refreshing the per-VM `known_hosts`,
+  and the upload worker never boots a VM itself.
 - **Serial fallback is safe.** A serial attach uses the same prompt and uploads
   over the control-TAP SSH channel. If SSH is unreachable, hegn warns and
   continues the serial session without recording `applied`; the file stays

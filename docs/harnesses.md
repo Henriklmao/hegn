@@ -252,7 +252,9 @@ sync_back = true
   start. The profile bundle includes `env.sh` and `env.fish`; provisioning
   installs them as `/etc/profile.d/hegn-profile.sh` and
   `/etc/fish/conf.d/hegn-profile.fish`, so both POSIX shells and fish receive the
-  environment.
+  environment. The files are readable only by root and the active SSH user
+  (`0600` for `root`, `0640 root:<ssh_user>` otherwise) because they can hold
+  API keys.
 - Skills are copied once, on first start. After that the VM keeps its own copy, so
   guest-created skills survive restarts. Use [`skills sync`](#skill-sync) to pull
   host changes in.

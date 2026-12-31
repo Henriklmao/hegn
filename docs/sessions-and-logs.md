@@ -211,10 +211,12 @@ and whether its content hash or target differs from the last recorded decision:
 - **CLI prompt:** `y/N`, default **No**. TUI: a shell-dotfile modal showing the
   source, shell and target with **Apply** / **Skip**.
 - **Apply** uploads the file over SSH into the effective SSH user's home. The
-  guest writes it through a temp file with mode `0600` and an atomic rename. In
-  the TUI the held attach resumes immediately after the decision while the
-  upload runs in the background; a failed upload warns without recording
-  `applied`.
+  guest writes it through a temp file with mode `0600` and an atomic rename.
+  The confirmed source hash, shell, user and target are verified again right
+  before uploading; a changed file or VM config fails closed without recording
+  `applied`. In the TUI the held attach resumes immediately after the decision
+  while the upload runs in the background; a failed upload warns without
+  recording `applied`.
 - **Skip** is remembered for the current content hash. Editing the file changes
   the hash, so the next attach asks again.
 - **Non-interactive calls** never block: they print a hint that the dotfile is

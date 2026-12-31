@@ -174,7 +174,7 @@ lets the children outlive it. It forgets the `Child` handles only after
 | `console.sock` | Relay socket used by the TUI and `--serial` attach |
 | `virtiofs-<i>.sock`, `profile-virtiofs.sock` | vhost-user sockets per member and for the profile |
 | `*.pid` | Last known pids: VMM, relay, each virtiofsd, profile daemon, autosave, idle, update worker (`updatewatch.pid`) |
-| `session.json` | Session record (`guest_ip`, `ssh_user`, pids, start time) |
+| `session.json` | Session record (`guest_ip`, `ssh_user`, pids, start time, `resumed` for snapshot restores) |
 | `membership.json` | Members exported by this boot (tag, path, guest path, read-only, kind) |
 | `cloud-init.img` | NoCloud seed; public boot configuration only |
 | `cloud-hypervisor.log`, `console-relay.log`, `autosave.log`, `updatewatch.log` | Process stderr and VMM log |
@@ -519,8 +519,9 @@ NTP.
    reachable. The guest script `/usr/local/sbin/hegn-apply-profile` runs on
    every boot, before the install marker check; it installs `env.sh` as
    `/etc/profile.d/hegn-profile.sh` and `env.fish` as
-   `/etc/fish/conf.d/hegn-profile.fish` (`0644`, so a non-root SSH user can
-   read them; directories are created `0755`) behind the symlinked-parent guard.
+   `/etc/fish/conf.d/hegn-profile.fish` behind the symlinked-parent guard and a
+   final-symlink unlink, with `0600 root:root` for a root SSH user and `0640
+   root:<ssh_user>` otherwise (directories are created `0755`).
 6. The provisioner (`crates/hegn-agent/src/provision/`) grows the root
    filesystem, waits for DNS, retries `apt-get`, installs toolchain configs in a
    `toolchains` stage, and emits `hegn-progress:` JSON lines on the serial
@@ -591,14 +592,22 @@ NTP.
   hash or target differs from the last decision, including the first attach.
   CLI attach paths prompt `y/N` (default No), record Skip, leave non-interactive
   calls pending with a hint, and upload with `SshTarget::upload_shell_dotfile`
-  (stdin over one-shot SSH through the static `/bin/sh -c` wrapper; `mktemp`
+  (stdin over one-shot SSH through the static `/bin/sh -c` wrapper with the
+  absolute `SshUser::home()` target embedded, never guest `$HOME`; `mktemp`
   creates an exclusive `0600` temp file in the target directory, `chmod 600`
   precedes the write, failures remove it and success uses atomic `mv -fT`; a
-  directory target fails cleanly and a symlink is replaced itself). The
-  TUI uses the `Modal::ShellDotfile` confirmation modal (Apply/Skip, scrollable
-  on small terminals) and resumes the held attach immediately on decision while
-  a background upload job waits for the attach-started VM to accept SSH without
-  booting a VM itself; a failed upload is not recorded as `applied`.
+  directory target fails cleanly and a symlink is replaced itself). Captured
+  SSH stderr is bounded to 8 KiB, fully drained, and sanitized before it reaches
+  the host terminal. A confirmed upload checks that the re-read source hash,
+  shell, user and target still match the approved pending change, failing closed
+  without uploading or writing state. The TUI uses the `Modal::ShellDotfile`
+  confirmation modal (Apply/Skip, scrollable on small terminals) and resumes the
+  held attach immediately on decision while a background upload job waits for
+  the attach-started VM to accept SSH without booting a VM itself: an
+  already-running or snapshot-restored VM (`session.json` `resumed`) is probed
+  without touching `known_hosts`, while a cold boot waits for cloud-init's
+  host-key rotation before refreshing `known_hosts`; a failed upload is not
+  recorded as `applied`.
   Serial attach uses the same prompt and uploads over the control-TAP SSH
   channel, warning and continuing serial if SSH is unreachable.
   `hegn shell sync <vm>` applies the current shell's dotfile immediately.
