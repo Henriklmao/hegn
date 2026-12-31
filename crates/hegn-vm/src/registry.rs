@@ -681,6 +681,7 @@ mod tests {
             profile_virtiofs_pid: 0,
             boot_args: String::new(),
             serial_log: None,
+            resumed: false,
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,

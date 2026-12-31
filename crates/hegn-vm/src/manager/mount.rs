@@ -937,6 +937,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: Some(hegn_network::control_guest_ip(0)),
             ssh_user: Some("root".into()),
+            resumed: false,
         }
     }
 

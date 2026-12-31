@@ -880,6 +880,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip,
             ssh_user: ssh_user.map(str::to_string),
+            resumed: false,
         }
     }
 

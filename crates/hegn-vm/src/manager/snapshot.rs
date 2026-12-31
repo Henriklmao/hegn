@@ -1144,6 +1144,7 @@ pub(super) async fn restore_snapshot_locked(
         membership: membership.members.clone(),
         guest_ip: Some(network_lease.control_guest_ip()),
         ssh_user: Some(ssh_user.as_str().to_string()),
+        resumed: true,
     };
     let recorded = (|| -> Result<()> {
         membership.save(&paths.membership)?;

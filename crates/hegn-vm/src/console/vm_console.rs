@@ -298,6 +298,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
     }

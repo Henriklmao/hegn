@@ -1556,6 +1556,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: Some(std::net::Ipv4Addr::new(10, 214, 0, 2)),
             ssh_user: Some("root".into()),
+            resumed: false,
         }
     }
 

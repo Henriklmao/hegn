@@ -51,6 +51,10 @@ pub struct SessionRecord {
     /// version; records written before it stay valid with `None`.
     #[serde(default)]
     pub ssh_user: Option<String>,
+    /// True when this session was restored from a snapshot instead of
+    /// cold-booted; the guest already passed cloud-init and host-key rotation.
+    #[serde(default)]
+    pub resumed: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +120,7 @@ mod tests {
             }],
             guest_ip: Some(std::net::Ipv4Addr::new(10, 214, 0, 2)),
             ssh_user: Some("hegn".into()),
+            resumed: false,
         }
     }
 
@@ -160,6 +165,16 @@ mod tests {
         assert_eq!(record.vm_pid, 123);
         assert_eq!(record.guest_ip, None, "legacy records have no control IP");
         assert_eq!(record.ssh_user, None);
+        assert!(!record.resumed, "legacy records were not snapshot resumes");
+    }
+
+    #[test]
+    fn resumed_flag_round_trips() {
+        let mut record = record();
+        record.resumed = true;
+        let loaded: SessionRecord =
+            serde_json::from_value(serde_json::to_value(&record).unwrap()).unwrap();
+        assert!(loaded.resumed);
     }
 
     #[test]

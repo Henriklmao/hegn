@@ -347,6 +347,22 @@ impl VmManager {
     /// or snapshot-restored VM already finished both, so waiting for them
     /// would block attach for minutes on a log that can never contain them.
     fn wait_for_ssh(&self, report: &VmReport, fresh_boot: bool) -> Result<()> {
+        self.wait_for_ssh_with(Some(report), fresh_boot, true, fresh_boot)
+    }
+
+    /// Probe SSH, optionally clearing the pinned host keys around each probe.
+    ///
+    /// Only a cold boot rotates the guest host key (cloud-init regenerates it
+    /// in the seed's runcmd), so only a cold boot may refresh `known_hosts`.
+    /// A VM that was already running or restored from a snapshot must keep its
+    /// pinned host key untouched.
+    fn wait_for_ssh_with(
+        &self,
+        report: Option<&VmReport>,
+        fresh_boot: bool,
+        refresh_known_hosts: bool,
+        wait_provision: bool,
+    ) -> Result<()> {
         if !self.config.cloud_init {
             return Ok(());
         }
@@ -371,7 +387,7 @@ impl VmManager {
         // Cloud-init rotates the guest host keys near the end of its run. Wait
         // for that marker before probing SSH; a missing or unreadable log is
         // not fatal, the SSH timeout below still applies.
-        if fresh_boot && let Some(log) = &report.serial_log {
+        if fresh_boot && let Some(log) = report.and_then(|report| report.serial_log.as_ref()) {
             let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
                 if cloud_init_finished(log) {
@@ -387,37 +403,48 @@ impl VmManager {
             }
         }
 
-        identity.remove_known_hosts().with_context(|| {
-            format!(
-                "failed to clear the SSH host key cache for VM '{}'",
-                self.vm.name
-            )
-        })?;
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let mut last: Option<String> = None;
-        while Instant::now() < deadline {
-            if !self.is_running() {
-                identity.remove_known_hosts().ok();
-                bail!("VM '{}' exited while waiting for SSH", self.vm.name);
-            }
-            // `accept-new` cannot replace an existing entry. Clearing the
-            // cache before each probe also covers a host-key rotation that
-            // happens between two probes.
+        if refresh_known_hosts {
             identity.remove_known_hosts().with_context(|| {
                 format!(
                     "failed to clear the SSH host key cache for VM '{}'",
                     self.vm.name
                 )
             })?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut last: Option<String> = None;
+        while Instant::now() < deadline {
+            if !self.is_running() {
+                if refresh_known_hosts {
+                    identity.remove_known_hosts().ok();
+                }
+                bail!("VM '{}' exited while waiting for SSH", self.vm.name);
+            }
+            if refresh_known_hosts {
+                // `accept-new` cannot replace an existing entry. Clearing the
+                // cache before each probe also covers a host-key rotation that
+                // happens between two probes.
+                identity.remove_known_hosts().with_context(|| {
+                    format!(
+                        "failed to clear the SSH host key cache for VM '{}'",
+                        self.vm.name
+                    )
+                })?;
+            }
             match target.wait_ready(Duration::from_secs(5)) {
                 Ok(()) => {
-                    identity.remove_known_hosts().with_context(|| {
-                        format!(
-                            "failed to clear the SSH host key cache for VM '{}'",
-                            self.vm.name
-                        )
-                    })?;
-                    if fresh_boot && let Some(log) = &report.serial_log {
+                    if refresh_known_hosts {
+                        identity.remove_known_hosts().with_context(|| {
+                            format!(
+                                "failed to clear the SSH host key cache for VM '{}'",
+                                self.vm.name
+                            )
+                        })?;
+                    }
+                    if fresh_boot
+                        && wait_provision
+                        && let Some(log) = report.and_then(|report| report.serial_log.as_ref())
+                    {
                         self.wait_for_provision(log)?;
                     }
                     return Ok(());
@@ -435,7 +462,9 @@ impl VmManager {
                 }
             }
         }
-        identity.remove_known_hosts().ok();
+        if refresh_known_hosts {
+            identity.remove_known_hosts().ok();
+        }
         bail!(
             "VM '{}' is running, but SSH did not become ready: {}. Use 'hegn attach --vm {} --serial' \
              if the guest did not boot.",
@@ -517,20 +546,33 @@ impl VmManager {
     ///
     /// Unlike [`Self::ensure_ssh_ready`], this never boots a stopped VM: a
     /// worker waiting for an attach-started VM must not race the attach that
-    /// owns the boot and its progress. Returns an error when the VM is still
-    /// not running at `timeout` (the SSH probe adds its own deadline once the
-    /// VM runs) or when the VM exits before SSH becomes ready.
+    /// owns the boot and its progress. `timeout` bounds only the wait for the
+    /// VM to be running; once it runs, the SSH probe adds its own 120s
+    /// deadline. Pinned host keys are preserved for a VM that was already
+    /// running and for a snapshot-resumed VM; they are refreshed only after a
+    /// cold boot's cloud-init rotated them. Returns an error when the VM is
+    /// still not running at `timeout` or exits before SSH becomes ready.
     pub fn wait_for_ssh_running(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now() + timeout;
-        loop {
-            if self.is_running() {
-                let report = self.status()?;
-                return self.wait_for_ssh(&report, false);
+        let initially_running = self.is_running();
+        if !initially_running {
+            let deadline = Instant::now() + timeout;
+            while !self.is_running() {
+                if Instant::now() >= deadline {
+                    bail!("VM '{}' is not running", self.vm.name);
+                }
+                std::thread::sleep(Duration::from_millis(200));
             }
-            if Instant::now() >= deadline {
-                bail!("VM '{}' is not running", self.vm.name);
-            }
-            std::thread::sleep(Duration::from_millis(200));
+        }
+        let report = self.status()?;
+        let preserve_pinned_host_keys =
+            initially_running || self.session().is_some_and(|record| record.resumed);
+        if preserve_pinned_host_keys {
+            self.wait_for_ssh_with(Some(&report), false, false, false)
+        } else {
+            // The resumed attach owns a cold boot: wait for cloud-init to
+            // rotate the host keys before probing, but do not wait for the
+            // first-boot harness provisioning that belongs to the attach.
+            self.wait_for_ssh_with(Some(&report), true, true, false)
         }
     }
 }
@@ -668,6 +710,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
         assert!(

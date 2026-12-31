@@ -553,6 +553,7 @@ impl VmManager {
             membership: membership.members.clone(),
             guest_ip: Some(network_lease.control_guest_ip()),
             ssh_user: Some(ssh_user.as_str().to_string()),
+            resumed: false,
         };
         let recorded = (|| -> Result<()> {
             membership.save(&paths.membership)?;
@@ -872,6 +873,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
 
@@ -1053,6 +1055,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         let raw = serde_json::to_string(&record).unwrap();
         fs::write(&paths.session, &raw).unwrap();
@@ -1159,6 +1162,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         fs::write(&one_paths.session, serde_json::to_string(&record).unwrap()).unwrap();
 
@@ -1240,6 +1244,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         fs::write(&one_paths.session, serde_json::to_string(&record).unwrap()).unwrap();
         MembershipManifest {
