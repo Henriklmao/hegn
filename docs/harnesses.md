@@ -1,10 +1,12 @@
 # Harnesses, profiles and launch commands
 
-A **harness** is the coding agent that runs inside a VM, such as OpenCode or Claude
-Code. A **profile** gives it your API keys, config files and skills. A **launch
-command** starts it in a terminal.
+A **harness** is the optional coding agent that runs inside a VM, such as OpenCode
+or Claude Code. A **shell** is the login shell used for SSH, serial and launch
+sessions (`bash`, `zsh` or `fish`). A **profile** gives a harness your API keys,
+config files and skills. A **launch command** starts it in a terminal.
 
 - [Harness presets](#harness-presets)
+- [Shell and dotfiles](#shell-and-dotfiles)
 - [Updating harnesses and toolchains](#updating-harnesses-and-toolchains)
 - [Profiles and API keys](#profiles-and-api-keys)
 - [Skill sync](#skill-sync)
@@ -14,16 +16,19 @@ command** starts it in a terminal.
 
 ## Harness presets
 
-In the TUI, press `n` to create a VM and pick its harness and toolchain configs. From the CLI:
+Harnesses are optional: a VM can run with no coding agent (`none`). In the TUI,
+press `n` to create a VM and pick its harness, shell and toolchain configs. From the
+CLI:
 
 ```bash
-hegn vm create my-app --harness opencode
+hegn vm create my-app --harness opencode --shell zsh
 hegn vm create my-app --harness claude-code --profile rust,python
+hegn vm create scratch --harness none
 ```
 
 | `--harness` | Installs | Command started |
 | --- | --- | --- |
-| `shell` (default) | Base tools only. No agent. | login shell |
+| `none` (default) | Base tools only. No agent. | maintenance shell |
 | `opencode` | Node.js 22, `@opencode/cli` | `opencode` |
 | `claude-code` | Node.js 22, `@anthropic-ai/claude-code` | `claude` |
 | `codex` | Node.js 22, `@openai/codex` | `codex` |
@@ -32,22 +37,83 @@ hegn vm create my-app --harness claude-code --profile rust,python
 | `aider` | Python 3, pip, `aider-chat` | `aider` |
 | `gemini-cli` | Node.js 22, `@google/gemini-cli` | `gemini` |
 
-Every preset includes the base tools `git`, `curl`, `ca-certificates`, `ripgrep`,
-`fd-find`, `less` and `jq`. Presets for Node.js also install `build-essential`.
-Node.js 22 comes from NodeSource when the guest has no Node.js or an older one.
+Every VM includes the base tools `git`, `curl`, `ca-certificates`, `ripgrep`,
+`fd-find`, `less` and `jq`, whether or not it has a harness. Harness presets add
+their runtime; presets for Node.js also install `build-essential`. Node.js 22 comes
+from NodeSource when the guest has no Node.js or an older one.
 
-`--profile` adds toolchain configs on top of the preset. Built-in configs are
-`rust`, `python`, `node`, `svelte`, `go`, `cpp`, `java` and `ml`. Separate several
-with commas. `hegn vm profiles` lists the built-in and your own.
+The shell is a separate setting: `--shell bash|zsh|fish` (or global `shell`, which
+defaults to `bash`). `shell` is not a harness value; legacy `--harness shell` is
+accepted as an alias for `none` with a hint, and `harness = "shell"` in config reads
+as no harness. `zsh` and `fish` are installed via apt during provisioning.
+
+`--profile` adds toolchain configs on top of the optional harness preset. Built-in
+configs are `rust`, `python`, `node`, `svelte`, `go`, `cpp`, `java` and `ml`.
+Separate several with commas. `hegn vm profiles` lists the built-in and your own.
 
 ### First boot
 
 - Provisioning runs on every boot. `open`, `launch` and `vm shell` wait for it to
   finish. The TUI waits before an auto-launch.
 - The harness installer runs again only when the package list, the toolchain
-  configs or the install commands change. A package-only change does not
-  re-download the toolchains.
+  configs, the install commands or the shell change. A package-only change does
+  not re-download the toolchains.
+- Selecting `zsh` or `fish` installs the shell and sets it as the login shell for
+  the effective SSH user, `root` and the serial-autologin user (`hegn` under
+  credential hardening, otherwise `root`). Cloud-init starts `hegn` on `/bin/bash`
+  until the package is installed, then provisioning switches it.
+- Existing VMs need `hegn vm apply <vm>` or a restart after changing the shell or
+  picking up a new cloud-init seed (current seed version: 21). A rebuild is not
+  required for a shell change.
 - Provisioning needs working DNS and the guarded network.
+
+---
+
+## Shell and dotfiles
+
+The shell is configured globally with `shell` in `config.toml` and per VM with
+`shell` in `vm.toml` (`bash`, `zsh` or `fish`; default `bash`).
+
+- Guest snippets exist in POSIX form (loaded by bash and zsh) and as fish files
+  under `/etc/fish/conf.d/`. SSH and serial commands are generated for all three
+  shells, so `attach`, `open`, `launch`, `vm shell` and typed serial lines work
+  under any selected shell.
+- A VM without a harness reports `HEGN_HARNESS=none` (or empty) in the guest.
+
+Host dotfiles live in `shell_dir` (default `~/.config/hegn/shell`; override with
+`HEGN_SHELL_DIR`):
+
+| Shell | Host file | Guest target |
+| --- | --- | --- |
+| `bash` | `<shell_dir>/bashrc` | `~/.bashrc` |
+| `zsh` | `<shell_dir>/zshrc` | `~/.zshrc` |
+| `fish` | `<shell_dir>/config.fish` | `~/.config/fish/config.fish` |
+
+Only the file for the VM's selected shell is considered, and it is copied into the
+home directory of the effective SSH user. When it is missing, nothing is uploaded
+and no prompt appears.
+
+Before an interactive `attach`, `open`, `launch` or `vm shell` (SSH or `--serial`),
+hegn checks whether the dotfile changed since the last decision for that VM:
+
+- The prompt defaults to **No** (`y/N`).
+- Declining remembers that content hash for the VM; hegn asks again only after the
+  file changes again.
+- Non-interactive invocations do not block: they print a hint and leave the change
+  pending.
+- Serial sessions upload over the SSH control TAP. If SSH is unreachable, hegn
+  warns and continues the serial session.
+
+To copy the current shell dotfile immediately without attaching:
+
+```bash
+hegn shell sync my-app
+```
+
+`hegn shell sync <vm>` requires a running VM reachable over SSH and records the
+uploaded content as applied. Changing `shell` in `vm.toml` selects a different
+dotfile; the next attach prompts for the new shell's file. `hegn vm rebuild` and
+`hegn vm delete` reset the recorded dotfile state.
 
 ---
 
@@ -71,10 +137,11 @@ A missing helper (for example after upgrading hegn) requires a VM restart or
 | `gemini-cli` | npm `@google/gemini-cli` | Same npm path. |
 | `aider` | pip `aider-chat` | Version from `pip show`, latest from PyPI, applied with `pip install --upgrade`, verified with `--version`. |
 | `prime-agent` | Installer script (manual) | Reported with `manual_only = true` and `available = "installer"`; never applied automatically. A manual harness apply reruns the installer. |
-| `shell` | — | No harness update. |
 
 For npm and pip harnesses, a failed verification reinstalls the previous
-version and reports `rolled_back` instead of claiming success.
+version and reports `rolled_back` instead of claiming success. A VM with
+`harness = "none"` has no harness updates; apt package updates still cover the
+base tools and the selected shell package.
 
 ### Semver and major gating
 
@@ -127,8 +194,10 @@ commands.
 
 ## Profiles and API keys
 
-A profile is one TOML file per harness. It describes what the VM receives on each
-start. In the TUI, press `,` and open the **Profiles** page (`2` or `]`) to create or edit any
+A profile is one TOML file per agent harness (the seven presets above). A VM with
+no harness (`harness = "none"` or absent) has no harness profile layer; toolchain
+configs still apply. A profile describes what the VM receives on each start. In
+the TUI, press `,` and open the **Profiles** page (`2` or `]`) to create or edit any
 template in `$EDITOR`. From the CLI:
 
 ```bash
@@ -142,7 +211,7 @@ hegn profile sync my-app           # re-copy files and env (restart to apply)
 Templates live in `~/.config/hegn/profiles/` (`opencode.toml`, `claude-code.toml`,
 and so on). They are created private (`0600`) because they may hold API keys.
 hegn never overwrites an existing profile. `hegn config init` also writes missing
-templates.
+templates. Profiles exist only for the seven agent harnesses.
 
 ```toml
 # ~/.config/hegn/profiles/opencode.toml
@@ -166,7 +235,7 @@ sync_back = true
 | Key | Meaning |
 | --- | --- |
 | `packages` | Extra apt packages, installed on the next boot. |
-| `[environment]` | Environment variables for guest login shells. |
+| `[environment]` | Environment variables for guest login shells, exported for POSIX shells and fish. |
 | `[[files]]` | A file or directory copied into the guest on every start. `mode` is optional. |
 | `[[skills]]` | A skill directory copied into the guest. `sync_back` allows `skills sync-back`. |
 | `update` | Optional list of static, one-line update commands for this profile's toolchain (max 64, at most 1024 bytes each); without it there is no automatic update or prompt for that config. |
@@ -180,7 +249,10 @@ sync_back = true
 ### What the guest receives
 
 - Config files and environment variables are refreshed from the host on every
-  start.
+  start. The profile bundle includes `env.sh` and `env.fish`; provisioning
+  installs them as `/etc/profile.d/hegn-profile.sh` and
+  `/etc/fish/conf.d/hegn-profile.fish`, so both POSIX shells and fish receive the
+  environment.
 - Skills are copied once, on first start. After that the VM keeps its own copy, so
   guest-created skills survive restarts. Use [`skills sync`](#skill-sync) to pull
   host changes in.
@@ -204,7 +276,8 @@ Default skill sources:
 | `prime-agent` | `~/.prime/agent/skills`, `~/.agents/skills` |
 | `gemini-cli` | `~/.gemini/skills`, `~/.agents/skills` |
 
-`aider` and `shell` have no default skill directories.
+`aider` has no default skill directories, and a VM without a harness has no
+harness profile or default skills.
 
 ```bash
 hegn skills sync my-app                  # host -> VM: merge host skill changes
@@ -229,7 +302,8 @@ hegn skills sync-back my-app             # VM -> host
 ## Launch commands
 
 When a VM starts, hegn can start an agent in a terminal. The `[launch]` table in
-`config.toml` controls this.
+`config.toml` controls this. Launch commands are interpreted by the VM's selected
+shell.
 
 ```toml
 [launch]
@@ -246,7 +320,7 @@ bar         = true        # serial sessions only: show the status bar
 
 | `default` value | Starts |
 | --- | --- |
-| `harness` | The VM's harness command (table above). |
+| `harness` | The VM's harness command (table above). With no harness configured, opens a maintenance shell with the status bar. |
 | `shell` | A maintenance shell only. |
 | any `name` | The matching `[[launch.commands]]` entry. |
 
@@ -285,6 +359,6 @@ auto_start  = false       # do not auto-launch this project's VM
 ```
 
 In the TUI, press `P` to edit these values. Use `←`/`→` to change a value and
-`↑`/`↓` to select a row. `Enter` saves. `r` saves and launches. Harness and
+`↑`/`↓` to select a row. `Enter` saves. `r` saves and launches. Harness, shell and
 package choices belong to the VM, so change them with `e` or
 `hegn vm config <vm> --edit`.

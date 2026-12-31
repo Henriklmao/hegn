@@ -117,7 +117,7 @@ Gates:
 ## 6. Smoke-test a VM
 
 ```bash
-hegn vm create smoke --harness shell
+hegn vm create smoke --harness none
 hegn vm start smoke
 hegn vm show smoke --json
 hegn vm stop smoke
@@ -133,9 +133,11 @@ cat ~/.local/share/hegn/vms/smoke/run/hegn.log
 cat ~/.local/share/hegn/vms/smoke/run/cloud-hypervisor.log
 ```
 
-Harness values for `--harness`: `shell`, `opencode`, `claude-code`, `codex`,
-`pi`, `prime-agent`, `aider`, `gemini-cli`. Harnesses are described in
-[harnesses.md](harnesses.md).
+Harness values for `--harness`: `none`, `opencode`, `claude-code`, `codex`,
+`pi`, `prime-agent`, `aider`, `gemini-cli`. The legacy spelling `--harness shell`
+is accepted as an alias for `none` and prints a hint. Pick the login shell
+separately with `--shell bash|zsh|fish` (default `bash`). Harnesses and shells
+are described in [harnesses.md](harnesses.md).
 
 ## 7. Create a project
 

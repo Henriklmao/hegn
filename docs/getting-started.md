@@ -20,21 +20,23 @@ requested through `pkexec` when it is installed, otherwise `sudo`.
 
 ## 2. Create a VM
 
-A VM is a named tool profile: a harness, resources and a private rootfs. Creating
-it does not boot it.
+A VM is a named tool profile: an optional harness, a login shell, resources and
+a private rootfs. Creating it does not boot it.
 
-**TUI:** press `n` on the dashboard. Fill in name, harness, vCPUs, memory and
-toolchain configs (`Space` toggles), then `Enter` on *Create*.
+**TUI:** press `n` on the dashboard. Fill in name, harness (`none` or an agent),
+shell (`Bash`, `Zsh` or `Fish`), vCPUs, memory and toolchain configs (`Space`
+toggles), then `Enter` on *Create*.
 
 **CLI:**
 
 ```bash
-hegn vm create dev --harness opencode --vcpus 4 --memory 8192 --package jq
+hegn vm create dev --harness opencode --shell zsh --vcpus 4 --memory 8192 --package jq
 ```
 
 | Flag | Meaning |
 | --- | --- |
-| `--harness <name>` | Coding agent installed in the VM. Presets: see [Harnesses](harnesses.md) |
+| `--harness <name>` | Optional coding agent installed in the VM (`none` for no harness). Presets: see [Harnesses](harnesses.md) |
+| `--shell <shell>` | Login shell: `bash` (default), `zsh` or `fish`; `zsh`/`fish` are installed on first boot |
 | `--vcpus <N>` | 1–32 |
 | `--memory <MIB>` | 128–262144 |
 | `--package <name>` | Extra apt package on top of the preset. Repeatable |
@@ -96,7 +98,9 @@ The full command list is in the [CLI reference](cli-reference.md).
 
 The first start takes longer than later ones. The TUI shows progress, and
 `hegn open` waits until the guest is ready. Under the hood the guest installs the
-harness's runtime and CLI (see [Harnesses](harnesses.md)).
+selected shell packages and, when configured, the harness's runtime and CLI (see
+[Harnesses](harnesses.md)). A dotfile in `~/.config/hegn/shell/` (`bashrc`,
+`zshrc`, `config.fish`) can be copied into the VM at attach time.
 
 - Your project is available in the guest at `/projects/<name>`.
 - The VM's primary project is the default working directory. Change it with
