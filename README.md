@@ -71,9 +71,9 @@ hegn
 1. **First-run setup:** If prerequisites are missing, the **Doctor** (`!`) opens automatically.
    Press `s` then `y` to create config/directories, download & verify the pinned VM images, and set
    up the host network guard.
-2. **Create a VM:** Press `n`, pick a harness (`opencode`, `claude-code`, `codex`, `pi`,
-   `prime-agent`, `aider`, `gemini-cli`, or `shell`), resources, and toolchain profiles (`rust`,
-   `python`, `node`, `svelte`, `go`, `cpp`, `java`, `ml`).
+2. **Create a VM:** Press `n`, pick an optional harness (`none`, `opencode`, `claude-code`, `codex`,
+   `pi`, `prime-agent`, `aider`, `gemini-cli`) and login shell (`bash`, `zsh`, `fish`), resources,
+   and toolchain profiles (`rust`, `python`, `node`, `svelte`, `go`, `cpp`, `java`, `ml`).
 3. **Add a project:** Press `c` (New), `h` (Link existing directory), or `c` → `Clone` tab, and
    assign it to your VM.
 4. **Work in the VM:** Select the project and press `Enter` to boot (if stopped) and attach over
@@ -122,9 +122,12 @@ Full screen-by-screen reference: [TUI guide](docs/tui.md).
 - **Hardware isolation:** Cloud Hypervisor VMs with seccomp and Landlock always enabled; one
   sandboxed `virtiofsd` per project at `/projects/<slug>`. Multiple projects in one VM share
   toolchains and rootfs; separate VMs provide hard boundaries.
-- **Harnesses, toolchains & private profiles:** Built-in presets install agent runtimes on first
-  boot. `~/.config/hegn/profiles/<harness>.toml` injects API keys, files, and **copied** (never
-  host-linked) skills into the guest.
+- **Optional harnesses, toolchains & private profiles:** Built-in presets install agent runtimes on
+  first boot; a VM can also run with no harness. `~/.config/hegn/profiles/<harness>.toml` injects
+  API keys, files, and **copied** (never host-linked) skills into the guest.
+- **Login shell & dotfiles:** Choose `bash`, `zsh`, or `fish` per VM. Host startup files in
+  `~/.config/hegn/shell/` (`bashrc`, `zshrc`, `config.fish`) are offered for upload on attach
+  (skipped per content hash) or copied immediately with `hegn shell sync <vm>`.
 - **Guarded network & local LLMs:** Data TAP allows public HTTP(S) and DNS only (LAN, IPv6, and
   guest-to-host are blocked). Expose host-loopback LLM servers (Ollama, llama.cpp, vLLM) via
   `[[local_endpoints]]` or the `,` → **Local LLM** tab.
@@ -146,7 +149,7 @@ automatic checks and `"security"` applies eligible security updates only while t
 Major upgrades are never automatic, `prime-agent` updates stay manual, and custom toolchains opt
 in with `update = [...]`. Pre-update backups use reflinks (no full-copy fallback; opt out with
 `backup = "none"`), stopped VMs are never booted for updates, and after upgrading hegn restart a
-VM or run `hegn vm apply <vm>` to install the current guest helper.
+VM or run `hegn vm apply <vm>` to install the current guest helper and shell setup.
 
 ```bash
 hegn update status             # local policy, pending updates, backups, base-image freshness
@@ -169,7 +172,7 @@ See [Configuration](docs/configuration.md), [TUI guide](docs/tui.md#updates) and
 | [TUI guide](docs/tui.md) | Dashboard, Project screen, VM screen, serial terminal, modals |
 | [Projects, VMs & workspaces](docs/projects-and-vms.md) | Multi-project VMs, imports, clones/worktrees, read-only exports |
 | [Harnesses & profiles](docs/harnesses.md) | Agent presets, toolchain configs, API keys, skill sync, launch commands |
-| [Sessions, attach & logs](docs/sessions-and-logs.md) | herdr/tmux integrations, SSH attach, serial recovery console, logs |
+| [Sessions, attach & logs](docs/sessions-and-logs.md) | herdr/tmux integrations, SSH attach, shell dotfiles, serial recovery console, logs |
 | [Snapshots](docs/snapshots.md) | Manual snapshots, auto-resume, boot fingerprints |
 | [Configuration](docs/configuration.md) | TUI settings editor, `config.toml`, `vm.toml`, `hegn.toml`, env vars |
 | [Networking](docs/networking.md) | Control vs data TAP, nftables guard, host firewalls, local LLM endpoints |

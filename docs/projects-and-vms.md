@@ -5,7 +5,7 @@ hegn separates three concepts:
 | Concept | Role | Multiplicity |
 | --- | --- | --- |
 | **Project** | A host directory you work in (primary navigation item in the TUI) | Many |
-| **VM** | A named runtime & tool profile (harness, packages, CPU/RAM, rootfs, snapshots, SSH) | Many |
+| **VM** | A named runtime & tool profile (optional harness, login shell, packages, CPU/RAM, rootfs, snapshots, SSH) | Many |
 | **Workspace** | Concrete checkout exported to a VM (direct directory, clone, or git worktree) | One per member |
 
 - A project belongs to **at most one VM**. A VM hosts **zero or more projects**.
@@ -25,7 +25,7 @@ In the TUI (`hegn`), everything starts from the **Dashboard** or the **VM screen
 | New project | `c` (or `→`) → **New** tab | `hegn project create <name> --vm <vm>` (or `--solo`) |
 | Link existing dir | `h` (or `←`) → **Link** tab | `hegn project import <path> --vm <vm>` (or `--solo`) |
 | Clone git repo | `c` → **Clone** tab | `hegn project clone <url> --vm <vm>` |
-| New VM | `n` (or `V`) | `hegn vm create <name> --harness opencode --profile rust` |
+| New VM | `n` (or `V`) | `hegn vm create <name> --harness opencode --shell zsh --profile rust` |
 | Assign to VM | `a` on dashboard or VM screen | `hegn project assign <project> --vm <vm>` |
 | Set primary member | `p` on VM screen | `hegn vm primary <vm> <project>` |
 | Fork (clone/worktree) | `f` (or `M` on project screen) | `hegn project fork <parent> [--mode clone\|worktree]` |
@@ -41,15 +41,17 @@ In the TUI (`hegn`), everything starts from the **Dashboard** or the **VM screen
   least one project is assigned.
 - **First assignment:** Assigning the first project to an empty VM makes it `primary`
   automatically. In the TUI, that first assignment also applies/boots the VM right away.
-- **Applying changes:** Assigning, detaching, changing `primary`, or editing `vm.toml` does not
-  affect a running VM until you restart it (`A` or `hegn vm apply <vm>`). `apply` stops running
-  agents and SSH sessions; an attach started during the restart waits for it and reuses the new
-  boot instead of failing. Re-provisioning on the existing rootfs is idempotent.
-- **Rebuilding rootfs:** Changing `harness` or `extra_packages` does not rewrite an existing rootfs.
-  Install tools manually in the guest or run `hegn vm rebuild <vm>` to reset from the base image.
-  Rebuild removes the private rootfs and also deletes `<vm>/backups/`, `<vm>/updates.json` and
-  `<vm>/base-image.json` so the new guest starts with a fresh update and provenance baseline
-  (directories at those state paths are refused, never deleted).
+- **Applying changes:** Assigning, detaching, changing `primary`, or editing `vm.toml` (including
+  `harness` and `shell`) does not affect a running VM until you restart it (`A` or
+  `hegn vm apply <vm>`). `apply` stops running agents and SSH sessions; an attach started during
+  the restart waits for it and reuses the new boot instead of failing. Re-provisioning on the
+  existing rootfs is idempotent.
+- **Rebuilding rootfs:** Changing `harness`, `shell` or `extra_packages` does not rewrite an
+  existing rootfs. Install tools manually in the guest or run `hegn vm rebuild <vm>` to reset from
+  the base image. Rebuild removes the private rootfs and also deletes `<vm>/backups/`,
+  `<vm>/updates.json`, `<vm>/base-image.json` and `<vm>/shell-dotfiles.json` so the new guest
+  starts with a fresh update, provenance and shell-dotfile state (directories at those state paths
+  are refused, never deleted).
 - **Worktrees inherit VM:** A git worktree always shares its parent's VM and cannot be assigned,
   detached, or set as `primary` on its own.
 
@@ -97,7 +99,7 @@ The profile share is always exported, even for a VM with no profile files or ski
 `/run/hegn-update/` holds the update helper's volatile lock/watchdog/replay
 state (tmpfs, so freeze/thaw never blocks on the frozen root), `/var/lib/hegn/`
 is the helper's installer workspace, and `/usr/local/sbin/hegn-update` plus
-`hegn-update.service` are installed by cloud-init (`SEED_VERSION` 20).
+`hegn-update.service` are installed by cloud-init (`SEED_VERSION` 21).
 
 - **Mount management:** Guest mounts live in one marked `/etc/fstab` block rewritten on every boot;
   every virtiofs row below the guest projects base is replaced by that block, and every existing

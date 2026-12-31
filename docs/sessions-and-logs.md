@@ -16,6 +16,7 @@ hegn logs                                 # list serial logs
 - [Terminal integrations (herdr and tmux)](#terminal-integrations-herdr-and-tmux)
 - [Herdr agent status inside the VM](#herdr-agent-status-inside-the-vm)
 - [Attaching over SSH](#attaching-over-ssh)
+- [Shell dotfiles](#shell-dotfiles)
 - [The serial console](#the-serial-console)
 - [Session logs](#session-logs)
 - [Start diagnostics](#start-diagnostics)
@@ -159,6 +160,10 @@ hegn attach --vm dev --command 'cargo test'
   suspended.
 - A project argument also sets the guest working directory.
 - `exit` or `Ctrl-D` ends only that session. The VM keeps running.
+- The remote `cd` guard and login-shell handoff are generated for the VM's login
+  shell: POSIX syntax for `bash`/`zsh` and fish syntax (`cd …; or …`,
+  `exec $SHELL -l`) for `fish`. `--command` and launch command text is passed
+  through unchanged and interpreted by the selected shell.
 - Connection or authentication failures are reported as errors. hegn never falls
   back to the serial console.
 - If the project membership changed while the VM was running, `attach` prints a
@@ -170,7 +175,8 @@ hegn attach --vm dev --command 'cargo test'
 | Command | Use |
 | --- | --- |
 | `hegn open <project>` | Boots the VM if needed, waits for provisioning and SSH, prints the guest path. `--command` runs one command. `--serial` uses the serial console. `--editor` or `--lazygit` open the project on the host instead. |
-| `hegn vm shell <vm>` | Boots the VM if needed, then opens SSH in the project directory. It runs the VM's harness command, or a login shell for the `shell` preset. `--project <name>` picks a member, `--serial` uses the serial console. |
+| `hegn vm shell <vm>` | Boots the VM if needed, then opens SSH in the project directory. It runs the VM's harness command, or a maintenance login shell when the VM has no harness (or you use the `shell` launch selector). `--project <name>` picks a member, `--serial` uses the serial console. |
+| `hegn shell sync <vm>` | Copies the VM's current shell dotfile to the guest over SSH immediately and records it as applied. |
 
 ### Session branches
 
@@ -181,6 +187,50 @@ hegn attach --vm dev --command 'cargo test'
 - `hegn open --no-branch` skips the branch for one run.
 - Without this option the agent commits to the branch you have checked out.
 - `attach` never creates a branch.
+
+---
+
+## Shell dotfiles
+
+Each VM has a login shell (`bash` by default, or `zsh`/`fish`) that is separate
+from its optional harness. You can keep a startup dotfile on the host in
+`~/.config/hegn/shell/` (change it with `shell_dir` in `config.toml` or
+`HEGN_SHELL_DIR`):
+
+| Shell | Host source | Guest target (effective SSH user's home) |
+| --- | --- | --- |
+| `bash` | `~/.config/hegn/shell/bashrc` | `~/.bashrc` |
+| `zsh` | `~/.config/hegn/shell/zshrc` | `~/.zshrc` |
+| `fish` | `~/.config/hegn/shell/config.fish` | `~/.config/fish/config.fish` |
+
+Only the dotfile for the VM's current shell is considered. Before every
+interactive attach (`hegn attach`, `hegn open`, `hegn launch`, `hegn vm shell`;
+over SSH or `--serial`; CLI and TUI), hegn checks whether that source file exists
+and whether its content hash or target differs from the last recorded decision:
+
+- **CLI prompt:** `y/N`, default **No**. TUI: a shell-dotfile modal showing the
+  source, shell and target with **Apply** / **Skip**.
+- **Apply** uploads the file over SSH into the effective SSH user's home. The
+  guest writes it through a temp file with mode `0600` and an atomic rename. In
+  the TUI the held attach resumes immediately after the decision while the
+  upload runs in the background; a failed upload warns without recording
+  `applied`.
+- **Skip** is remembered for the current content hash. Editing the file changes
+  the hash, so the next attach asks again.
+- **Non-interactive calls** never block: they print a hint that the dotfile is
+  pending and leave it pending.
+- **Serial attach** uses the same prompt. The upload runs over SSH on the control
+  TAP; if SSH is unreachable, hegn warns and continues with the serial session.
+- Decisions are stored per VM in `<vms_dir>/<vm>/shell-dotfiles.json` (`0600`,
+  atomic, symlink-safe), per shell and target with the last hash and
+  `applied`/`skipped` state. `hegn vm rebuild` and `hegn vm delete` reset it.
+- Changing `shell` in `vm.toml` makes the new shell's dotfile relevant; the next
+  attach asks for that file.
+- `hegn shell sync <vm>` copies the current shell's dotfile immediately (SSH
+  required) and records it as `applied`.
+
+The file is data, not a command script run on the host; its contents are applied
+inside the guest by the selected login shell on the next shell start.
 
 ---
 
@@ -207,6 +257,11 @@ It shows the project, harness, VM process ID, the session log, and the input mod
 - **Size:** the serial port cannot resize the guest, so the bar takes one row.
   Use `--no-bar` when a full-screen guest program needs every row. SSH sessions do
   not have this limit.
+- **Shell-neutral login:** the serial login uses the VM's configured login shell;
+  hegn's workspace/identity snippets and generated commands have POSIX and fish
+  variants. A pending shell dotfile is prompted for before serial attach as
+  described above; an unreachable SSH channel only warns and does not block the
+  serial session.
 
 ---
 
