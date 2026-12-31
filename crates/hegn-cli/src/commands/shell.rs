@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 
 use hegn_agent::shell_dotfiles::{
-    PendingShellDotfile, mark_skipped, pending_change, upload_and_mark,
+    PendingShellDotfile, mark_skipped, pending_change, upload_and_mark, upload_approved_and_mark,
 };
 use hegn_config::Config;
 use hegn_config::vm::VmConfig;
@@ -119,17 +119,19 @@ pub(crate) fn pending_dotfile_hint(vm: &VmConfig, change: &PendingShellDotfile) 
 /// Check for a pending shell dotfile and prompt or hint.
 ///
 /// This is the testable core: the prompt reads from `input`, all messages go
-/// to `stderr`, and `upload` is invoked only after an explicit Yes. `upload`
-/// is responsible for uploading and recording `applied` (production passes
-/// [`upload_and_mark`] behind a target). Every failure becomes a warning and
-/// the returned outcome; this function never aborts an attach.
+/// to `stderr`, and `upload` is invoked only after an explicit Yes with the
+/// [`PendingShellDotfile`] that was shown to the user. `upload` is responsible
+/// for verifying that approved change, uploading it and recording `applied`
+/// (production passes [`upload_approved_and_mark`] behind a target). Every
+/// failure becomes a warning and the returned outcome; this function never
+/// aborts an attach.
 pub(crate) fn prompt_shell_dotfile(
     config: &Config,
     vm: &VmConfig,
     interactive: bool,
     input: &mut dyn BufRead,
     stderr: &mut dyn Write,
-    upload: impl FnOnce() -> Result<PendingShellDotfile>,
+    upload: impl FnOnce(&PendingShellDotfile) -> Result<PendingShellDotfile>,
 ) -> DotfileOutcome {
     let change = match pending_change(config, vm) {
         Ok(Some(change)) => change,
@@ -184,7 +186,7 @@ pub(crate) fn prompt_shell_dotfile(
         return DotfileOutcome::Skipped;
     }
 
-    match upload() {
+    match upload(&change) {
         Ok(change) => {
             let _ = writeln!(
                 stderr,
@@ -212,7 +214,7 @@ pub(crate) fn handle_pending_dotfile(
     config: &Config,
     vm: &VmConfig,
     json: bool,
-    upload: impl FnOnce() -> Result<PendingShellDotfile>,
+    upload: impl FnOnce(&PendingShellDotfile) -> Result<PendingShellDotfile>,
 ) -> DotfileOutcome {
     let interactive = should_prompt_attach(json);
     let stdin = std::io::stdin();
@@ -229,7 +231,9 @@ pub(crate) fn handle_pending_dotfile_with_target(
     target: &SshTarget,
     json: bool,
 ) -> DotfileOutcome {
-    handle_pending_dotfile(config, vm, json, || upload_and_mark(config, vm, target))
+    handle_pending_dotfile(config, vm, json, |approved| {
+        upload_approved_and_mark(config, vm, target, approved)
+    })
 }
 
 /// Handle a pending dotfile for a best-effort upload (serial attach).
@@ -244,10 +248,10 @@ pub(crate) fn handle_pending_dotfile_best_effort(
     manager: &VmManager,
     json: bool,
 ) -> DotfileOutcome {
-    handle_pending_dotfile(config, vm, json, || {
+    handle_pending_dotfile(config, vm, json, |approved| {
         let session = running_session(manager, vm)?;
         let target = ssh_target(config, vm, &session)?;
-        upload_and_mark(config, vm, &target)
+        upload_approved_and_mark(config, vm, &target, approved)
     })
 }
 
@@ -311,7 +315,7 @@ mod tests {
         let mut input = Cursor::new(Vec::<u8>::new());
         let mut called = false;
 
-        let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, || {
+        let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, |_| {
             called = true;
             anyhow::bail!("must not upload")
         });
@@ -331,7 +335,7 @@ mod tests {
         let mut input = Cursor::new(b"y\n".as_slice());
         let mut called = false;
 
-        let outcome = prompt_shell_dotfile(&config, &vm, false, &mut input, &mut stderr, || {
+        let outcome = prompt_shell_dotfile(&config, &vm, false, &mut input, &mut stderr, |_| {
             called = true;
             anyhow::bail!("must not upload")
         });
@@ -358,7 +362,7 @@ mod tests {
             let mut input = Cursor::new(answer);
             let mut called = false;
 
-            let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, || {
+            let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, |_| {
                 called = true;
                 anyhow::bail!("must not upload")
             });
@@ -385,12 +389,12 @@ mod tests {
         let mut input = Cursor::new(b"YeS\n".as_slice());
         let mut called = false;
 
-        let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, || {
-            called = true;
-            let change = pending_change(&config, &vm)?.expect("still pending");
-            mark_applied(&config, &vm, &change)?;
-            Ok(change)
-        });
+        let outcome =
+            prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, |approved| {
+                called = true;
+                mark_applied(&config, &vm, approved)?;
+                Ok(approved.clone())
+            });
 
         assert_eq!(outcome, DotfileOutcome::Applied);
         assert!(called);
@@ -403,6 +407,34 @@ mod tests {
     }
 
     #[test]
+    fn callback_receives_the_approved_pending_change_and_hash() {
+        let (_dir, config) = test_config();
+        let vm = test_vm();
+        let source = write_source(&config, Shell::Bash, b"export A=1\n");
+        let expected = pending_change(&config, &vm).unwrap().unwrap();
+        let mut stderr = Vec::new();
+        let mut input = Cursor::new(b"y\n".as_slice());
+        let mut received = None;
+
+        let outcome =
+            prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, |approved| {
+                received = Some(approved.clone());
+                mark_applied(&config, &vm, approved)?;
+                Ok(approved.clone())
+            });
+
+        assert_eq!(outcome, DotfileOutcome::Applied);
+        let received = received.expect("callback must receive the approved change");
+        assert_eq!(received, expected);
+        assert_eq!(received.shell, Shell::Bash);
+        assert_eq!(received.source, source);
+        assert_eq!(received.user.as_str(), "root");
+        assert_eq!(received.target, "/root/.bashrc");
+        assert_eq!(received.hash, expected.hash);
+        assert_eq!(received.hash.len(), 64);
+    }
+
+    #[test]
     fn explicit_yes_with_failed_upload_warns_and_writes_no_state() {
         let (_dir, config) = test_config();
         let vm = test_vm();
@@ -410,7 +442,7 @@ mod tests {
         let mut stderr = Vec::new();
         let mut input = Cursor::new(b"y\n".as_slice());
 
-        let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, || {
+        let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, |_| {
             anyhow::bail!("SSH transport down")
         });
 
@@ -436,7 +468,7 @@ mod tests {
         let mut input = Cursor::new(b"y\n".as_slice());
         let mut called = false;
 
-        let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, || {
+        let outcome = prompt_shell_dotfile(&config, &vm, true, &mut input, &mut stderr, |_| {
             called = true;
             anyhow::bail!("must not upload")
         });

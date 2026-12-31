@@ -9,13 +9,14 @@
 //! not booted sshd yet from a stale guest key or a changed host key.
 
 use std::ffi::OsString;
-use std::io::{IsTerminal, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use hegn_config::vm::SshUser;
 use hegn_config::{Harness, Shell};
 
 use super::SshError;
@@ -56,6 +57,7 @@ pub enum ClassifiedError {
 
 const DEFAULT_PORT: u16 = 22;
 const PROBE_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_SSH_STDERR_BYTES: usize = 8 * 1024;
 
 impl SshTarget {
     /// Build a target for `user@host`, validating the user name.
@@ -230,7 +232,10 @@ impl SshTarget {
         shell: Shell,
         contents: &[u8],
     ) -> Result<(), SshError> {
-        let remote = dotfile_upload_command(shell);
+        let user = SshUser::from_name(&self.user).ok_or_else(|| SshError::InvalidUser {
+            user: self.user.clone(),
+        })?;
+        let remote = dotfile_upload_command(user, shell);
         let mut command = Command::new(program);
         command.args(self.base_args(false, Some(&remote)));
         command
@@ -243,26 +248,53 @@ impl SshTarget {
             .spawn()
             .map_err(|error| client_error(program, error))?;
         let stdin = child.stdin.take();
-        let (output, write_result) = std::thread::scope(|scope| {
+        let stderr = child.stderr.take();
+        let (status, stderr_result, write_result) = std::thread::scope(|scope| {
             let writer = scope.spawn(move || -> std::io::Result<()> {
                 if let Some(mut stdin) = stdin {
                     stdin.write_all(contents)?;
                 }
                 Ok(())
             });
-            let output = child
-                .wait_with_output()
-                .map_err(|error| client_error(program, error));
+            let reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
+                let mut captured = Vec::new();
+                if let Some(mut stderr) = stderr {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stderr.read(&mut buf) {
+                            Ok(0) => break,
+                            Ok(read) => {
+                                let remaining = MAX_SSH_STDERR_BYTES.saturating_sub(captured.len());
+                                if remaining > 0 {
+                                    captured.extend_from_slice(&buf[..read.min(remaining)]);
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+                Ok(captured)
+            });
+            let status = child.wait();
             let write_result = writer
                 .join()
                 .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-            (output, write_result)
+            let stderr_result = reader
+                .join()
+                .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
+            (status, stderr_result, write_result)
         });
-        let output = output?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let status = status.map_err(|error| client_error(program, error))?;
+        let stderr_bytes = stderr_result.map_err(|error| client_error(program, error))?;
+        if !status.success() {
+            let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
+            let raw_stderr = raw_stderr.trim();
+            let stderr = sanitize_guest_stderr(raw_stderr);
             return Err(self
-                .classified_error(classify_stderr(&stderr))
+                .classified_error(classify_stderr(raw_stderr))
                 .unwrap_or(SshError::Transport { stderr }));
         }
         if let Err(error) = write_result {
@@ -460,6 +492,19 @@ pub fn classify_stderr(stderr: &str) -> Option<ClassifiedError> {
     } else {
         None
     }
+}
+
+/// Sanitize guest stderr before exposing it in an error message.
+///
+/// Control and bidi characters are replaced line by line so line breaks from
+/// the guest survive while terminal escape sequences never reach the host.
+fn sanitize_guest_stderr(stderr: &str) -> String {
+    stderr
+        .trim()
+        .lines()
+        .map(crate::logs::sanitize_label)
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Format `UserKnownHostsFile=<path>` safely for OpenSSH's `ssh_config`
@@ -936,7 +981,8 @@ mod tests {
                  for arg in \"$@\"; do last=\"$arg\"; done\n\
                  HOME='{home}'\n\
                  export HOME\n\
-                 sh -c \"$last\"\n",
+                 rewritten=$(printf '%s' \"$last\" | sed \"s|/home/hegn|$HOME|g\")\n\
+                 sh -c \"$rewritten\"\n",
                 args = args_file.display(),
                 home = home.display(),
             ),
@@ -952,8 +998,16 @@ mod tests {
         let args: Vec<&str> = recorded.lines().collect();
         assert!(args.contains(&"-T"));
         assert!(!args.contains(&"-t"));
-        assert_eq!(*args.last().unwrap(), dotfile_upload_command(Shell::Fish));
+        assert_eq!(
+            *args.last().unwrap(),
+            dotfile_upload_command(SshUser::Hegn, Shell::Fish)
+        );
         assert!(args.last().unwrap().starts_with("/bin/sh -c '"));
+        assert!(
+            args.last()
+                .unwrap()
+                .contains("/home/hegn/.config/fish/config.fish")
+        );
 
         let target_path = home.join(".config/fish/config.fish");
         assert_eq!(std::fs::read(&target_path).unwrap(), contents);
@@ -982,7 +1036,7 @@ mod tests {
         let target = target("hegn");
         let result = target.upload_shell_dotfile_with_program(&denied, Shell::Bash, b"x");
         assert!(
-            matches!(result, Err(SshError::PermissionDenied { .. })),
+            matches!(&result, Err(SshError::PermissionDenied { .. })),
             "unexpected upload result: {result:?}"
         );
 
@@ -997,6 +1051,67 @@ mod tests {
         match target.upload_shell_dotfile_with_program(&broken, Shell::Zsh, &big) {
             Err(SshError::Transport { stderr }) => {
                 assert_eq!(stderr, "remote write failed");
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_shell_dotfile_rejects_unknown_guest_user() {
+        let target = target("agent_1");
+        let result = target.upload_shell_dotfile_with_program(
+            Path::new("/nonexistent/ssh"),
+            Shell::Bash,
+            b"x",
+        );
+        assert!(
+            matches!(&result, Err(SshError::InvalidUser { user }) if user == "agent_1"),
+            "unexpected upload result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn upload_shell_dotfile_bounds_and_sanitizes_guest_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake(
+            dir.path(),
+            "noisy-ssh",
+            "cat >/dev/null\n\
+             printf '%s\\n' 'readable failure' >&2\n\
+             printf '%s\\n' '\x1b[31mred\x1b[0m bidi \u{202e} c1 \u{009b}31m' >&2\n\
+             i=0\n\
+             while [ \"$i\" -lt 400 ]; do\n\
+               printf '%s' '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >&2\n\
+               i=$((i+1))\n\
+             done\n\
+             exit 1\n",
+        );
+        let target = target("hegn");
+
+        match target.upload_shell_dotfile_with_program(&program, Shell::Bash, b"x") {
+            Err(SshError::Transport { stderr }) => {
+                assert!(
+                    stderr.len() <= MAX_SSH_STDERR_BYTES + 4,
+                    "stderr not bounded: {} bytes",
+                    stderr.len()
+                );
+                assert!(stderr.starts_with("readable failure\n"), "{stderr:?}");
+                assert!(stderr.contains("?[31mred?[0m"), "{stderr:?}");
+                assert!(
+                    !stderr.chars().any(|ch| ch.is_control() && ch != '\n'),
+                    "control character in {stderr:?}"
+                );
+                assert!(
+                    !stderr.chars().any(|ch| matches!(
+                        ch as u32,
+                        0x061C
+                            | 0x200B..=0x200F
+                            | 0x2028..=0x202E
+                            | 0x2066..=0x2069
+                            | 0xFEFF
+                    )),
+                    "bidi control in {stderr:?}"
+                );
             }
             other => panic!("expected transport error, got {other:?}"),
         }

@@ -229,6 +229,25 @@ pub fn upload_and_mark(
     })
 }
 
+/// Upload the bytes that were shown to the user as `approved`, then record
+/// them as applied.
+///
+/// The source is read once and must still match every field of `approved`
+/// (shell, source path, hash, effective user and target path) before any SSH
+/// connection is made or state is written. A mismatch fails closed with a
+/// message asking the user to review the change again.
+pub fn upload_approved_and_mark(
+    config: &Config,
+    vm: &VmConfig,
+    target: &SshTarget,
+    approved: &PendingShellDotfile,
+) -> Result<PendingShellDotfile> {
+    upload_approved_with(config, vm, target, approved, |shell, bytes| {
+        target.upload_shell_dotfile(shell, bytes)?;
+        Ok(())
+    })
+}
+
 /// Ensure the SSH target's user matches the guest account that receives the
 /// dotfile and that `applied` state records.
 fn validate_target_user(config: &Config, vm: &VmConfig, target_user: &str) -> Result<SshUser> {
@@ -245,6 +264,50 @@ fn validate_target_user(config: &Config, vm: &VmConfig, target_user: &str) -> Re
     Ok(user)
 }
 
+/// Approved upload flow with an injectable upload step for tests.
+fn upload_approved_with(
+    config: &Config,
+    vm: &VmConfig,
+    target: &SshTarget,
+    approved: &PendingShellDotfile,
+    upload: impl FnOnce(Shell, &[u8]) -> Result<()>,
+) -> Result<PendingShellDotfile> {
+    let source = match load_source(config, vm.shell)? {
+        Some(source) => source,
+        None => return Err(approved_changed(approved)),
+    };
+    upload_loaded(
+        config,
+        vm,
+        source,
+        |current| {
+            verify_approved(current, approved)?;
+            validate_target_user(config, vm, &target.user)?;
+            Ok(())
+        },
+        upload,
+    )
+}
+
+fn approved_changed(approved: &PendingShellDotfile) -> anyhow::Error {
+    anyhow::anyhow!(
+        "shell dotfile {} changed after it was confirmed; attach again to review it",
+        approved.source.display()
+    )
+}
+
+fn verify_approved(current: &PendingShellDotfile, approved: &PendingShellDotfile) -> Result<()> {
+    if current.shell != approved.shell
+        || current.source != approved.source
+        || current.hash != approved.hash
+        || current.user != approved.user
+        || current.target != approved.target
+    {
+        return Err(approved_changed(approved));
+    }
+    Ok(())
+}
+
 /// Shared upload flow: load source, run `upload`, then persist `applied`.
 fn upload_with(
     config: &Config,
@@ -258,17 +321,34 @@ fn upload_with(
             config.shell_dir.join(shell.dotfile()).display()
         )
     })?;
+    upload_loaded(config, vm, source, |_| Ok(()), upload)
+}
+
+fn upload_loaded(
+    config: &Config,
+    vm: &VmConfig,
+    source: ShellDotfile,
+    verify: impl FnOnce(&PendingShellDotfile) -> Result<()>,
+    upload: impl FnOnce(Shell, &[u8]) -> Result<()>,
+) -> Result<PendingShellDotfile> {
+    let ShellDotfile {
+        shell,
+        source: source_path,
+        bytes,
+        hash,
+    } = source;
     let user = vm.effective_ssh_user(config.guest_credential_hardening)?;
-    let target = dotfile_target(user, shell);
-    upload(shell, &source.bytes)
-        .with_context(|| format!("failed to upload {}", source.source.display()))?;
+    let target_path = dotfile_target(user, shell);
     let change = PendingShellDotfile {
         shell,
-        source: source.source,
-        hash: source.hash,
+        source: source_path,
+        hash,
         user,
-        target,
+        target: target_path,
     };
+    verify(&change)?;
+    upload(shell, &bytes)
+        .with_context(|| format!("failed to upload {}", change.source.display()))?;
     mark_applied(config, vm, &change)?;
     Ok(change)
 }
@@ -848,6 +928,145 @@ mod tests {
         assert!(message.contains("root"), "{message}");
         assert!(!state_path(&config, &vm).exists());
         assert!(pending_change(&config, &vm).unwrap().is_some());
+    }
+
+    #[test]
+    fn approved_upload_rejects_a_changed_source_before_contacting_ssh() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(&temp);
+        let vm = test_vm("demo");
+        let source = write_source(&config, Shell::Bash, b"first\n");
+        let approved = pending_change(&config, &vm).unwrap().unwrap();
+        fs::write(&source, b"second\n").unwrap();
+        let target = SshTarget::new(
+            "demo",
+            Ipv4Addr::new(127, 0, 0, 1),
+            "root",
+            temp.path().join("missing-key"),
+            temp.path().join("missing-known-hosts"),
+        )
+        .unwrap();
+
+        let err = upload_approved_and_mark(&config, &vm, &target, &approved).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("changed after it was confirmed"),
+            "{message}"
+        );
+        assert!(!message.contains("OpenSSH"), "{message}");
+        assert!(!state_path(&config, &vm).exists());
+        assert_eq!(
+            pending_change(&config, &vm).unwrap().unwrap().hash,
+            hash_bytes(b"second\n")
+        );
+    }
+
+    #[test]
+    fn approved_upload_rejects_a_shell_or_effective_user_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(&temp);
+        write_source(&config, Shell::Bash, b"bash\n");
+        write_source(&config, Shell::Zsh, b"zsh\n");
+        let mut vm = test_vm("demo");
+        let approved = pending_change(&config, &vm).unwrap().unwrap();
+
+        vm.shell = Shell::Zsh;
+        let target = SshTarget::new(
+            "demo",
+            Ipv4Addr::new(127, 0, 0, 1),
+            "root",
+            temp.path().join("missing-key"),
+            temp.path().join("missing-known-hosts"),
+        )
+        .unwrap();
+        let err = upload_approved_and_mark(&config, &vm, &target, &approved).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("changed after it was confirmed"),
+            "{message}"
+        );
+        assert!(!state_path(&config, &vm).exists());
+
+        // Changing hardening moves the effective SSH user from root to hegn.
+        vm.shell = Shell::Bash;
+        let mut hardened = config.clone();
+        hardened.guest_credential_hardening = true;
+        let hegn_target = SshTarget::new(
+            "demo",
+            Ipv4Addr::new(127, 0, 0, 1),
+            "hegn",
+            temp.path().join("missing-key"),
+            temp.path().join("missing-known-hosts"),
+        )
+        .unwrap();
+        let err = upload_approved_and_mark(&hardened, &vm, &hegn_target, &approved).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("changed after it was confirmed"),
+            "{message}"
+        );
+        assert!(!message.contains("identity"), "{message}");
+        assert!(!state_path(&config, &vm).exists());
+    }
+
+    #[test]
+    fn approved_upload_of_unchanged_source_uploads_exact_bytes_and_marks_applied() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(&temp);
+        let vm = test_vm("demo");
+        write_source(&config, Shell::Bash, b"approved\n");
+        let approved = pending_change(&config, &vm).unwrap().unwrap();
+        let target = SshTarget::new(
+            "demo",
+            Ipv4Addr::LOCALHOST,
+            "root",
+            temp.path().join("key"),
+            temp.path().join("known-hosts"),
+        )
+        .unwrap();
+        let mut seen = Vec::new();
+
+        let change = upload_approved_with(&config, &vm, &target, &approved, |shell, bytes| {
+            assert_eq!(shell, Shell::Bash);
+            seen.extend_from_slice(bytes);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(seen, b"approved\n");
+        assert_eq!(change, approved);
+        let state = load_state(&config, &vm);
+        assert_eq!(state.entries["bash"].decision, DotfileDecision::Applied);
+        assert_eq!(state.entries["bash"].hash, approved.hash);
+        assert!(pending_change(&config, &vm).unwrap().is_none());
+    }
+
+    #[test]
+    fn approved_upload_still_rejects_a_target_user_mismatch_before_uploading() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = test_config(&temp);
+        let vm = test_vm("demo");
+        write_source(&config, Shell::Bash, b"approved\n");
+        let approved = pending_change(&config, &vm).unwrap().unwrap();
+        let target = SshTarget::new(
+            "demo",
+            Ipv4Addr::LOCALHOST,
+            "hegn",
+            temp.path().join("key"),
+            temp.path().join("known-hosts"),
+        )
+        .unwrap();
+        let mut called = false;
+
+        let err = upload_approved_with(&config, &vm, &target, &approved, |_, _| {
+            called = true;
+            Ok(())
+        })
+        .unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("user mismatch"), "{message}");
+        assert!(!called);
+        assert!(!state_path(&config, &vm).exists());
     }
 
     #[test]

@@ -293,10 +293,11 @@ pub enum Effect {
         package_scope: hegn_agent::update::PackageScope,
         allow_major: bool,
     },
-    /// Ask the runtime worker to upload the host shell dotfile to `vm` and
-    /// record it as applied.
+    /// Ask the runtime worker to upload the host shell dotfile to `vm` after
+    /// re-verifying that it still matches `approved`, and record it as applied.
     ApplyShellDotfile {
         vm: String,
+        approved: hegn_agent::shell_dotfiles::PendingShellDotfile,
     },
 }
 

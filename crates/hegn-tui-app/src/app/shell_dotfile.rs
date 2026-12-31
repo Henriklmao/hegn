@@ -69,7 +69,8 @@ impl App {
     /// result is reported later through [`Self::handle_shell_dotfile_finished`].
     pub(super) fn apply_shell_dotfile(&mut self, modal: ShellDotfileModal) -> Vec<Effect> {
         let vm = modal.vm;
-        let mut effects = vec![Effect::ApplyShellDotfile { vm }];
+        let approved = modal.change;
+        let mut effects = vec![Effect::ApplyShellDotfile { vm, approved }];
         effects.extend(self.finish_pending_shell_dotfile_attach());
         effects
     }
@@ -311,16 +312,25 @@ mod tests {
         let vm_cfg = save_vm(&app, "demo");
         write_source(&app, Shell::Bash, b"export A=1\n");
         open_dotfile_modal(&mut app, "demo");
+        let expected = match &app.modal {
+            Some(Modal::ShellDotfile(modal)) => modal.change.clone(),
+            other => panic!("expected shell dotfile modal, got {other:?}"),
+        };
 
         let effects = app.handle_action(ActionId::ShellDotfileApply);
 
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::ApplyShellDotfile { vm: upload }, Effect::AttachVm { vm: attach }]
-                    if upload == "demo" && attach == "demo"
+                [Effect::ApplyShellDotfile { vm: upload, approved }, Effect::AttachVm { vm: attach }]
+                    if upload == "demo" && attach == "demo" && approved == &expected
             ),
             "{effects:?}"
+        );
+        assert_eq!(
+            pending_change(&app.config, &vm_cfg).unwrap().unwrap().hash,
+            expected.hash,
+            "the approved effect must carry the modal's pending hash"
         );
         assert!(app.modal.is_none());
         assert!(app.pending_shell_dotfile_attach.is_none());
@@ -351,7 +361,7 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::ApplyShellDotfile { vm: upload }, Effect::AttachVm { vm: attach }]
+                [Effect::ApplyShellDotfile { vm: upload, .. }, Effect::AttachVm { vm: attach }]
                     if upload == "demo" && attach == "demo"
             ),
             "{effects:?}"
@@ -451,7 +461,7 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::ApplyShellDotfile { vm: upload }, Effect::AttachVm { vm: attach }]
+                [Effect::ApplyShellDotfile { vm: upload, .. }, Effect::AttachVm { vm: attach }]
                     if upload == "demo" && attach == "demo"
             ),
             "{effects:?}"
@@ -503,7 +513,7 @@ mod tests {
         assert!(
             matches!(
                 effects.as_slice(),
-                [Effect::ApplyShellDotfile { vm: upload }, Effect::AttachVm { vm: attach }]
+                [Effect::ApplyShellDotfile { vm: upload, .. }, Effect::AttachVm { vm: attach }]
                     if upload == "demo" && attach == "demo"
             ),
             "{effects:?}"

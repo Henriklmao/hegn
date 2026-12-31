@@ -499,12 +499,12 @@ pub(super) fn handle_effects(
                 let job = app.start_busy(format!("restarting VM {vm}"));
                 spawn_apply_vm(app.config.clone(), vm, scan_tx.clone(), Some(job));
             }
-            Effect::ApplyShellDotfile { vm } => {
+            Effect::ApplyShellDotfile { vm, approved } => {
                 app.toast(
                     format!("uploading shell dotfile to {vm}…"),
                     ToastLevel::Info,
                 );
-                spawn_apply_shell_dotfile(app.config.clone(), vm, scan_tx.clone());
+                spawn_apply_shell_dotfile(app.config.clone(), vm, approved, scan_tx.clone());
             }
             Effect::StopVm { vm } => {
                 let job = app.start_busy(format!("stopping VM {vm}"));

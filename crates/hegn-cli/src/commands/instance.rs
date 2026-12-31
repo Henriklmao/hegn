@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail};
 
 use hegn_agent::launch::{self, Integration, LaunchAction};
 use hegn_agent::provision::ProvisionPlan;
-use hegn_agent::shell_dotfiles::upload_and_mark;
+use hegn_agent::shell_dotfiles::upload_approved_and_mark;
 use hegn_config::Config;
 use hegn_config::vm::VmConfig;
 use hegn_project as project;
@@ -319,13 +319,13 @@ pub(crate) fn launch_command(
     if let Some(warning) = manager.membership_warning() {
         eprintln!("warning: {warning}");
     }
-    handle_pending_dotfile(&config, &vm, json, || {
+    handle_pending_dotfile(&config, &vm, json, |approved| {
         let session = running_session(&manager, &vm)?;
         let target = ssh_target(&config, &vm, &session)?;
         if started_now && !transport.is_serial() {
             ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
         }
-        upload_and_mark(&config, &vm, &target)
+        upload_approved_and_mark(&config, &vm, &target, approved)
     });
 
     let guest_path = match &entry {

@@ -5,6 +5,7 @@
 //! upload wrapper so callers never have to hand-quote guest syntax.
 
 use hegn_config::Shell;
+use hegn_config::vm::SshUser;
 use hegn_shared::text::{fish_quote, shell_quote};
 
 /// A `cd` into `guest_path` that warns to stderr instead of failing the line.
@@ -66,12 +67,22 @@ pub fn session_command(
 
 /// Build the remote command that writes stdin to the selected shell's rc file.
 ///
-/// The wrapper runs under `/bin/sh` regardless of the guest login shell, so the
-/// script itself contains neither single quotes nor backslashes.
-pub fn dotfile_upload_command(shell: Shell) -> String {
-    let relative = shell.guest_rc_path();
+/// The target is the static absolute path derived from the validated guest
+/// account and shell, not `$HOME`, so guest startup files cannot redirect the
+/// upload. The wrapper runs under `/bin/sh` regardless of the guest login
+/// shell, so the script itself contains neither single quotes nor backslashes.
+pub fn dotfile_upload_command(user: SshUser, shell: Shell) -> String {
+    let target = format!("{}/{}", user.home(), shell.guest_rc_path());
+    dotfile_upload_command_for_target(&target)
+}
+
+/// Build the upload wrapper for an explicit absolute target path.
+///
+/// Production derives the target from [`SshUser::home`] and
+/// [`Shell::guest_rc_path`]; the helper lets runtime tests use a tempdir target.
+fn dotfile_upload_command_for_target(target: &str) -> String {
     let script = format!(
-        "set -e; umask 077; t=\"$HOME/{relative}\"; d=$(dirname \"$t\"); mkdir -p \"$d\"; \
+        "set -e; umask 077; t=\"{target}\"; d=$(dirname \"$t\"); mkdir -p \"$d\"; \
          p=$(mktemp \"$d/.hegn-dotfile.XXXXXX\"); \
          if chmod 600 \"$p\"; then \
          if cat > \"$p\"; then \
@@ -179,29 +190,39 @@ mod tests {
 
     #[test]
     fn upload_script_is_static_and_has_no_single_quote_or_backslash() {
-        for (shell, relative) in [
-            (Shell::Bash, ".bashrc"),
-            (Shell::Zsh, ".zshrc"),
-            (Shell::Fish, ".config/fish/config.fish"),
-        ] {
-            let command = dotfile_upload_command(shell);
-            assert!(command.starts_with("/bin/sh -c '"), "{command}");
-            assert!(command.ends_with('\''), "{command}");
-            let script = &command["/bin/sh -c '".len()..command.len() - 1];
-            assert!(!script.contains('\''), "{script}");
-            assert!(!script.contains('\\'), "{script}");
-            assert!(
-                script.contains(&format!("\"$HOME/{relative}\"")),
-                "{script}"
-            );
-            assert!(script.contains("umask 077"), "{script}");
-            assert!(script.contains("mktemp"), "{script}");
-            assert!(script.contains(".hegn-dotfile.XXXXXX"), "{script}");
-            assert!(script.contains("chmod 600"), "{script}");
-            assert!(script.contains("rm -f"), "{script}");
-            assert!(script.contains("mv -fT"), "{script}");
-            assert!(script.contains("mkdir -p"), "{script}");
+        for user in SshUser::ALL {
+            for shell in Shell::ALL {
+                let target = format!("{}/{}", user.home(), shell.guest_rc_path());
+                let command = dotfile_upload_command(user, shell);
+                assert!(command.starts_with("/bin/sh -c '"), "{command}");
+                assert!(command.ends_with('\''), "{command}");
+                let script = &command["/bin/sh -c '".len()..command.len() - 1];
+                assert!(!script.contains('\''), "{script}");
+                assert!(!script.contains('\\'), "{script}");
+                assert!(script.contains(&format!("t=\"{target}\"")), "{script}");
+                assert!(!script.contains("$HOME"), "{script}");
+                assert!(script.contains("umask 077"), "{script}");
+                assert!(script.contains("mktemp"), "{script}");
+                assert!(script.contains(".hegn-dotfile.XXXXXX"), "{script}");
+                assert!(script.contains("chmod 600"), "{script}");
+                assert!(script.contains("rm -f"), "{script}");
+                assert!(script.contains("mv -fT"), "{script}");
+                assert!(script.contains("mkdir -p"), "{script}");
+            }
         }
+
+        let root_bash = dotfile_upload_command(SshUser::Root, Shell::Bash);
+        assert!(root_bash.contains("t=\"/root/.bashrc\""), "{root_bash}");
+        let hegn_fish = dotfile_upload_command(SshUser::Hegn, Shell::Fish);
+        assert!(
+            hegn_fish.contains("t=\"/home/hegn/.config/fish/config.fish\""),
+            "{hegn_fish}"
+        );
+        let ubuntu_zsh = dotfile_upload_command(SshUser::Ubuntu, Shell::Zsh);
+        assert!(
+            ubuntu_zsh.contains("t=\"/home/ubuntu/.zshrc\""),
+            "{ubuntu_zsh}"
+        );
     }
 
     #[test]
@@ -219,7 +240,7 @@ mod tests {
             guarded_cd(Shell::Bash, "/projects/a b"),
             cwd_command(Shell::Bash, "/projects/a b", Some("opencode")),
             session_command(Shell::Bash, Some("/projects/demo"), None).unwrap(),
-            dotfile_upload_command(Shell::Bash),
+            dotfile_upload_command(SshUser::Root, Shell::Bash),
         ] {
             let output = Command::new("sh")
                 .arg("-n")
@@ -246,8 +267,8 @@ mod tests {
             cwd_command(Shell::Fish, "/projects/a b", Some("opencode")),
             session_command(Shell::Fish, Some("/projects/demo"), None).unwrap(),
             session_command(Shell::Fish, Some("/projects/a b"), Some("opencode")).unwrap(),
-            dotfile_upload_command(Shell::Bash),
-            dotfile_upload_command(Shell::Fish),
+            dotfile_upload_command(SshUser::Root, Shell::Bash),
+            dotfile_upload_command(SshUser::Hegn, Shell::Fish),
         ] {
             let output = Command::new("fish")
                 .arg("-n")
@@ -323,12 +344,12 @@ mod tests {
     }
 
     fn run_dotfile_upload(home: &std::path::Path, shell: Shell, contents: &[u8]) -> Output {
-        let command = dotfile_upload_command(shell);
+        let target = home.join(shell.guest_rc_path());
+        let command = dotfile_upload_command_for_target(target.to_str().unwrap());
         let script = &command["/bin/sh -c '".len()..command.len() - 1];
         let mut child = Command::new("sh")
             .arg("-c")
             .arg(script)
-            .env("HOME", home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

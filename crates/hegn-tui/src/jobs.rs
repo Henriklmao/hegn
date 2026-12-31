@@ -466,7 +466,12 @@ const SHELL_DOTFILE_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 /// running, then for SSH to accept connections, and uploads in the background.
 /// The result (or a failure to start the worker) is reported as
 /// [`ScanMessage::ShellDotfileFinished`].
-pub(super) fn spawn_apply_shell_dotfile(config: Config, vm: String, tx: mpsc::Sender<ScanMessage>) {
+pub(super) fn spawn_apply_shell_dotfile(
+    config: Config,
+    vm: String,
+    approved: hegn_agent::shell_dotfiles::PendingShellDotfile,
+    tx: mpsc::Sender<ScanMessage>,
+) {
     let thread_tx = tx.clone();
     let thread_vm = vm.clone();
     let spawned = std::thread::Builder::new()
@@ -498,10 +503,11 @@ pub(super) fn spawn_apply_shell_dotfile(config: Config, vm: String, tx: mpsc::Se
                     .ok_or_else(|| anyhow::anyhow!("VM '{}' has no session record", thread_vm))?;
                 let session =
                     crate::effects::ssh_session_from_record(&config, &thread_vm, &record, None)?;
-                let change = hegn_agent::shell_dotfiles::upload_and_mark(
+                let change = hegn_agent::shell_dotfiles::upload_approved_and_mark(
                     &config,
                     &vm_config,
                     &session.target,
+                    &approved,
                 )?;
                 Ok(format!("{} ({})", change.target, change.shell.label()))
             })()
@@ -1333,8 +1339,15 @@ mod tests {
     fn apply_shell_dotfile_reports_a_failure_for_a_missing_vm() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
+        let approved = hegn_agent::shell_dotfiles::PendingShellDotfile {
+            shell: Shell::Bash,
+            source: dir.path().join("bashrc"),
+            hash: "0".repeat(64),
+            user: hegn_config::vm::SshUser::Root,
+            target: "/root/.bashrc".into(),
+        };
         let (tx, rx) = mpsc::channel();
-        spawn_apply_shell_dotfile(config, "missing".into(), tx);
+        spawn_apply_shell_dotfile(config, "missing".into(), approved, tx);
         let message = rx
             .recv_timeout(Duration::from_secs(2))
             .expect("worker did not report a result");

@@ -41,6 +41,16 @@ impl SshUser {
         }
     }
 
+    /// Parse a known guest account name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "root" => Some(Self::Root),
+            "hegn" => Some(Self::Hegn),
+            "ubuntu" => Some(Self::Ubuntu),
+            _ => None,
+        }
+    }
+
     /// The guest account used when the VM does not pin `ssh_user`.
     pub fn default_for(hardening: bool) -> Self {
         if hardening { Self::Hegn } else { Self::Root }
@@ -625,6 +635,16 @@ mod tests {
 
         assert_eq!(SshUser::serial_autologin(false), SshUser::Root);
         assert_eq!(SshUser::serial_autologin(true), SshUser::Hegn);
+    }
+
+    #[test]
+    fn ssh_user_from_name_parses_known_accounts_only() {
+        for user in SshUser::ALL {
+            assert_eq!(SshUser::from_name(user.as_str()), Some(user));
+        }
+        for name in ["", "admin", "ROOT", "root ", "hegn\n"] {
+            assert_eq!(SshUser::from_name(name), None, "{name:?}");
+        }
     }
 
     #[test]
