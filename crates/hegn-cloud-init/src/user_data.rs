@@ -169,7 +169,10 @@ pub(super) fn user_data_with_id(
     };
     let profile_file = match profile {
         Some(_) => {
-            let apply = indent(&apply_script(ssh_user), 6);
+            let apply = indent(
+                &apply_script(ssh_user, SshUser::serial_autologin(credential_hardening)),
+                6,
+            );
             format!(
                 "  - path: /usr/local/sbin/hegn-apply-profile\n\
                  \x20   permissions: '0700'\n\
@@ -1188,10 +1191,14 @@ mod tests {
             bundle_dir: PathBuf::from("/tmp/bundle"),
             manifest_id: "c".repeat(64),
         };
-        for (user, mode, group) in [
-            (SshUser::Root, "0600", "root"),
-            (SshUser::Hegn, "0640", "hegn"),
-            (SshUser::Ubuntu, "0640", "ubuntu"),
+        for (user, hardening, mode, group) in [
+            (SshUser::Root, false, "0600", "root"),
+            (SshUser::Hegn, false, "0640", "hegn"),
+            (SshUser::Hegn, true, "0640", "hegn"),
+            (SshUser::Ubuntu, false, "0640", "ubuntu"),
+            // Hardening keeps the serial login on hegn; both admin accounts
+            // share the image's sudo group so both can read the env snippets.
+            (SshUser::Ubuntu, true, "0640", "sudo"),
         ] {
             let data = user_data(
                 &mounts(),
@@ -1200,7 +1207,7 @@ mod tests {
                 &update_plan(None),
                 Some(&profile),
                 None,
-                user != SshUser::Root,
+                hardening,
                 &identity_for(user),
             );
             for (source, target) in [
@@ -1211,7 +1218,7 @@ mod tests {
                     data.contains(&format!(
                         "          install -m {mode} -o root -g {group} \"{source}\" {target}\n"
                     )),
-                    "{user:?} must install {target} as {mode} root:{group}: {data}"
+                    "{user:?} (hardening {hardening}) must install {target} as {mode} root:{group}: {data}"
                 );
                 assert!(
                     data.contains(&format!(

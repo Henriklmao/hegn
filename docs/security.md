@@ -184,8 +184,10 @@ fixed no-forwarding argv and per-VM key.
   first to preserve `$status`, and `/usr/local/sbin/hegn-apply-profile` installs
   `env.sh`/`env.fish` behind both the symlinked-parent guard and a final-symlink
   unlink, with mode `0600 root:root` for a root SSH user and `0640
-  root:<ssh_user>` otherwise, so only root and the active SSH account can read
-  profile API keys.
+  root:<ssh_user>` otherwise; when hardening makes the serial login (`hegn`)
+  differ from `ssh_user = "ubuntu"`, both admin accounts are in the image's
+  `sudo` group and the snippets use `0640 root:sudo`. Only root and the
+  interactive login accounts can read profile API keys.
 - **Host dotfile safety.** `shell_dir` (default `~/.config/hegn/shell`, override
   `HEGN_SHELL_DIR`) is validated as an absolute protected path and created
   `0700`. Only the selected shell's fixed filename is read (`bashrc`, `zshrc` or

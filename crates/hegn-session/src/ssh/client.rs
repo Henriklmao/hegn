@@ -13,7 +13,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::net::Ipv4Addr;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use hegn_config::vm::SshUser;
@@ -106,19 +106,24 @@ impl SshTarget {
     pub fn probe_with_program(&self, program: &Path) -> Result<(), SshError> {
         let mut command = Command::new(program);
         command.args(self.base_args(false, Some("true")));
-        command.stdin(Stdio::null());
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
         self.apply_env(&mut command);
 
-        let output = command
-            .output()
+        let child = command
+            .spawn()
             .map_err(|error| client_error(program, error))?;
-        if output.status.success() {
-            return Ok(());
+        let run = run_client(program, child, None)?;
+        if !run.status.success() {
+            let raw = String::from_utf8_lossy(&run.stderr.bytes);
+            return Err(self.stderr_error(raw.trim()));
         }
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        Err(self
-            .classified_error(classify_stderr(&stderr))
-            .unwrap_or(SshError::Transport { stderr }))
+        if let Some(error) = run.stderr.error {
+            return Err(client_error(program, error));
+        }
+        Ok(())
     }
 
     /// Probe until the guest accepts the key or `timeout` expires.
@@ -244,66 +249,34 @@ impl SshTarget {
             .stderr(Stdio::piped());
         self.apply_env(&mut command);
 
-        let mut child = command
+        let child = command
             .spawn()
             .map_err(|error| client_error(program, error))?;
-        let stdin = child.stdin.take();
-        let stderr = child.stderr.take();
-        let (status, stderr_result, write_result) = std::thread::scope(|scope| {
-            let writer = scope.spawn(move || -> std::io::Result<()> {
-                if let Some(mut stdin) = stdin {
-                    stdin.write_all(contents)?;
-                }
-                Ok(())
-            });
-            let reader = scope.spawn(move || -> std::io::Result<Vec<u8>> {
-                let mut captured = Vec::new();
-                if let Some(mut stderr) = stderr {
-                    let mut buf = [0u8; 4096];
-                    loop {
-                        match stderr.read(&mut buf) {
-                            Ok(0) => break,
-                            Ok(read) => {
-                                let remaining = MAX_SSH_STDERR_BYTES.saturating_sub(captured.len());
-                                if remaining > 0 {
-                                    captured.extend_from_slice(&buf[..read.min(remaining)]);
-                                }
-                            }
-                            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {
-                                continue;
-                            }
-                            Err(error) => return Err(error),
-                        }
-                    }
-                }
-                Ok(captured)
-            });
-            let status = child.wait();
-            let write_result = writer
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")));
-            let stderr_result = reader
-                .join()
-                .unwrap_or_else(|_| Err(std::io::Error::other("stderr reader thread panicked")));
-            (status, stderr_result, write_result)
-        });
-        let status = status.map_err(|error| client_error(program, error))?;
-        let stderr_bytes = stderr_result.map_err(|error| client_error(program, error))?;
-        if !status.success() {
-            let raw_stderr = String::from_utf8_lossy(&stderr_bytes);
-            let raw_stderr = raw_stderr.trim();
-            let stderr = sanitize_guest_stderr(raw_stderr);
-            return Err(self
-                .classified_error(classify_stderr(raw_stderr))
-                .unwrap_or(SshError::Transport { stderr }));
+        let run = run_client(program, child, Some(contents))?;
+        if !run.status.success() {
+            let raw = String::from_utf8_lossy(&run.stderr.bytes);
+            return Err(self.stderr_error(raw.trim()));
         }
-        if let Err(error) = write_result {
+        if let Some(error) = run.stderr.error {
+            return Err(client_error(program, error));
+        }
+        if let Err(error) = run.write_result {
             return Err(SshError::Io {
                 path: program.to_path_buf(),
                 source: error,
             });
         }
         Ok(())
+    }
+
+    /// Build the user-facing failure for a non-zero client exit.
+    fn stderr_error(&self, raw_stderr: &str) -> SshError {
+        match self.classified_error(classify_stderr(raw_stderr)) {
+            Some(error) => error,
+            None => SshError::Transport {
+                stderr: sanitize_guest_stderr(raw_stderr),
+            },
+        }
     }
 
     /// Translate the client's exit status into the remote session result.
@@ -494,17 +467,113 @@ pub fn classify_stderr(stderr: &str) -> Option<ClassifiedError> {
     }
 }
 
+/// Raw stderr captured from an ssh child, bounded while draining to EOF.
+struct StderrCapture {
+    bytes: Vec<u8>,
+    error: Option<std::io::Error>,
+}
+
+/// Result of an ssh child whose stderr was captured bounded and drained.
+struct ClientRun {
+    status: ExitStatus,
+    stderr: StderrCapture,
+    write_result: std::io::Result<()>,
+}
+
+/// Run a spawned ssh client while draining its stderr to EOF.
+///
+/// At most [`MAX_SSH_STDERR_BYTES`] are kept, the rest is discarded without
+/// closing the pipe, so verbose guest startup can never deadlock the child or
+/// the stdin writer. Stderr errors are returned to the caller instead of being
+/// propagated before a non-zero exit status can be classified.
+fn run_client(
+    program: &Path,
+    mut child: Child,
+    contents: Option<&[u8]>,
+) -> Result<ClientRun, SshError> {
+    let stdin = child.stdin.take();
+    let stderr = child.stderr.take();
+    let (status, stderr_capture, write_result) = std::thread::scope(|scope| {
+        let writer = contents.map(|contents| {
+            scope.spawn(move || -> std::io::Result<()> {
+                if let Some(mut stdin) = stdin {
+                    stdin.write_all(contents)?;
+                }
+                Ok(())
+            })
+        });
+        let reader = scope.spawn(move || read_bounded_stderr(stderr));
+        let status = child.wait();
+        let write_result = writer
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err(std::io::Error::other("stdin writer thread panicked")))
+            })
+            .unwrap_or(Ok(()));
+        let stderr_capture = reader.join().unwrap_or_else(|_| StderrCapture {
+            bytes: Vec::new(),
+            error: Some(std::io::Error::other("stderr reader thread panicked")),
+        });
+        (status, stderr_capture, write_result)
+    });
+    let status = status.map_err(|error| client_error(program, error))?;
+    Ok(ClientRun {
+        status,
+        stderr: stderr_capture,
+        write_result,
+    })
+}
+
+fn read_bounded_stderr(stderr: Option<ChildStderr>) -> StderrCapture {
+    let mut bytes = Vec::new();
+    let Some(mut stderr) = stderr else {
+        return StderrCapture { bytes, error: None };
+    };
+    let mut error = None;
+    let mut buf = [0u8; 4096];
+    loop {
+        match stderr.read(&mut buf) {
+            Ok(0) => break,
+            Ok(read) => {
+                let remaining = MAX_SSH_STDERR_BYTES.saturating_sub(bytes.len());
+                if remaining > 0 {
+                    bytes.extend_from_slice(&buf[..read.min(remaining)]);
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                error = Some(err);
+                break;
+            }
+        }
+    }
+    StderrCapture { bytes, error }
+}
+
 /// Sanitize guest stderr before exposing it in an error message.
 ///
 /// Control and bidi characters are replaced line by line so line breaks from
 /// the guest survive while terminal escape sequences never reach the host.
+/// The final string is capped at [`MAX_SSH_STDERR_BYTES`] on a UTF-8 boundary,
+/// because lossy decoding of invalid bytes can expand the raw capture.
 fn sanitize_guest_stderr(stderr: &str) -> String {
-    stderr
+    let sanitized = stderr
         .trim()
         .lines()
         .map(crate::logs::sanitize_label)
         .collect::<Vec<_>>()
-        .join("\n")
+        .join("\n");
+    if sanitized.len() <= MAX_SSH_STDERR_BYTES {
+        return sanitized;
+    }
+    let mut text = sanitized;
+    let mut cut = MAX_SSH_STDERR_BYTES;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    text
 }
 
 /// Format `UserKnownHostsFile=<path>` safely for OpenSSH's `ssh_config`
@@ -1091,11 +1160,88 @@ mod tests {
         match target.upload_shell_dotfile_with_program(&program, Shell::Bash, b"x") {
             Err(SshError::Transport { stderr }) => {
                 assert!(
-                    stderr.len() <= MAX_SSH_STDERR_BYTES + 4,
+                    stderr.len() <= MAX_SSH_STDERR_BYTES,
                     "stderr not bounded: {} bytes",
                     stderr.len()
                 );
                 assert!(stderr.starts_with("readable failure\n"), "{stderr:?}");
+                assert!(stderr.contains("?[31mred?[0m"), "{stderr:?}");
+                assert!(
+                    !stderr.chars().any(|ch| ch.is_control() && ch != '\n'),
+                    "control character in {stderr:?}"
+                );
+                assert!(
+                    !stderr.chars().any(|ch| matches!(
+                        ch as u32,
+                        0x061C
+                            | 0x200B..=0x200F
+                            | 0x2028..=0x202E
+                            | 0x2066..=0x2069
+                            | 0xFEFF
+                    )),
+                    "bidi control in {stderr:?}"
+                );
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn upload_shell_dotfile_bounds_invalid_utf8_stderr_after_lossy_conversion() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake(
+            dir.path(),
+            "binary-ssh",
+            "cat >/dev/null\n\
+             i=0\n\
+             while [ \"$i\" -lt 2000 ]; do\n\
+               printf '\\377\\377\\377\\377\\377\\377\\377\\377' >&2\n\
+               i=$((i+1))\n\
+             done\n\
+             exit 1\n",
+        );
+        let target = target("hegn");
+        match target.upload_shell_dotfile_with_program(&program, Shell::Bash, b"x") {
+            Err(SshError::Transport { stderr }) => {
+                assert!(
+                    stderr.len() <= MAX_SSH_STDERR_BYTES,
+                    "stderr not bounded after lossy conversion: {} bytes",
+                    stderr.len()
+                );
+                assert!(
+                    stderr.is_char_boundary(stderr.len()),
+                    "budget must cut on a UTF-8 boundary"
+                );
+                assert!(!stderr.chars().any(|ch| ch.is_control() && ch != '\n'));
+            }
+            other => panic!("expected transport error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn probe_bounds_and_sanitizes_guest_stderr() {
+        let dir = tempfile::tempdir().unwrap();
+        let program = write_fake(
+            dir.path(),
+            "noisy-probe",
+            "printf '%s\\n' 'probe failure' >&2\n\
+             printf '%s\\n' '\x1b[31mred\x1b[0m bidi \u{202e}' >&2\n\
+             i=0\n\
+             while [ \"$i\" -lt 400 ]; do\n\
+               printf '%s' '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef' >&2\n\
+               i=$((i+1))\n\
+             done\n\
+             exit 255\n",
+        );
+        let target = target("hegn");
+        match target.probe_with_program(&program) {
+            Err(SshError::Transport { stderr }) => {
+                assert!(
+                    stderr.len() <= MAX_SSH_STDERR_BYTES,
+                    "probe stderr not bounded: {} bytes",
+                    stderr.len()
+                );
+                assert!(stderr.starts_with("probe failure\n"), "{stderr:?}");
                 assert!(stderr.contains("?[31mred?[0m"), "{stderr:?}");
                 assert!(
                     !stderr.chars().any(|ch| ch.is_control() && ch != '\n'),

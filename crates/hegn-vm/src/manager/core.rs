@@ -8,6 +8,7 @@
 //! long-lived TUI cannot boot stale membership.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -547,14 +548,16 @@ impl VmManager {
     /// Unlike [`Self::ensure_ssh_ready`], this never boots a stopped VM: a
     /// worker waiting for an attach-started VM must not race the attach that
     /// owns the boot and its progress. `timeout` bounds only the wait for the
-    /// VM to be running; once it runs, the SSH probe adds its own 120s
-    /// deadline. Pinned host keys are preserved for a VM that was already
-    /// running and for a snapshot-resumed VM; they are refreshed only after a
-    /// cold boot's cloud-init rotated them. Returns an error when the VM is
-    /// still not running at `timeout` or exits before SSH becomes ready.
+    /// VM to be running; once it runs, a cold boot may add up to 180s waiting
+    /// for cloud-init and the SSH probe adds its own 120s deadline. Pinned host
+    /// keys are preserved for a VM that was already running, for a
+    /// snapshot-resumed VM (`session.json` `resumed`) and when the session log
+    /// cannot be inspected; they are refreshed only when the current session
+    /// log shows a cold boot that has not finished cloud-init yet. Returns an
+    /// error when the VM is still not running at `timeout` or exits before SSH
+    /// becomes ready.
     pub fn wait_for_ssh_running(&self, timeout: Duration) -> Result<()> {
-        let initially_running = self.is_running();
-        if !initially_running {
+        if !self.is_running() {
             let deadline = Instant::now() + timeout;
             while !self.is_running() {
                 if Instant::now() >= deadline {
@@ -564,27 +567,72 @@ impl VmManager {
             }
         }
         let report = self.status()?;
-        let preserve_pinned_host_keys =
-            initially_running || self.session().is_some_and(|record| record.resumed);
-        if preserve_pinned_host_keys {
-            self.wait_for_ssh_with(Some(&report), false, false, false)
-        } else {
+        let resumed = self.session().is_some_and(|record| record.resumed);
+        let boot_finished = report
+            .serial_log
+            .as_deref()
+            .and_then(serial_log_boot_finished);
+        match ssh_wait_policy(resumed, boot_finished) {
+            SshWaitPolicy::PreserveKnownHosts => {
+                self.wait_for_ssh_with(Some(&report), false, false, false)
+            }
             // The resumed attach owns a cold boot: wait for cloud-init to
             // rotate the host keys before probing, but do not wait for the
             // first-boot harness provisioning that belongs to the attach.
-            self.wait_for_ssh_with(Some(&report), true, true, false)
+            SshWaitPolicy::ColdBootRefresh => {
+                self.wait_for_ssh_with(Some(&report), true, true, false)
+            }
         }
+    }
+}
+
+/// How the non-booting SSH wait treats the per-VM pinned host keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshWaitPolicy {
+    /// Running, snapshot-resumed or indeterminate session: never touch
+    /// `known_hosts` (matching `hegn shell sync`).
+    PreserveKnownHosts,
+    /// A cold boot whose cloud-init has not finished yet: wait for the marker
+    /// and refresh the rotated host keys before probing.
+    ColdBootRefresh,
+}
+
+fn ssh_wait_policy(resumed: bool, boot_finished: Option<bool>) -> SshWaitPolicy {
+    if resumed || boot_finished != Some(false) {
+        SshWaitPolicy::PreserveKnownHosts
+    } else {
+        SshWaitPolicy::ColdBootRefresh
     }
 }
 
 /// True when the serial log shows cloud-init's final stage.
 fn cloud_init_finished(path: &Path) -> bool {
-    let Ok(bytes) = tail_bytes(path, 2000) else {
-        return false;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    text.lines()
-        .any(|line| line.contains("Cloud-init") && line.contains("finished at"))
+    serial_log_boot_finished(path) == Some(true)
+}
+
+/// Scan the whole serial log for cloud-init's final-stage marker.
+///
+/// Returns `None` when the log is missing or unreadable (boot state cannot be
+/// determined), `Some(true)` when the marker appears anywhere in the current
+/// session log (a settled boot), and `Some(false)` when the log exists but
+/// this boot has not finished cloud-init yet.
+fn serial_log_boot_finished(path: &Path) -> Option<bool> {
+    let file = File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => return Some(false),
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&line);
+                if text.contains("Cloud-init") && text.contains("finished at") {
+                    return Some(true);
+                }
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 enum ProvisionState {
@@ -666,6 +714,59 @@ mod tests {
                 .lock_wait(&paths, Duration::from_millis(100))
                 .is_ok(),
             "lock_wait must succeed once the competing lock is released"
+        );
+    }
+
+    #[test]
+    fn ssh_wait_policy_preserves_pins_unless_a_cold_boot_is_still_in_cloud_init() {
+        assert_eq!(
+            ssh_wait_policy(true, Some(false)),
+            SshWaitPolicy::PreserveKnownHosts,
+            "snapshot restores keep the pinned host key even without a cloud-init marker"
+        );
+        assert_eq!(
+            ssh_wait_policy(false, Some(true)),
+            SshWaitPolicy::PreserveKnownHosts,
+            "a settled boot keeps its pinned host key"
+        );
+        assert_eq!(
+            ssh_wait_policy(false, None),
+            SshWaitPolicy::PreserveKnownHosts,
+            "a missing or unreadable log must not trigger a pin refresh"
+        );
+        assert_eq!(
+            ssh_wait_policy(false, Some(false)),
+            SshWaitPolicy::ColdBootRefresh,
+            "a cold boot still in cloud-init refreshes the rotated host key"
+        );
+    }
+
+    #[test]
+    fn serial_log_boot_finished_scans_the_full_log_and_handles_missing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("serial.log");
+        assert_eq!(serial_log_boot_finished(&log), None, "missing log");
+
+        std::fs::write(&log, b"booting\nstill in cloud-init\n").unwrap();
+        assert_eq!(serial_log_boot_finished(&log), Some(false));
+
+        let mut text = String::new();
+        for i in 0..400 {
+            text.push_str(&format!(
+                "boot line {i} padding padding padding padding padding\n"
+            ));
+        }
+        text.push_str(
+            "Cloud-init v. 25.1 finished at Thu, 31 Dec 2026 00:00:00 +0000. Datasource DataSourceNoCloud\n",
+        );
+        for i in 0..200 {
+            text.push_str(&format!("later line {i}\n"));
+        }
+        std::fs::write(&log, text).unwrap();
+        assert_eq!(
+            serial_log_boot_finished(&log),
+            Some(true),
+            "the marker must be found even when it is not in the log tail"
         );
     }
 

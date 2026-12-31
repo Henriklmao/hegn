@@ -453,9 +453,9 @@ pub(super) fn spawn_update_apply(
 ///
 /// The resumed attach may wait up to two minutes for a competing start lock
 /// (`START_LOCK_TIMEOUT`) and then restore a snapshot or cold-boot the VM, so
-/// 300 s covers the lock wait plus a slow start. Once running, the manager's
-/// SSH probe adds its own 120 s deadline, so the whole wait is bounded at
-/// roughly 420 s.
+/// 300 s covers the lock wait plus a slow start. Once running, a cold boot may
+/// wait up to 180 s for cloud-init and the manager's SSH probe adds its own
+/// 120 s deadline, so the whole wait is bounded at roughly 600 s.
 const SHELL_DOTFILE_BOOT_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Upload the host shell dotfile to `vm` and record it as applied.
@@ -489,7 +489,7 @@ pub(super) fn spawn_apply_shell_dotfile(
             );
             let result = (|| -> anyhow::Result<String> {
                 let vm_config = VmStore::new(&config).load(&thread_vm)?;
-                let manager = VmRegistry::new(config.clone()).manager(vm_config.clone())?;
+                let manager = VmRegistry::new(config.clone()).manager(vm_config)?;
                 // The attach effect resumed together with this upload starts a
                 // stopped VM. Never boot the VM here: that would race the
                 // attach and bypass provisioning progress and auto-launch.
@@ -503,6 +503,9 @@ pub(super) fn spawn_apply_shell_dotfile(
                     .ok_or_else(|| anyhow::anyhow!("VM '{}' has no session record", thread_vm))?;
                 let session =
                     crate::effects::ssh_session_from_record(&config, &thread_vm, &record, None)?;
+                // Reload the VM config after the wait so the approved shell,
+                // user and target are verified against the current vm.toml.
+                let vm_config = VmStore::new(&config).load(&thread_vm)?;
                 let change = hegn_agent::shell_dotfiles::upload_approved_and_mark(
                     &config,
                     &vm_config,

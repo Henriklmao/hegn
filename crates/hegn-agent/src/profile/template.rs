@@ -12,12 +12,16 @@ use super::model::ProfileSkill;
 /// The shell script installed in the guest to apply the profile bundle.
 ///
 /// The installed environment snippets can contain API keys from the profile,
-/// so they are readable only by root and the active SSH account.
-pub fn apply_script(ssh_user: SshUser) -> String {
-    let (mode, group) = match ssh_user {
-        SshUser::Root => ("0600", "root"),
-        SshUser::Hegn => ("0640", "hegn"),
-        SshUser::Ubuntu => ("0640", "ubuntu"),
+/// so they are readable only by root and the interactive login accounts: the
+/// effective SSH user and, when it differs, the serial-console login.
+pub fn apply_script(ssh_user: SshUser, serial_user: SshUser) -> String {
+    let (mode, group) = match (ssh_user, serial_user) {
+        (SshUser::Root, _) => ("0600", "root"),
+        (SshUser::Hegn, SshUser::Hegn | SshUser::Root) => ("0640", "hegn"),
+        (SshUser::Ubuntu, SshUser::Ubuntu | SshUser::Root) => ("0640", "ubuntu"),
+        // Hardening with `ssh_user = ubuntu` keeps the serial login on `hegn`;
+        // both admin accounts are members of the image's `sudo` group.
+        (SshUser::Hegn, SshUser::Ubuntu) | (SshUser::Ubuntu, SshUser::Hegn) => ("0640", "sudo"),
     };
     format!(
         r#"#!/bin/bash
@@ -273,8 +277,17 @@ mod tests {
 
     #[test]
     fn apply_script_is_valid_bash() {
-        for user in SshUser::ALL {
-            let script = apply_script(user);
+        for (ssh_user, serial_user, mode, group) in [
+            (SshUser::Root, SshUser::Root, "0600", "root"),
+            (SshUser::Root, SshUser::Hegn, "0600", "root"),
+            (SshUser::Hegn, SshUser::Hegn, "0640", "hegn"),
+            (SshUser::Hegn, SshUser::Root, "0640", "hegn"),
+            (SshUser::Ubuntu, SshUser::Root, "0640", "ubuntu"),
+            (SshUser::Ubuntu, SshUser::Ubuntu, "0640", "ubuntu"),
+            (SshUser::Ubuntu, SshUser::Hegn, "0640", "sudo"),
+            (SshUser::Hegn, SshUser::Ubuntu, "0640", "sudo"),
+        ] {
+            let script = apply_script(ssh_user, serial_user);
             let output = std::process::Command::new("bash")
                 .arg("-n")
                 .arg("-c")
@@ -316,14 +329,6 @@ mod tests {
                 }),
                 "a 0644 environment snippet would expose secrets to every guest account: {script}"
             );
-        }
-
-        for (user, mode, group) in [
-            (SshUser::Root, "0600", "root"),
-            (SshUser::Hegn, "0640", "hegn"),
-            (SshUser::Ubuntu, "0640", "ubuntu"),
-        ] {
-            let script = apply_script(user);
             for (source, target) in [
                 ("$PROFILE/env.sh", "/etc/profile.d/hegn-profile.sh"),
                 ("$PROFILE/env.fish", "/etc/fish/conf.d/hegn-profile.fish"),
@@ -331,7 +336,7 @@ mod tests {
                 let install = format!("install -m {mode} -o root -g {group} \"{source}\" {target}");
                 assert!(
                     script.lines().any(|line| line.trim() == install),
-                    "{user:?} must install {target} as {mode} root:{group}: {script}"
+                    "{ssh_user:?}/{serial_user:?} must install {target} as {mode} root:{group}: {script}"
                 );
             }
         }

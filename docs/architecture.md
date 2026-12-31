@@ -521,7 +521,9 @@ NTP.
    `/etc/profile.d/hegn-profile.sh` and `env.fish` as
    `/etc/fish/conf.d/hegn-profile.fish` behind the symlinked-parent guard and a
    final-symlink unlink, with `0600 root:root` for a root SSH user and `0640
-   root:<ssh_user>` otherwise (directories are created `0755`).
+   root:<ssh_user>` otherwise, or `0640 root:sudo` when hardening makes the
+   serial login `hegn` differ from `ssh_user = "ubuntu"` (both admin accounts
+   are in the image's `sudo` group; directories are created `0755`).
 6. The provisioner (`crates/hegn-agent/src/provision/`) grows the root
    filesystem, waits for DNS, retries `apt-get`, installs toolchain configs in a
    `toolchains` stage, and emits `hegn-progress:` JSON lines on the serial
