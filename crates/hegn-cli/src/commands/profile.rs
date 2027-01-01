@@ -14,9 +14,6 @@ pub(crate) fn profile_command(command: ProfileCommands, config: Config, json: bo
         ProfileCommands::List => {
             let mut entries = Vec::new();
             for harness in Harness::ALL {
-                if harness == Harness::Shell {
-                    continue;
-                }
                 let path = store.path(harness);
                 let exists = path.is_file();
                 entries.push(serde_json::json!({

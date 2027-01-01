@@ -15,17 +15,32 @@ use serde::Serialize;
 
 use hegn_agent::launch;
 use hegn_agent::provision::{ProvisionPlan, ProvisionProgress, ProvisionWatcher};
-use hegn_config::Config;
 use hegn_config::vm::{SshUser, VmConfig, VmStore};
+use hegn_config::{Config, Harness, Shell};
 use hegn_project::{ProjectEntry, ProjectKind, ProjectRegistry};
 use hegn_session::ssh::{GuestEnv, SshError, SshIdentity, SshTarget};
-use hegn_shared::text::shell_quote;
 use hegn_vm::manager::{BootPlan, SessionRecord, StopOptions, VmManager, VmPaths};
 use hegn_vm::registry::{VmRegistry, remove_private_rootfs};
 
+use super::shell::{handle_pending_dotfile_best_effort, handle_pending_dotfile_with_target};
 use super::update::attach_update_hint;
-use crate::args::VmCommands;
+use crate::args::{HarnessArg, VmCommands};
 use crate::output::{print_report, print_vms};
+
+/// Resolve `vm create --harness` against the global default.
+///
+/// Returns the effective harness and whether the deprecated `shell` alias was
+/// used so the caller can print a migration hint. An explicit `--harness none`
+/// (or legacy `shell`) overrides a configured global harness.
+fn resolve_create_harness(
+    flag: Option<HarnessArg>,
+    default: Option<Harness>,
+) -> (Option<Harness>, bool) {
+    match flag {
+        Some(arg) => (arg.into_harness(), arg.is_legacy_shell()),
+        None => (default, false),
+    }
+}
 
 /// One member of a VM as shown by `vm show`/`vm projects`.
 #[derive(Debug, Clone, Serialize)]
@@ -69,6 +84,7 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
         VmCommands::Create {
             name,
             harness,
+            shell,
             vcpus,
             memory,
             packages,
@@ -78,7 +94,14 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             if store.dir(&name)?.exists() {
                 bail!("VM '{name}' already exists; choose another name");
             }
+            let (harness, legacy_shell) = resolve_create_harness(harness, config.harness);
+            if legacy_shell {
+                eprintln!(
+                    "hegn: --harness shell is deprecated; use --harness none and --shell bash|zsh|fish"
+                );
+            }
             let mut vm = VmConfig::from_config(&config, &name, harness);
+            vm.shell = shell.unwrap_or(config.shell);
             if let Some(vcpus) = vcpus {
                 vm.vcpus = vcpus;
             }
@@ -112,7 +135,8 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                     serde_json::to_string_pretty(&serde_json::json!({
                         "vm": vm.name,
                         "config": path,
-                        "harness": vm.harness,
+                        "harness": vm.harness.map(Harness::slug).unwrap_or("none"),
+                        "shell": vm.shell,
                         "profiles": vm.profiles,
                         "vcpus": vm.vcpus,
                         "memory_mib": vm.memory_mib,
@@ -122,7 +146,11 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             } else {
                 println!("Created VM '{}'", vm.name);
                 println!("  config   {}", path.display());
-                println!("  harness  {}", vm.harness.label());
+                println!(
+                    "  harness  {}",
+                    vm.harness.map(Harness::label).unwrap_or("none")
+                );
+                println!("  shell    {}", vm.shell.label());
                 println!("  resources {} vCPU · {} MiB", vm.vcpus, vm.memory_mib);
                 if !vm.profiles.is_empty() {
                     println!("  configs  {}", vm.profiles.join(", "));
@@ -218,7 +246,11 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                 if let (Some(reason), Some(at)) = (&detail.suspended_reason, detail.suspended_at) {
                     println!("suspended    {reason} at {}", at.to_rfc3339());
                 }
-                println!("harness      {}", detail.summary.harness.label());
+                println!(
+                    "harness      {}",
+                    detail.summary.harness.map(Harness::label).unwrap_or("none")
+                );
+                println!("shell        {}", detail.summary.shell.label());
                 if !detail.profiles.is_empty() {
                     println!("configs      {}", detail.profiles.join(", "));
                 }
@@ -442,7 +474,9 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
             println!("VM '{}' · project '{}' · {guest_path}", vm.name, target);
             match transport {
                 TransportChoice::Serial => {
+                    handle_pending_dotfile_best_effort(&config, &vm, &manager, json);
                     let command = guest_cwd_command(
+                        vm.shell,
                         &guest_path,
                         (!spec.is_shell()).then_some(spec.command.as_str()),
                     );
@@ -460,8 +494,10 @@ pub(crate) fn vm_command(command: VmCommands, config: Config, json: bool) -> Res
                     if started {
                         ssh_ready_context(&vm.name, target.wait_ready(SSH_READY_TIMEOUT))?;
                     }
+                    handle_pending_dotfile_with_target(&config, &vm, &target, json);
                     let original_command = (!spec.is_shell()).then_some(spec.command.as_str());
-                    let command = ssh_session_command(Some(&guest_path), original_command);
+                    let command =
+                        ssh_session_command(vm.shell, Some(&guest_path), original_command);
                     let target = with_herdr_agent_from_command(target, original_command);
                     run_ssh_session(
                         &target,
@@ -848,33 +884,15 @@ pub(crate) fn prompt_yes(json: bool, question: &str) -> Result<bool> {
 /// Prefix a guest command with a `cd` into an exported project directory.
 ///
 /// The launch API has no dedicated cwd field yet: the typed command is the
-/// only channel the serial console offers. This helper keeps that wiring in one
-/// place instead of teaching each caller the shell quoting.
+/// only channel the serial console offers. Delegates to the shell-neutral
+/// helper so bash, zsh and fish get valid syntax.
 ///
 /// A project mount can be gone while the VM keeps running, and the serial
 /// console is also the recovery channel. The `cd` therefore never aborts the
 /// line: on failure it prints one `hegn:` warning to stderr and the command
 /// still runs from the current directory.
-pub(crate) fn guest_cwd_command(guest_path: &str, command: Option<&str>) -> String {
-    let cd = guarded_guest_cd(guest_path);
-    match command.map(str::trim).filter(|command| !command.is_empty()) {
-        Some(command) => format!("{cd}; {command}"),
-        None => cd,
-    }
-}
-
-/// `cd` into `guest_path` that warns to stderr instead of failing the line.
-fn guarded_guest_cd(guest_path: &str) -> String {
-    format!(
-        "cd {} 2>/dev/null || {{ printf '%s\\n' {} >&2; }}",
-        shell_quote(guest_path),
-        shell_quote(&guest_path_unavailable(guest_path))
-    )
-}
-
-/// The one-line stderr message [`guarded_guest_cd`] prints.
-fn guest_path_unavailable(guest_path: &str) -> String {
-    format!("hegn: {guest_path} is not available")
+pub(crate) fn guest_cwd_command(shell: Shell, guest_path: &str, command: Option<&str>) -> String {
+    hegn_session::shell::cwd_command(shell, guest_path, command)
 }
 
 /// Warning line for an SSH attach that has no project member to enter.
@@ -1013,7 +1031,7 @@ pub(crate) fn session_guest_env(vm: &str, session: &SessionRecord, herdr_bridge:
     GuestEnv {
         vm: vm.to_string(),
         project,
-        harness: session.harness.label().to_string(),
+        harness: session.harness,
         workspace: workspace.display().to_string(),
         herdr_bridge,
     }
@@ -1084,19 +1102,11 @@ pub(crate) fn with_herdr_agent_from_command(target: SshTarget, command: Option<&
 /// not kill the session, so the guarded `cd` warns and the `exec` still runs.
 /// Without a path the raw command is passed through unchanged.
 pub(crate) fn ssh_session_command(
+    shell: Shell,
     guest_path: Option<&str>,
     command: Option<&str>,
 ) -> Option<String> {
-    let command = command.map(str::trim).filter(|command| !command.is_empty());
-    match (guest_path, command) {
-        (Some(path), Some(command)) => Some(guest_cwd_command(path, Some(command))),
-        (Some(path), None) => Some(format!(
-            "{}; exec \"${{SHELL:-/bin/sh}}\" -l",
-            guarded_guest_cd(path)
-        )),
-        (None, Some(command)) => Some(command.to_string()),
-        (None, None) => None,
-    }
+    hegn_session::shell::session_command(shell, guest_path, command)
 }
 
 /// Run an SSH session and propagate the remote exit code.
@@ -1231,18 +1241,23 @@ mod tests {
     #[test]
     fn guest_cwd_command_quotes_paths_and_keeps_the_command_verbatim() {
         assert_eq!(
-            guest_cwd_command("/projects/demo", Some("opencode")),
+            guest_cwd_command(Shell::Bash, "/projects/demo", Some("opencode")),
             "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' >&2; }; \
              opencode"
         );
         assert_eq!(
-            guest_cwd_command("/projects/demo", Some("  ")),
+            guest_cwd_command(Shell::Bash, "/projects/demo", Some("  ")),
             "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' >&2; }"
         );
         assert_eq!(
-            guest_cwd_command("/projects/a b", Some("printf '%s' \"x\"")),
+            guest_cwd_command(Shell::Bash, "/projects/a b", Some("printf '%s' \"x\"")),
             "cd '/projects/a b' 2>/dev/null || { printf '%s\\n' 'hegn: /projects/a b is not available' >&2; }; \
              printf '%s' \"x\""
+        );
+        assert_eq!(
+            guest_cwd_command(Shell::Fish, "/projects/demo", Some("opencode")),
+            "cd /projects/demo 2>/dev/null; or printf '%s\\n' 'hegn: /projects/demo is not available' >&2; \
+             opencode"
         );
     }
 
@@ -1252,7 +1267,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("gone");
-        let command = guest_cwd_command(&missing.display().to_string(), Some("pwd -P"));
+        let command =
+            guest_cwd_command(Shell::Bash, &missing.display().to_string(), Some("pwd -P"));
         let output = Command::new("sh")
             .arg("-c")
             .arg(&command)
@@ -1282,7 +1298,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
-        let command = guest_cwd_command(&project.display().to_string(), Some("pwd -P"));
+        let command =
+            guest_cwd_command(Shell::Bash, &project.display().to_string(), Some("pwd -P"));
         let output = Command::new("sh")
             .arg("-c")
             .arg(&command)
@@ -1314,11 +1331,7 @@ mod tests {
     fn vm_files_refuses_a_stopped_vm_without_start() {
         let (_dir, config) = config();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "rust",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "rust", None))
             .unwrap();
         let err = vm_command(
             VmCommands::Files {
@@ -1367,11 +1380,7 @@ mod tests {
     fn vm_delete_without_yes_fails_closed_in_json_mode() {
         let (_dir, config) = config();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "rust",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "rust", None))
             .unwrap();
         let err = vm_command(
             VmCommands::Delete {
@@ -1393,7 +1402,7 @@ mod tests {
 
         let (_dir, config) = config();
         let store = VmStore::new(&config);
-        let vm = VmConfig::from_config(&config, "rust", Some(Harness::Shell));
+        let vm = VmConfig::from_config(&config, "rust", None);
         store.save(&vm).unwrap();
         let rootfs = vm.rootfs_path(&config);
         std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
@@ -1425,7 +1434,7 @@ mod tests {
     fn member_views_resolve_exported_guest_paths_and_primary_marker() {
         let (dir, config) = config();
         let store = VmStore::new(&config);
-        let mut vm = VmConfig::from_config(&config, "rust", Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(&config, "rust", None);
         vm.primary = Some("parser".into());
         store.save(&vm).unwrap();
 
@@ -1461,11 +1470,7 @@ mod tests {
         let (dir, config) = config();
         let store = VmStore::new(&config);
         store
-            .save(&VmConfig::from_config(
-                &config,
-                "rust",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "rust", None))
             .unwrap();
 
         let parser = dir.path().join("projects/parser");
@@ -1539,7 +1544,7 @@ mod tests {
             project: PathBuf::from("/projects/parser"),
             workspace: PathBuf::from("/projects/parser"),
             vm: "rust".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: 0,
             vm_binary: None,
@@ -1551,6 +1556,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: Some(std::net::Ipv4Addr::new(10, 214, 0, 2)),
             ssh_user: Some("root".into()),
+            resumed: false,
         }
     }
 
@@ -1563,7 +1569,7 @@ mod tests {
     }
 
     fn ssh_vm(config: &Config, index: Option<u8>) -> VmConfig {
-        let mut vm = VmConfig::from_config(config, "rust", Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(config, "rust", None);
         vm.network_index = index;
         vm
     }
@@ -1645,7 +1651,7 @@ mod tests {
         let env = session_guest_env("rust", &record, true);
         assert_eq!(env.vm, "rust");
         assert_eq!(env.project, "parser");
-        assert_eq!(env.harness, "shell");
+        assert_eq!(env.harness, None);
         assert_eq!(env.workspace, "/projects/parser");
         assert!(env.herdr_bridge);
         assert!(!session_guest_env("rust", &record, false).herdr_bridge);
@@ -1693,9 +1699,32 @@ mod tests {
     }
 
     #[test]
+    fn resolve_create_harness_honours_explicit_none_and_legacy_shell() {
+        assert_eq!(
+            resolve_create_harness(None, Some(Harness::Opencode)),
+            (Some(Harness::Opencode), false)
+        );
+        assert_eq!(
+            resolve_create_harness(Some(HarnessArg::Opencode), Some(Harness::Codex)),
+            (Some(Harness::Opencode), false)
+        );
+        assert_eq!(
+            resolve_create_harness(Some(HarnessArg::None), Some(Harness::Opencode)),
+            (None, false),
+            "an explicit --harness none must override config.harness"
+        );
+        assert_eq!(
+            resolve_create_harness(Some(HarnessArg::Shell), Some(Harness::Opencode)),
+            (None, true),
+            "the legacy --harness shell alias resolves to no harness and reports itself"
+        );
+        assert_eq!(resolve_create_harness(None, None), (None, false));
+    }
+
+    #[test]
     fn ssh_session_command_anchors_the_guest_path_and_quotes_it() {
         assert_eq!(
-            ssh_session_command(Some("/projects/a b"), Some("opencode")),
+            ssh_session_command(Shell::Bash, Some("/projects/a b"), Some("opencode")),
             Some(
                 "cd '/projects/a b' 2>/dev/null || { printf '%s\\n' 'hegn: /projects/a b is not available' \
                  >&2; }; opencode"
@@ -1703,7 +1732,7 @@ mod tests {
             )
         );
         assert_eq!(
-            ssh_session_command(Some("/projects/demo"), Some("  ")),
+            ssh_session_command(Shell::Bash, Some("/projects/demo"), Some("  ")),
             Some(
                 "cd /projects/demo 2>/dev/null || { printf '%s\\n' 'hegn: /projects/demo is not available' \
                  >&2; }; exec \"${SHELL:-/bin/sh}\" -l"
@@ -1711,10 +1740,26 @@ mod tests {
             )
         );
         assert_eq!(
-            ssh_session_command(None, Some("opencode")),
+            ssh_session_command(Shell::Fish, Some("/projects/demo"), None),
+            Some(
+                "cd /projects/demo 2>/dev/null; or printf '%s\\n' 'hegn: /projects/demo is not available' \
+                 >&2; exec $SHELL -l"
+                    .into()
+            )
+        );
+        assert_eq!(
+            ssh_session_command(Shell::Fish, Some("/projects/demo"), Some("opencode")),
+            Some(
+                "cd /projects/demo 2>/dev/null; or printf '%s\\n' 'hegn: /projects/demo is not available' \
+                 >&2; opencode"
+                    .into()
+            )
+        );
+        assert_eq!(
+            ssh_session_command(Shell::Bash, None, Some("opencode")),
             Some("opencode".into())
         );
-        assert_eq!(ssh_session_command(None, None), None);
+        assert_eq!(ssh_session_command(Shell::Bash, None, None), None);
     }
 
     #[test]
@@ -1723,7 +1768,8 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("gone");
-        let command = ssh_session_command(Some(&missing.display().to_string()), None).unwrap();
+        let command =
+            ssh_session_command(Shell::Bash, Some(&missing.display().to_string()), None).unwrap();
         let output = Command::new("sh")
             .arg("-c")
             .arg(&command)
@@ -1750,7 +1796,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let project = dir.path().join("project");
         std::fs::create_dir_all(&project).unwrap();
-        let command = ssh_session_command(Some(&project.display().to_string()), None).unwrap();
+        let command =
+            ssh_session_command(Shell::Bash, Some(&project.display().to_string()), None).unwrap();
         let output = Command::new("sh")
             .arg("-c")
             .arg(&command)
@@ -1770,7 +1817,7 @@ mod tests {
     #[test]
     fn ssh_target_uses_the_recorded_endpoint_and_identity() {
         let (_dir, config) = config();
-        let mut vm = VmConfig::from_config(&config, "rust", Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(&config, "rust", None);
         vm.network_index = Some(0);
         vm.ssh_user = Some(SshUser::Hegn);
         let identity = SshIdentity::new(&config.vms_dir, "rust");

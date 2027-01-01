@@ -21,6 +21,7 @@ pub(crate) fn app() -> (tempfile::TempDir, App) {
     config.snapshots_dir = dir.path().join("snapshots");
     config.templates_dir = dir.path().join("templates");
     config.profiles_dir = dir.path().join("profiles");
+    config.shell_dir = dir.path().join("shell");
     config.backend = hegn_config::BackendKind::Auto;
     config.auto_branch = false;
     std::fs::create_dir_all(&config.projects_root).unwrap();

@@ -13,7 +13,7 @@ use chrono::{DateTime, Utc};
 
 use crate::manager::{StopOptions, VmManager, backup, update_state};
 use hegn_config::vm::{VmConfig, VmStore};
-use hegn_config::{Config, Harness};
+use hegn_config::{Config, Harness, Shell};
 use hegn_network as network;
 use hegn_project::{ProjectEntry, ProjectKind, ProjectRegistry};
 use hegn_session::ssh::SshIdentity;
@@ -27,7 +27,9 @@ use super::manager::process_matches;
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct VmSummary {
     pub name: String,
-    pub harness: Harness,
+    #[serde(serialize_with = "hegn_config::harness_serde::serialize")]
+    pub harness: Option<Harness>,
+    pub shell: Shell,
     /// Picker name of the primary project, if one is assigned.
     pub primary: Option<String>,
     /// Number of separately exported projects.
@@ -65,9 +67,10 @@ pub struct DeleteOutcome {
 /// guest no longer knows the old client key, so the next start generates a
 /// fresh keypair and an empty `known_hosts`. Missing identity files are fine.
 ///
-/// Update backups, persisted update state and base-image provenance are removed
-/// as well so the rebuilt guest starts with a fresh update and provenance
-/// baseline. Directories at those state paths are refused, never deleted.
+/// Update backups, persisted update state, base-image provenance and shell
+/// dotfile state are removed as well so the rebuilt guest starts with a fresh
+/// update, provenance and shell-dotfile baseline. Directories at those state
+/// paths are refused, never deleted.
 pub fn remove_private_rootfs(config: &Config, vm: &VmConfig) -> Result<Option<PathBuf>> {
     if let Some(image) = &vm.rootfs_image {
         bail!(
@@ -120,9 +123,12 @@ pub fn remove_private_rootfs(config: &Config, vm: &VmConfig) -> Result<Option<Pa
             return Err(err).with_context(|| format!("failed to inspect {}", dest.display()));
         }
     };
-    // The rebuilt guest starts fresh: drop the update backups and state that
-    // describe the old rootfs before deleting anything else, so a failure here
-    // leaves the rootfs and identity intact for a later retry.
+    // The rebuilt guest starts fresh. Cleanup that can fail runs before any
+    // destructive step, starting with the shell-dotfile state (which refuses
+    // directories), so a refusal leaves backups, update state, provenance,
+    // identity and rootfs intact for a later retry.
+    hegn_agent::shell_dotfiles::reset_state(config, vm)
+        .with_context(|| format!("failed to remove shell dotfile state of VM '{}'", vm.name))?;
     backup::remove_all(config, vm)
         .with_context(|| format!("failed to remove update backups of VM '{}'", vm.name))?;
     remove_state_file(&update_state::path(config, vm), "update state")?;
@@ -235,7 +241,7 @@ impl VmRegistry {
     ///
     /// This is the transitional bridge for the current `create`/`import`/`open`
     /// flows. Phase 5/6 make the VM choice explicit.
-    pub fn ensure_for_project(&self, project: &Path, harness: Harness) -> Result<VmConfig> {
+    pub fn ensure_for_project(&self, project: &Path, harness: Option<Harness>) -> Result<VmConfig> {
         let project_path = project
             .canonicalize()
             .with_context(|| format!("project {} does not exist", project.display()))?;
@@ -277,9 +283,9 @@ impl VmRegistry {
         Ok(vm)
     }
 
-    fn create_solo_vm(&self, project_name: &str, harness: Harness) -> Result<VmConfig> {
+    fn create_solo_vm(&self, project_name: &str, harness: Option<Harness>) -> Result<VmConfig> {
         let vm_name = self.unique_name(project_name)?;
-        let mut vm = VmConfig::from_config(&self.config, &vm_name, Some(harness));
+        let mut vm = VmConfig::from_config(&self.config, &vm_name, harness);
         vm.primary = Some(project_name.to_string());
         self.store.save(&vm)?;
         Ok(vm)
@@ -414,6 +420,7 @@ impl VmRegistry {
         VmSummary {
             name: vm.name.clone(),
             harness: vm.harness,
+            shell: vm.shell,
             primary: vm.primary.clone(),
             members,
             project: project.clone(),
@@ -449,10 +456,27 @@ impl VmRegistry {
     /// `delete_files = true` the VM directory (including managed workspaces) is
     /// removed; otherwise it is renamed so the workspaces survive.
     pub fn delete(&self, name: &str, delete_files: bool) -> Result<DeleteOutcome> {
+        // Validate the VM directory before touching any state. Cleanup that
+        // can fail (shell-dotfile state and update backups) runs before the
+        // project membership and network assignment are mutated, so a refused
+        // cleanup leaves membership, network and the VM directory intact.
         let manager = self.manager_by_name(name)?;
+        let dir = self.store.dir(name)?;
+        if !dir.exists() {
+            bail!("VM '{name}' does not exist");
+        }
         if manager.is_running() {
             manager.stop_with_options(StopOptions { snapshot: false })?;
         }
+        // Shell-dotfile state belongs to the old VM even when its directory is
+        // kept for the workspaces, so always reset it before deleting or
+        // renaming. A refused reset leaves the VM directory intact.
+        hegn_agent::shell_dotfiles::reset_state(&self.config, manager.vm())
+            .with_context(|| format!("failed to remove shell dotfile state of VM '{name}'"))?;
+        // Backups belong to the old VM even when its directory is kept for the
+        // workspaces, so always remove them before deleting or renaming.
+        backup::remove_all(&self.config, manager.vm())
+            .with_context(|| format!("failed to remove update backups of VM '{name}'"))?;
         let mut registry = ProjectRegistry::load(&self.config.state_dir)?;
         let members: Vec<String> = registry
             .entries()
@@ -466,14 +490,6 @@ impl VmRegistry {
             registry.unassign(&member)?;
         }
         network::release(&self.config, name);
-        let dir = self.store.dir(name)?;
-        if !dir.exists() {
-            bail!("VM '{name}' does not exist");
-        }
-        // Backups belong to the old VM even when its directory is kept for the
-        // workspaces, so always remove them before deleting or renaming.
-        backup::remove_all(&self.config, manager.vm())
-            .with_context(|| format!("failed to remove update backups of VM '{name}'"))?;
         if delete_files {
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("failed to delete {}", dir.display()))?;
@@ -549,7 +565,7 @@ mod tests {
         let registry = VmRegistry::new(config.clone());
         let demo = project(dir.path(), "demo");
 
-        let vm = registry.ensure_for_project(&demo, Harness::Shell).unwrap();
+        let vm = registry.ensure_for_project(&demo, None).unwrap();
         assert_eq!(vm.name, "demo");
         assert_eq!(vm.primary.as_deref(), Some("demo"));
         assert!(config.vms_dir.join("demo/vm.toml").is_file());
@@ -560,10 +576,7 @@ mod tests {
 
         // A second call reuses the assignment.
         assert_eq!(
-            registry
-                .ensure_for_project(&demo, Harness::Shell)
-                .unwrap()
-                .name,
+            registry.ensure_for_project(&demo, None).unwrap().name,
             "demo"
         );
         assert_eq!(registry.resolve("demo").unwrap().name, "demo");
@@ -594,9 +607,11 @@ mod tests {
             })
             .unwrap();
 
-        let vm = registry.ensure_for_project(&demo, Harness::Codex).unwrap();
+        let vm = registry
+            .ensure_for_project(&demo, Some(Harness::Codex))
+            .unwrap();
         assert_eq!(vm.name, "picker");
-        assert_eq!(vm.harness, Harness::Codex);
+        assert_eq!(vm.harness, Some(Harness::Codex));
         assert_eq!(
             ProjectRegistry::load(&config.state_dir)
                 .unwrap()
@@ -632,7 +647,7 @@ mod tests {
         let registry = VmRegistry::new(config_with_assets(dir.path()));
         let missing = dir.path().join("missing-project");
         let err = registry
-            .ensure_for_project(&missing, Harness::Shell)
+            .ensure_for_project(&missing, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not exist"), "{err}");
@@ -647,7 +662,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         let registry = VmRegistry::new(config.clone());
         let demo = project(dir.path(), "demo");
-        let vm = registry.ensure_for_project(&demo, Harness::Shell).unwrap();
+        let vm = registry.ensure_for_project(&demo, None).unwrap();
         let manager = registry.manager(vm.clone()).unwrap();
         let paths = manager.paths();
         paths.ensure().unwrap();
@@ -655,7 +670,7 @@ mod tests {
             project: demo.clone(),
             workspace: demo.clone(),
             vm: vm.name.clone(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             // The recorded binary is gone, so a recycled pid must not be
@@ -666,6 +681,7 @@ mod tests {
             profile_virtiofs_pid: 0,
             boot_args: String::new(),
             serial_log: None,
+            resumed: false,
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
@@ -680,6 +696,11 @@ mod tests {
         assert_eq!(summary.members, 1);
         assert_eq!(summary.project, demo.canonicalize().unwrap());
         assert_eq!(summary.vcpus, vm.vcpus);
+        assert_eq!(summary.harness, None);
+        assert_eq!(summary.shell, vm.shell);
+        let value = serde_json::to_value(&summary).unwrap();
+        assert_eq!(value["harness"], "none");
+        assert_eq!(value["shell"], vm.shell.slug());
         assert_eq!(summary.config_path, config.vms_dir.join("demo/vm.toml"));
     }
 
@@ -689,7 +710,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         let registry = VmRegistry::new(config.clone());
         let demo = project(dir.path(), "demo");
-        registry.ensure_for_project(&demo, Harness::Shell).unwrap();
+        registry.ensure_for_project(&demo, None).unwrap();
         let outcome = registry.delete("demo", true).unwrap();
         assert!(outcome.removed);
         assert!(!config.vms_dir.join("demo").exists());
@@ -710,7 +731,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         let registry = VmRegistry::new(config.clone());
         registry
-            .ensure_for_project(&project(dir.path(), "demo"), Harness::Shell)
+            .ensure_for_project(&project(dir.path(), "demo"), None)
             .unwrap();
         let identity = SshIdentity::new(&config.vms_dir, "demo");
         std::fs::create_dir_all(identity.dir()).unwrap();
@@ -730,7 +751,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         let registry = VmRegistry::new(config.clone());
         registry
-            .ensure_for_project(&project(dir.path(), "demo"), Harness::Shell)
+            .ensure_for_project(&project(dir.path(), "demo"), None)
             .unwrap();
         let identity = SshIdentity::new(&config.vms_dir, "demo");
         std::fs::create_dir_all(identity.dir()).unwrap();
@@ -755,7 +776,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         let registry = VmRegistry::new(config.clone());
         registry
-            .ensure_for_project(&project(dir.path(), "demo"), Harness::Shell)
+            .ensure_for_project(&project(dir.path(), "demo"), None)
             .unwrap();
         assert_eq!(registry.unique_name("demo").unwrap(), "demo-1");
     }
@@ -765,7 +786,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_assets(dir.path());
         let store = VmStore::new(&config);
-        let vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        let vm = VmConfig::from_config(&config, "demo", None);
         store.save(&vm).unwrap();
         let rootfs = vm.rootfs_path(&config);
         std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
@@ -784,7 +805,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_assets(dir.path());
         let store = VmStore::new(&config);
-        let vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        let vm = VmConfig::from_config(&config, "demo", None);
         store.save(&vm).unwrap();
         let rootfs = vm.rootfs_path(&config);
         std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
@@ -808,7 +829,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_assets(dir.path());
         let store = VmStore::new(&config);
-        let vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        let vm = VmConfig::from_config(&config, "demo", None);
         store.save(&vm).unwrap();
         let rootfs = vm.rootfs_path(&config);
         std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
@@ -836,11 +857,142 @@ mod tests {
     }
 
     #[test]
+    fn remove_private_rootfs_resets_shell_dotfile_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let store = VmStore::new(&config);
+        let vm = VmConfig::from_config(&config, "demo", None);
+        store.save(&vm).unwrap();
+        let rootfs = vm.rootfs_path(&config);
+        std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        std::fs::write(&rootfs, b"disk").unwrap();
+        let state_path = hegn_agent::shell_dotfiles::state_path(&config, &vm);
+        std::fs::write(&state_path, b"{}").unwrap();
+
+        let removed = remove_private_rootfs(&config, &vm).unwrap();
+
+        assert_eq!(removed.as_deref(), Some(rootfs.as_path()));
+        assert!(!state_path.exists());
+        assert_eq!(remove_private_rootfs(&config, &vm).unwrap(), None);
+
+        // A rebuild with the rootfs already gone still resets the state before
+        // returning early.
+        std::fs::write(&state_path, b"{}").unwrap();
+        assert_eq!(remove_private_rootfs(&config, &vm).unwrap(), None);
+        assert!(!state_path.exists());
+    }
+
+    #[test]
+    fn delete_resets_shell_dotfile_state_with_and_without_files() {
+        for delete_files in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = config_with_assets(dir.path());
+            let registry = VmRegistry::new(config.clone());
+            let vm = registry
+                .ensure_for_project(&project(dir.path(), "demo"), None)
+                .unwrap();
+            let state_path = hegn_agent::shell_dotfiles::state_path(&config, &vm);
+            std::fs::write(&state_path, b"{}").unwrap();
+            std::fs::create_dir_all(config.vms_dir.join("demo/workspaces")).unwrap();
+
+            let outcome = registry.delete("demo", delete_files).unwrap();
+
+            assert!(!state_path.exists(), "delete_files={delete_files}");
+            if delete_files {
+                assert!(!config.vms_dir.join("demo").exists());
+            } else {
+                let kept = outcome
+                    .kept_workspace
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .to_path_buf();
+                assert!(
+                    !kept.join("shell-dotfiles.json").exists(),
+                    "the kept directory must not contain shell-dotfiles.json (delete_files={delete_files})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn delete_refuses_directory_at_shell_dotfile_state_without_mutating_membership() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let registry = VmRegistry::new(config.clone());
+        let demo = project(dir.path(), "demo");
+        let vm = registry.ensure_for_project(&demo, None).unwrap();
+        let state_path = hegn_agent::shell_dotfiles::state_path(&config, &vm);
+        std::fs::create_dir_all(&state_path).unwrap();
+
+        let err = format!("{:#}", registry.delete("demo", true).unwrap_err());
+
+        assert!(err.contains("refusing to delete"), "{err}");
+        assert!(state_path.is_dir());
+        assert!(config.vms_dir.join("demo").is_dir());
+        assert!(demo.is_dir());
+        assert_eq!(
+            ProjectRegistry::load(&config.state_dir)
+                .unwrap()
+                .get("demo")
+                .unwrap()
+                .vm
+                .as_deref(),
+            Some("demo")
+        );
+    }
+
+    #[test]
+    fn remove_private_rootfs_refuses_shell_dotfile_state_directory_before_other_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let store = VmStore::new(&config);
+        let vm = VmConfig::from_config(&config, "demo", None);
+        store.save(&vm).unwrap();
+        let rootfs = vm.rootfs_path(&config);
+        std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
+        std::fs::write(&rootfs, b"disk").unwrap();
+        let backup_dir = backup::dir(&config, &vm);
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(
+            backup_dir.join("rootfs-20250101T000000Z-aaaaaaaa.qcow2"),
+            b"backup",
+        )
+        .unwrap();
+        update_state::save(&config, &vm, &Default::default()).unwrap();
+        hegn_images::provenance::write(&config, &vm).unwrap();
+        let state_path = hegn_agent::shell_dotfiles::state_path(&config, &vm);
+        std::fs::create_dir_all(&state_path).unwrap();
+
+        let err = format!("{:#}", remove_private_rootfs(&config, &vm).unwrap_err());
+
+        assert!(err.contains("refusing to delete"), "{err}");
+        assert!(state_path.is_dir());
+        assert!(rootfs.is_file());
+        assert!(
+            backup_dir
+                .join("rootfs-20250101T000000Z-aaaaaaaa.qcow2")
+                .is_file()
+        );
+        assert!(update_state::path(&config, &vm).is_file());
+        assert!(hegn_images::provenance::path(&config, &vm).is_file());
+
+        std::fs::remove_dir(&state_path).unwrap();
+        let removed = remove_private_rootfs(&config, &vm).unwrap();
+        assert_eq!(removed.as_deref(), Some(rootfs.as_path()));
+        assert!(!state_path.exists());
+        assert!(!rootfs.exists());
+        assert!(!backup_dir.exists());
+        assert!(!update_state::path(&config, &vm).exists());
+        assert!(!hegn_images::provenance::path(&config, &vm).exists());
+    }
+
+    #[test]
     fn remove_private_rootfs_refuses_state_directories() {
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_assets(dir.path());
         let store = VmStore::new(&config);
-        let vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        let vm = VmConfig::from_config(&config, "demo", None);
         store.save(&vm).unwrap();
         let rootfs = vm.rootfs_path(&config);
         std::fs::create_dir_all(rootfs.parent().unwrap()).unwrap();
@@ -863,7 +1015,7 @@ mod tests {
             let config = config_with_assets(dir.path());
             let registry = VmRegistry::new(config.clone());
             let vm = registry
-                .ensure_for_project(&project(dir.path(), "demo"), Harness::Shell)
+                .ensure_for_project(&project(dir.path(), "demo"), None)
                 .unwrap();
             let backup_dir = backup::dir(&config, &vm);
             std::fs::create_dir_all(&backup_dir).unwrap();
@@ -890,7 +1042,7 @@ mod tests {
         let config = config_with_assets(dir.path());
         let registry = VmRegistry::new(config.clone());
         let demo = project(dir.path(), "demo");
-        let vm = registry.ensure_for_project(&demo, Harness::Shell).unwrap();
+        let vm = registry.ensure_for_project(&demo, None).unwrap();
         assert_eq!(registry.summary(vm.clone()).state, "stopped");
 
         suspended::write(
@@ -912,7 +1064,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_assets(dir.path());
         let store = VmStore::new(&config);
-        let mut vm = VmConfig::from_config(&config, "demo", Some(Harness::Shell));
+        let mut vm = VmConfig::from_config(&config, "demo", None);
         vm.rootfs_image = Some(dir.path().join("shared.qcow2"));
         let err = remove_private_rootfs(&config, &vm).unwrap_err().to_string();
         assert!(err.contains("explicit rootfs_image"), "{err}");

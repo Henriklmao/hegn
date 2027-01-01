@@ -142,7 +142,6 @@ mod tests {
     use super::*;
     use crate::manager::SessionRecord;
     use crate::manager::test_support::{config_with_assets, manager};
-    use hegn_config::Harness;
     use hegn_session::ssh::SshIdentity;
 
     fn fake_session(vm_pid: u32) -> SessionRecord {
@@ -150,7 +149,7 @@ mod tests {
             project: std::path::PathBuf::from("/projects/demo"),
             workspace: std::path::PathBuf::from("/projects/demo"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid,
             vm_binary: None,
@@ -162,6 +161,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         }
     }
 

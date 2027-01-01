@@ -168,7 +168,8 @@ pub struct ProfilePlan {
 pub struct SyncReport {
     #[serde(alias = "instance")]
     pub vm: String,
-    pub harness: Harness,
+    #[serde(default, with = "hegn_config::harness_serde")]
+    pub harness: Option<Harness>,
     pub sources: usize,
     pub copied_files: usize,
     pub warnings: Vec<String>,
@@ -179,7 +180,8 @@ pub struct SyncReport {
 pub struct SyncBackReport {
     #[serde(alias = "instance")]
     pub vm: String,
-    pub harness: Harness,
+    #[serde(default, with = "hegn_config::harness_serde")]
+    pub harness: Option<Harness>,
     pub copied_files: usize,
     pub skipped_files: usize,
     pub dry_run: bool,
@@ -196,10 +198,48 @@ mod tests {
             r#"{"instance":"demo","harness":"shell","sources":0,"copied_files":0,"warnings":[]}"#;
         let report: SyncReport = serde_json::from_str(legacy).unwrap();
         assert_eq!(report.vm, "demo");
+        assert_eq!(report.harness, None);
 
         let json = serde_json::to_value(&report).unwrap();
         assert_eq!(json["vm"], "demo");
+        assert_eq!(json["harness"], "none");
         assert!(json.get("instance").is_none());
+
+        let back_legacy = r#"{"instance":"demo","harness":"shell","copied_files":0,"skipped_files":0,"dry_run":false,"warnings":[]}"#;
+        let back: SyncBackReport = serde_json::from_str(back_legacy).unwrap();
+        assert_eq!(back.harness, None);
+        assert_eq!(serde_json::to_value(&back).unwrap()["harness"], "none");
+    }
+
+    #[test]
+    fn sync_reports_round_trip_some_and_no_harness() {
+        for harness in [None, Some(Harness::Opencode)] {
+            let report = SyncReport {
+                vm: "demo".into(),
+                harness,
+                sources: 1,
+                copied_files: 2,
+                warnings: vec!["warn".into()],
+            };
+            let json = serde_json::to_string(&report).unwrap();
+            let parsed: SyncReport = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, report);
+            let expected = harness.map(Harness::slug).unwrap_or("none");
+            assert_eq!(serde_json::to_value(&report).unwrap()["harness"], expected);
+
+            let back = SyncBackReport {
+                vm: "demo".into(),
+                harness,
+                copied_files: 1,
+                skipped_files: 2,
+                dry_run: false,
+                warnings: vec![],
+            };
+            let json = serde_json::to_string(&back).unwrap();
+            let parsed: SyncBackReport = serde_json::from_str(&json).unwrap();
+            assert_eq!(parsed, back);
+            assert_eq!(serde_json::to_value(&back).unwrap()["harness"], expected);
+        }
     }
 
     #[test]
@@ -211,6 +251,12 @@ mod tests {
         let rust = profile.manifest_id(&["rust".into()], "", "");
         let python = profile.manifest_id(&["python".into()], "", "");
         assert_ne!(rust, python, "the config list changes the bundle id");
+        let env = profile.manifest_id(&[], "", "export TOKEN='a'\0set -gx TOKEN 'a'");
+        let changed_fish = profile.manifest_id(&[], "", "export TOKEN='a'\0set -gx TOKEN 'b'");
+        assert_ne!(
+            env, changed_fish,
+            "the fish environment changes the bundle id too"
+        );
         assert_eq!(a.len(), 64);
     }
 }

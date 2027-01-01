@@ -1142,7 +1142,7 @@ mod tests {
         config
     }
 
-    fn vm(harness: Harness, profiles: &[&str]) -> VmConfig {
+    fn vm(harness: Option<Harness>, profiles: &[&str]) -> VmConfig {
         VmConfig {
             name: "demo".into(),
             harness,
@@ -1169,7 +1169,7 @@ mod tests {
     fn script_exposes_required_markers_and_static_helpers() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &["rust"])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &["rust"])).unwrap();
         let script = plan.script();
 
         assert!(script.starts_with("#!/bin/bash\n"), "{script}");
@@ -1227,7 +1227,7 @@ mod tests {
     fn opencode_detects_legacy_package_version_until_new_package_is_installed() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &[])).unwrap();
         let script = plan.script();
         let main_index = script.find("if [ -L \"$CONTROL\" ]").unwrap();
         let defs_path = dir.path().join("defs.sh");
@@ -1266,10 +1266,14 @@ mod tests {
             let output = std::process::Command::new("bash")
                 .arg("-c")
                 .arg(format!(
-                    "set -eu; source {}; harness_current",
+                    // The generated script prepends /usr/local/bin to PATH;
+                    // restore the fake-bin-first PATH after sourcing so a
+                    // runner npm cannot shadow the fake one.
+                    "set -eu; source {}; PATH=\"$FAKE_NPM_PATH\"; export PATH; harness_current",
                     defs_path.display()
                 ))
                 .env("PATH", &path)
+                .env("FAKE_NPM_PATH", &path)
                 .env("FAKE_NPM_LIST", listing)
                 .output()
                 .unwrap();
@@ -1286,7 +1290,7 @@ mod tests {
     fn pi_harness_installs_and_rolls_back_with_ignore_scripts() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Pi, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::Pi), &[])).unwrap();
         let script = plan.script();
         assert!(script.contains("HARNESS_IGNORE_SCRIPTS=1"), "{script}");
         assert!(script.contains("npm_flags+=(--ignore-scripts)"), "{script}");
@@ -1305,7 +1309,7 @@ mod tests {
     fn prime_agent_uses_private_installer_and_skips_security_scope() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::PrimeAgent, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::PrimeAgent), &[])).unwrap();
         let script = plan.script();
         assert!(
             script.contains("install -d -m 0700 /var/lib/hegn"),
@@ -1324,7 +1328,7 @@ mod tests {
     fn harness_policy_helpers_reject_downgrades_and_invalid_versions() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &[])).unwrap();
         let script = plan.script();
         let main_index = script.find("if [ -L \"$CONTROL\" ]").unwrap();
         let defs_path = dir.path().join("defs.sh");
@@ -1375,7 +1379,7 @@ echo policy-ok
     fn replay_ring_blocks_recent_ids_and_evicts_old_ones() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &[])).unwrap();
         let script = plan.script();
         let control_dir = dir.path().join("bundle/control");
         let state_dir = dir.path().join("state");
@@ -1445,7 +1449,7 @@ echo ring-ok
     fn script_never_interpolates_runtime_request_values() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &[])).unwrap();
         let script = plan.script();
         let mut request = UpdateRequest::new(UpdateOp::Apply);
         request.id = "abcdef0123456789abcdef0123456789".into();
@@ -1461,10 +1465,10 @@ echo ring-ok
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
         for harness in Harness::ALL {
-            let plan = UpdatePlan::for_vm(&config, &vm(harness, &[])).unwrap();
+            let plan = UpdatePlan::for_vm(&config, &vm(Some(harness), &[])).unwrap();
             assert_bash_syntax(harness.label(), &plan.script());
         }
-        let rust_plan = UpdatePlan::for_vm(&config, &vm(Harness::Shell, &["rust"])).unwrap();
+        let rust_plan = UpdatePlan::for_vm(&config, &vm(None, &["rust"])).unwrap();
         assert_bash_syntax("rust", &rust_plan.script());
 
         let store = ProfileStore::new(&config);
@@ -1474,7 +1478,8 @@ echo ring-ok
             b"version = 1\nupdate = [\"echo 'custom quote' \\\"nested\\\"\"]\n",
         )
         .unwrap();
-        let custom_plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &["custom"])).unwrap();
+        let custom_plan =
+            UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &["custom"])).unwrap();
         assert_bash_syntax("custom", &custom_plan.script());
     }
 
@@ -1482,7 +1487,7 @@ echo ring-ok
     fn systemd_unit_runs_the_watch_loop() {
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Shell, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(None, &[])).unwrap();
         let unit = plan.systemd_unit();
         assert!(unit.contains("After=hegn-mounts.service hegn-provision.service"));
         assert!(unit.contains("Wants=hegn-mounts.service"));
@@ -1500,7 +1505,7 @@ echo ring-ok
         // Run the generated JSON/result helpers in a temporary guest state.
         let dir = tempfile::tempdir().unwrap();
         let config = config(dir.path());
-        let plan = UpdatePlan::for_vm(&config, &vm(Harness::Opencode, &[])).unwrap();
+        let plan = UpdatePlan::for_vm(&config, &vm(Some(Harness::Opencode), &[])).unwrap();
         let mut script = plan.script();
         // The guest paths are fixed; redirect them into the tempdir by
         // prepending overrides before calling the extracted functions.

@@ -4,11 +4,13 @@
 //! - [`launch`] — named agent commands and terminal integrations
 //! - [`profile`] — per-harness guest profiles and copy-only skill sync
 //! - [`provision`] — first-boot harness preset installers
+//! - [`shell_dotfiles`] — host shell dotfiles and per-VM apply/skip state
 //! - [`update`] — guest update protocol, planning and control channel
 
 pub mod launch;
 pub mod profile;
 pub mod provision;
+pub mod shell_dotfiles;
 pub mod update;
 
 pub use update::{

@@ -391,7 +391,6 @@ mod tests {
         use chrono::Utc;
 
         use crate::manager::SessionRecord;
-        use hegn_config::Harness;
 
         let dir = tempfile::tempdir().unwrap();
         let config = config_with_assets(dir.path());
@@ -405,7 +404,7 @@ mod tests {
             project: project.clone(),
             workspace: project.clone(),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             // Zero disables termination; this test exercises cleanup only.
             vm_pid: 0,
@@ -415,6 +414,7 @@ mod tests {
             profile_virtiofs_pid: 0,
             boot_args: String::new(),
             serial_log: None,
+            resumed: false,
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
@@ -446,7 +446,6 @@ mod tests {
         use chrono::Utc;
 
         use crate::manager::SessionRecord;
-        use hegn_config::Harness;
 
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(config_with_assets(dir.path()), dir.path());
@@ -457,7 +456,7 @@ mod tests {
             project: dir.path().join("project"),
             workspace: dir.path().join("project"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             // A recorded pid without an API socket: the checkpoint cannot
             // succeed, but the stop must still remove the runtime state.
@@ -468,6 +467,7 @@ mod tests {
             profile_virtiofs_pid: 0,
             boot_args: String::new(),
             serial_log: None,
+            resumed: false,
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
@@ -539,7 +539,6 @@ mod tests {
         use chrono::Utc;
 
         use crate::manager::{SessionRecord, update_lock};
-        use hegn_config::Harness;
 
         let dir = tempfile::tempdir().unwrap();
         let manager = manager(config_with_assets(dir.path()), dir.path());
@@ -550,7 +549,7 @@ mod tests {
             project: dir.path().join("project"),
             workspace: dir.path().join("project"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: pid,
             vm_binary: None,
@@ -559,6 +558,7 @@ mod tests {
             profile_virtiofs_pid: 0,
             boot_args: String::new(),
             serial_log: None,
+            resumed: false,
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,

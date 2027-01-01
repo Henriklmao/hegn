@@ -120,6 +120,7 @@ pub(super) fn set_global_path(
         ConfigField::VmsDir => config.vms_dir = path,
         ConfigField::TemplatesDir => config.templates_dir = path,
         ConfigField::ProfilesDir => config.profiles_dir = path,
+        ConfigField::ShellDir => config.shell_dir = path,
         _ => bail!("{} is not a path", field.label()),
     }
     Ok(())
@@ -305,6 +306,7 @@ mod tests {
             ConfigField::VmsDir,
             ConfigField::TemplatesDir,
             ConfigField::ProfilesDir,
+            ConfigField::ShellDir,
         ] {
             set_global_path(&mut config, field, path.clone()).unwrap();
         }
@@ -318,6 +320,7 @@ mod tests {
         assert_eq!(config.vms_dir, path);
         assert_eq!(config.templates_dir, path);
         assert_eq!(config.profiles_dir, path);
+        assert_eq!(config.shell_dir, path);
 
         assert!(
             set_global_path(&mut config, ConfigField::StateDir, PathBuf::new()).is_err(),

@@ -154,6 +154,84 @@ host over the profile share:
 
 ---
 
+## Login shell and shell dotfiles
+
+The login shell (`bash` default, `zsh` or `fish`) is separate from the optional
+harness (`none` or one of the seven agent harnesses). Selecting a shell never
+weakens an existing boundary: Cloud Hypervisor keeps `--seccomp true` and
+`--landlock`, each project keeps its own sandboxed `virtiofsd`, and SSH keeps its
+fixed no-forwarding argv and per-VM key.
+
+- **Legacy harness migration.** `harness = "shell"` and empty harness values in
+  `config.toml`, `vm.toml`, project metadata and session records deserialize as
+  `None` (`none`); the CLI keeps `--harness shell` as an alias for `none` with a
+  hint. Shell choice is a separate `Shell` enum (`bash`/`zsh`/`fish`).
+- **Shell packages need network.** `zsh` and `fish` are installed by apt during
+  first-boot provisioning, so `network = "guarded"` with working DNS is required
+  until provisioning finishes; `network = "off"` cannot install them. The
+  provisioner sets the login shell with one `usermod -s <static path> <user>`
+  invocation per login user (`root`, the effective SSH user and the serial
+  autologin user), all from the static `Shell` enum; the offline legacy upgrade
+  shortcut is used only for `bash`, so an upgraded `zsh`/`fish` VM still installs
+  its shell package and sets `usermod` first.
+- **Quoting helpers are centralized and tested.** POSIX and fish quoting live in
+  `hegn-shared::text` (`shell_quote*`, `fish_quote*`) with tests for single and
+  double quotes, backslashes, whitespace, `$` and fish `%` process expansion.
+  Guest fish snippets (`hegn-workspace.fish`, `99-hegn-identity.fish`,
+  `hegn-endpoints.fish`, `hegn-path.fish`) and `env.fish` escape every
+  interpolated value with the fish helper; `hegn-workspace.fish` only runs in
+  interactive fish, the guarded `fish_prompt` wrapper calls the original prompt
+  first to preserve `$status`, and `/usr/local/sbin/hegn-apply-profile` installs
+  `env.sh`/`env.fish` behind both the symlinked-parent guard and a final-symlink
+  unlink, with mode `0600 root:root` for a root SSH user and `0640
+  root:<ssh_user>` otherwise; when hardening makes the serial login (`hegn`)
+  differ from `ssh_user = "ubuntu"`, both admin accounts are in the image's
+  `sudo` group and the snippets use `0640 root:sudo`. Only root and the
+  interactive login accounts can read profile API keys.
+- **Host dotfile safety.** `shell_dir` (default `~/.config/hegn/shell`, override
+  `HEGN_SHELL_DIR`) is validated as an absolute protected path and created
+  `0700`. Only the selected shell's fixed filename is read (`bashrc`, `zshrc` or
+  `config.fish`). The source is limited to 1 MiB; a symlink to a regular file is
+  allowed, while directories, FIFOs, devices and other non-regular files are
+  rejected. Contents are read as bytes and hashed with SHA-256.
+- **Decision state.** `<vms_dir>/<vm>/shell-dotfiles.json` is `0600`, atomic and
+  symlink-safe, and stores per shell/target the last decided hash, `applied` or
+  `skipped`, and target user/path. Rebuild and delete reset it. Prompts default to
+  No; a skipped hash is remembered until the content changes; non-interactive
+  calls leave the change pending and print a hint.
+- **Upload wrapper and permissions.** Upload runs as a one-shot SSH command over
+  the existing control-TAP SSH identity and per-VM key, whose user must match the
+  VM's effective SSH user before anything is uploaded or recorded. The remote
+  command is a static, shell-independent `/bin/sh -c` wrapper containing no
+  single quotes or backslashes, so it works even when the login shell is fish.
+  `umask 077` and `mktemp` create an exclusive `0600` temp file in the target
+  directory (no predictable name or symlink following), `chmod 0600` precedes the
+  write, failures remove the temp file and success atomically replaces the
+  target with `mv -fT` (a directory target is refused, a symlink is replaced
+  itself). Stdin is written on a helper thread while stderr drains, so noisy
+  guest shell startup cannot deadlock the upload; captured guest stderr (for
+  uploads and readiness probes) is bounded to 8 KiB, capped again after lossy
+  decoding, and has control/bidi characters replaced before it can reach the
+  host terminal. The target path is built from the static `SshUser::home()`
+  plus the `Shell` enum's relative path (`.bashrc`, `.zshrc`,
+  `.config/fish/config.fish`) and embedded literally in the wrapper, never from
+  guest `$HOME` or any guest-supplied path. Confirmed prompts bind the upload to
+  the approved pending change: the re-read source hash, shell, user and target
+  must still match it (reloading `vm.toml` after any wait), otherwise the upload
+  fails closed without recording `applied`. SSH readiness waits preserve pinned
+  host keys for an already-running or snapshot-restored VM (`session.json`
+  `resumed`) and for an indeterminate log (missing, unreadable, non-regular or
+  beyond the bounded 3 MiB boot-marker scan window); only a cold boot whose
+  session log proves cloud-init has not finished waits for its host-key rotation
+  before refreshing the per-VM `known_hosts`. The upload worker never boots a VM
+  itself.
+- **Serial fallback is safe.** A serial attach uses the same prompt and uploads
+  over the control-TAP SSH channel. If SSH is unreachable, hegn warns and
+  continues the serial session without recording `applied`; the file stays
+  pending. No upload path weakens SSH, virtiofsd, seccomp or Landlock settings.
+
+---
+
 ## Herdr agent status sideband
 
 herdr pane reporting never gives the guest access to the host herdr socket. The host starts
@@ -209,6 +287,10 @@ sideband rides the existing SSH PTY and works with `network = "off"`.
 - **Update state & backups:** `<vm>/updates.json` and `<vm>/base-image.json` are private (`0600`),
   bounded, symlink-safe reads, and atomic writes. Pre-update backups live in a `0700` directory as
   `0600` regular files; restore refuses anything outside the VM's backup directory.
+- **Shell dotfiles & state:** Host sources live in the protected `0700` `shell_dir` and are read
+  with a 1 MiB cap; only the selected shell's regular file (or symlink to one) is accepted. The
+  per-VM `<vm>/shell-dotfiles.json` decision state is `0600`, atomic and symlink-safe, and uploads
+  use the static `/bin/sh` temp+`mv` wrapper at mode `0600` over the per-VM SSH identity.
 - **Host tools:** `hegn update check` runs read-only local version/package queries without root,
   network sync or installation; the cached report is `0600` in `state_dir/host-tools.json`.
 - **VM images:** Downloaded over HTTPS only (no embedded credentials, no HTTPS→HTTP downgrade) and
@@ -227,6 +309,10 @@ sideband rides the existing SSH PTY and works with `network = "off"`.
 - Changing VM membership requires `hegn vm apply` (restarts the VM and stops running agents).
 - Update checks and automatic security applies never boot a stopped VM; a guest without the current
   update helper must be restarted once (`hegn vm apply`) after upgrading hegn.
+- Existing VMs need `hegn vm apply <vm>` or a restart to receive seed version 21, the new
+  provisioning/login-shell setup and fish snippets.
+- `zsh`/`fish` need `network = "guarded"` with DNS during first-boot provisioning; shell dotfile
+  uploads require SSH (serial attach warns and continues if SSH is unreachable).
 - Custom toolchains without `update` commands are not automatically updatable; `prime-agent` stays
   manual-only.
 - No per-project isolation inside a single VM.

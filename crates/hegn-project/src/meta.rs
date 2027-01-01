@@ -168,6 +168,23 @@ mod tests {
     }
 
     #[test]
+    fn legacy_shell_harness_reads_as_none_and_absent_harness_is_omitted() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(PROJECT_META_FILE), "harness = \"shell\"\n").unwrap();
+        assert_eq!(read_meta(dir.path()).harness, None);
+
+        let meta = ProjectMeta {
+            harness: None,
+            launch: Some("review".into()),
+            ..ProjectMeta::default()
+        };
+        write_meta(dir.path(), &meta).unwrap();
+        let raw = std::fs::read_to_string(dir.path().join(PROJECT_META_FILE)).unwrap();
+        assert!(raw.contains("launch"), "{raw}");
+        assert!(!raw.contains("harness"), "{raw}");
+    }
+
+    #[test]
     fn project_meta_reads_legacy_dotfile() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(

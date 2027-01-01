@@ -15,7 +15,7 @@ use crate::form::{ConfigField, ConfigPage};
 pub use crate::form::{ConfigForm, ConfigKind};
 use hegn_agent::launch::{Integration, LaunchSpec};
 use hegn_agent::update::UpdateState;
-use hegn_config::{Config, Harness};
+use hegn_config::{Config, Harness, Shell};
 use hegn_diagnostics::doctor::DoctorReport;
 use hegn_project::ForkMode;
 use hegn_project::state::StateStore;
@@ -237,7 +237,8 @@ pub enum Effect {
     },
     CreateVm {
         name: String,
-        harness: Harness,
+        harness: Option<Harness>,
+        shell: Shell,
         vcpus: u8,
         memory_mib: u32,
         profiles: Vec<String>,
@@ -291,6 +292,12 @@ pub enum Effect {
         selection: Vec<hegn_agent::update::UpdateCategory>,
         package_scope: hegn_agent::update::PackageScope,
         allow_major: bool,
+    },
+    /// Ask the runtime worker to upload the host shell dotfile to `vm` after
+    /// re-verifying that it still matches `approved`, and record it as applied.
+    ApplyShellDotfile {
+        vm: String,
+        approved: hegn_agent::shell_dotfiles::PendingShellDotfile,
     },
 }
 
@@ -367,6 +374,15 @@ pub struct PendingUpdateAttach {
     pub vm: String,
     pub project: Option<PathBuf>,
     pub kind: PendingAttachKind,
+}
+
+/// Confirmation shown before attaching when the host shell dotfile for the
+/// VM's selected shell has not been applied or skipped for its current hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellDotfileModal {
+    pub vm: String,
+    pub change: hegn_agent::shell_dotfiles::PendingShellDotfile,
+    pub scroll: usize,
 }
 
 /// The SSH attach request currently in flight.
@@ -615,6 +631,10 @@ pub enum ActionId {
     UpdateModalClose,
     /// Re-run the update check from the update modal.
     UpdateModalRetry,
+    /// Upload the pending host shell dotfile and resume the held attach.
+    ShellDotfileApply,
+    /// Remember the pending shell dotfile as skipped and resume the held attach.
+    ShellDotfileSkip,
 }
 
 /// One entry in the action palette. `shortcut` is documentation only; the
@@ -1178,17 +1198,43 @@ pub struct ConfigTabHit {
 pub enum CreateVmFocus {
     Name,
     Harness,
+    Shell,
     Vcpus,
     Memory,
     Configs,
     Create,
 }
 
+/// Display label for an optional harness (`none` when unset).
+pub fn harness_label(harness: Option<Harness>) -> &'static str {
+    harness.map(Harness::label).unwrap_or("none")
+}
+
+/// Choices for the optional harness dropdown: `none` followed by the agents.
+pub fn harness_options() -> [Option<Harness>; 8] {
+    let mut options = [None; 8];
+    for (index, harness) in Harness::ALL.into_iter().enumerate() {
+        options[index + 1] = Some(harness);
+    }
+    options
+}
+
+/// Cycle the optional harness by `dir` steps, wrapping through `none`.
+pub fn cycle_optional_harness(current: Option<Harness>, dir: i8) -> Option<Harness> {
+    hegn_shared::math::cycle_value(&harness_options(), &current, dir as isize)
+}
+
+/// Cycle the VM shell by `dir` steps, wrapping through all shells.
+pub fn cycle_shell(current: Shell, dir: i8) -> Shell {
+    hegn_shared::math::cycle_value(&Shell::ALL, &current, dir as isize)
+}
+
 /// Form for `hegn vm create` (the `v`/`n` path on the VM screen).
 #[derive(Debug, Clone)]
 pub struct CreateVmForm {
     pub name: String,
-    pub harness: Harness,
+    pub harness: Option<Harness>,
+    pub shell: Shell,
     pub vcpus: u8,
     pub memory_mib: u32,
     pub focus: CreateVmFocus,
@@ -1198,10 +1244,16 @@ pub struct CreateVmForm {
 }
 
 impl CreateVmForm {
-    pub fn new(default_harness: Harness, vcpus: u8, memory_mib: u32) -> Self {
+    pub fn new(
+        default_harness: Option<Harness>,
+        default_shell: Shell,
+        vcpus: u8,
+        memory_mib: u32,
+    ) -> Self {
         Self {
             name: String::new(),
             harness: default_harness,
+            shell: default_shell,
             vcpus,
             memory_mib,
             focus: CreateVmFocus::Name,
@@ -1247,6 +1299,7 @@ impl CreateVmForm {
         let order = [
             CreateVmFocus::Name,
             CreateVmFocus::Harness,
+            CreateVmFocus::Shell,
             CreateVmFocus::Vcpus,
             CreateVmFocus::Memory,
             CreateVmFocus::Configs,
@@ -1506,6 +1559,7 @@ pub enum Modal {
     ProjectConfig(ProjectConfigForm),
     Help(HelpState),
     Updates(UpdateModalState),
+    ShellDotfile(ShellDotfileModal),
     Error {
         title: String,
         message: String,
@@ -1591,6 +1645,9 @@ pub struct App {
     pub update_busy: BTreeSet<String>,
     /// Attach held back while the update modal is open; resumed on close.
     pub pending_update_attach: Option<PendingUpdateAttach>,
+    /// Attach held back while the shell dotfile modal is open or its upload
+    /// is running; resumed when the decision completes.
+    pub pending_shell_dotfile_attach: Option<PendingUpdateAttach>,
     /// In-flight VM image download, rendered as a progress notification.
     pub download: Option<hegn_images::DownloadProgress>,
     /// First-boot harness provisioning, rendered above the download/toast.
@@ -1724,11 +1781,29 @@ mod tests {
     }
 
     #[test]
+    fn harness_dropdown_includes_none_and_all_agents() {
+        let options = harness_options();
+        assert_eq!(options.len(), 8);
+        assert_eq!(options[0], None);
+        for (option, harness) in options[1..].iter().zip(Harness::ALL) {
+            assert_eq!(*option, Some(harness));
+        }
+        assert_eq!(cycle_optional_harness(None, 1), Some(Harness::Opencode));
+        assert_eq!(cycle_optional_harness(None, -1), Some(Harness::GeminiCli));
+        assert_eq!(cycle_optional_harness(Some(Harness::GeminiCli), 1), None);
+        assert_eq!(harness_label(None), "none");
+        assert_eq!(harness_label(Some(Harness::Opencode)), "OpenCode");
+        assert_eq!(cycle_shell(Shell::Bash, 1), Shell::Zsh);
+        assert_eq!(cycle_shell(Shell::Bash, -1), Shell::Fish);
+    }
+
+    #[test]
     fn create_vm_form_cycles_and_toggles_configs() {
-        let mut form = CreateVmForm::new(Harness::Shell, 2, 2048);
+        let mut form = CreateVmForm::new(None, Shell::Bash, 2, 2048);
         assert_eq!(form.focus, CreateVmFocus::Name);
         for expected in [
             CreateVmFocus::Harness,
+            CreateVmFocus::Shell,
             CreateVmFocus::Vcpus,
             CreateVmFocus::Memory,
             CreateVmFocus::Configs,

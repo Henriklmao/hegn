@@ -731,7 +731,6 @@ mod tests {
     use hegn_agent::update::{
         BaseImageStatus, HarnessUpdate, PackageSummary, ToolchainUpdate, UpdateEntries,
     };
-    use hegn_config::Harness;
     use hegn_config::vm::VmConfig;
 
     #[test]
@@ -748,11 +747,7 @@ mod tests {
     fn status_json_on_stopped_vm_contains_policy_state_and_host_tools() {
         let (_dir, config) = config();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "demo",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "demo", None))
             .unwrap();
         let status = VmManager::new(config.clone(), VmStore::new(&config).load("demo").unwrap())
             .unwrap()
@@ -800,11 +795,7 @@ mod tests {
     fn check_on_explicit_stopped_vm_fails_cleanly() {
         let (_dir, config) = config();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "demo",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "demo", None))
             .unwrap();
         let err = update_command(
             UpdateCommands::Check {
@@ -822,11 +813,7 @@ mod tests {
     fn apply_on_explicit_stopped_vm_fails_cleanly() {
         let (_dir, config) = config();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "demo",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "demo", None))
             .unwrap();
         let err = update_command(
             UpdateCommands::Apply {
@@ -849,11 +836,7 @@ mod tests {
     fn apply_without_vm_skips_stopped_vms() {
         let (_dir, config) = config();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "demo",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "demo", None))
             .unwrap();
         let code = update_command(
             UpdateCommands::Apply {
@@ -875,11 +858,7 @@ mod tests {
     fn rollback_without_backup_fails_clearly() {
         let (_dir, config) = config();
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "demo",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "demo", None))
             .unwrap();
         let err = update_command(
             UpdateCommands::Rollback {
@@ -994,11 +973,7 @@ mod tests {
         let (_dir, mut config) = config();
         config.updates.mode = hegn_config::UpdateMode::Off;
         VmStore::new(&config)
-            .save(&VmConfig::from_config(
-                &config,
-                "demo",
-                Some(Harness::Shell),
-            ))
+            .save(&VmConfig::from_config(&config, "demo", None))
             .unwrap();
         attach_update_hint(&config, "demo", false);
         attach_update_hint(&config, "missing", false);

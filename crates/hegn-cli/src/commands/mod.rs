@@ -12,6 +12,7 @@ pub(crate) mod logs;
 pub(crate) mod network;
 pub(crate) mod profile;
 pub(crate) mod project;
+pub(crate) mod shell;
 pub(crate) mod skill;
 pub(crate) mod snapshot;
 pub(crate) mod update;

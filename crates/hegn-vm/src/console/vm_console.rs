@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 
 use crate::manager::{VmManager, VmPaths, process_matches};
-use hegn_config::Config;
 use hegn_config::vm::VmConfig;
+use hegn_config::{Config, Harness};
 use hegn_session::relay;
 
 use super::transport::TerminalConsole;
@@ -101,8 +101,16 @@ impl VmConsole {
             } else {
                 session.workspace.clone()
             },
-            harness: session.harness.label().to_string(),
-            label: format!("{} · {} · serial", vm.name, session.harness.label()),
+            harness: session
+                .harness
+                .map(Harness::label)
+                .unwrap_or("none")
+                .to_string(),
+            label: format!(
+                "{} · {} · serial",
+                vm.name,
+                session.harness.map(Harness::label).unwrap_or("none")
+            ),
             serial_log,
             exited: false,
         })
@@ -245,7 +253,7 @@ mod tests {
     fn vm(name: &str) -> VmConfig {
         VmConfig {
             name: name.into(),
-            harness: hegn_config::Harness::Opencode,
+            harness: Some(hegn_config::Harness::Opencode),
             vcpus: 1,
             memory_mib: 128,
             ..VmConfig::default()
@@ -278,7 +286,7 @@ mod tests {
             project: dir.to_path_buf(),
             workspace: dir.to_path_buf(),
             vm: vm.name.clone(),
-            harness: hegn_config::Harness::Opencode,
+            harness: Some(hegn_config::Harness::Opencode),
             started_at: Utc::now(),
             vm_pid,
             vm_binary,
@@ -290,6 +298,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
     }

@@ -178,7 +178,6 @@ pub(crate) fn render_terminal_pane(frame: &mut Frame, app: &App, area: Rect) {
 mod tests {
     use super::*;
     use crate::test_support::*;
-    use hegn_config::Harness;
     use hegn_tui_app::app::{ProjectView, Screen};
     use hegn_vm::console::TerminalConsole;
     use hegn_vm::registry::VmSummary;
@@ -217,7 +216,8 @@ mod tests {
     fn vm(app: &App, name: &str, state: &str) -> VmSummary {
         VmSummary {
             name: name.into(),
-            harness: Harness::Shell,
+            harness: None,
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 1,
             project: PathBuf::from("/projects/demo"),

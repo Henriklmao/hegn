@@ -70,9 +70,9 @@ Notes:
 
 | Command | What it does |
 | --- | --- |
-| `hegn vm list` | List VMs with state and member count. Alias: `ls`. |
+| `hegn vm list` | List VMs with state, shell and member count. Alias: `ls`. |
 | `hegn vm create NAME` | Create a VM profile. Does not boot it. |
-| `hegn vm show NAME` | Show one VM and its project members. |
+| `hegn vm show NAME` | Show one VM, its harness, shell and project members. |
 | `hegn vm profiles` | List built-in and user toolchain configs. |
 | `hegn vm config NAME` | Print the VM's `vm.toml`. |
 | `hegn vm start NAME` | Boot the VM and every exported project. |
@@ -82,7 +82,7 @@ Notes:
 | `hegn vm rebuild NAME` | Delete the private rootfs. The next start copies a fresh one. |
 | `hegn vm primary NAME PROJECT` | Set the member that attaches enter by default. |
 | `hegn vm projects NAME` | List members, read-only flags and guest paths. |
-| `hegn vm shell NAME` | Open the VM's harness, or a shell, in a member project. Boots the VM if needed. |
+| `hegn vm shell NAME` | Open the VM's harness, or a maintenance shell when no harness is configured, in a member project. Boots the VM if needed. |
 | `hegn vm files NAME` | Open a running VM's filesystem in the configured file manager via SSHFS. Alias: `fm`. |
 | `hegn vm unmount NAME` | Unmount the VM's SSHFS guest filesystem. |
 | `hegn vm delete NAME` | Unassign the projects and remove the VM. |
@@ -91,7 +91,7 @@ Flags:
 
 | Command | Flags |
 | --- | --- |
-| `vm create` | `--harness H`, `--vcpus N` (1-32), `--memory MIB` (128-262144), `--package PKG` (repeatable or comma-separated apt package), `--profile SLUG` (repeatable or comma-separated toolchain config) |
+| `vm create` | `--harness H` (`none` or an agent; default: global `harness`), `--shell bash\|zsh\|fish` (default: global `shell`), `--vcpus N` (1-32), `--memory MIB` (128-262144), `--package PKG` (repeatable or comma-separated apt package), `--profile SLUG` (repeatable or comma-separated toolchain config) |
 | `vm config` | `--path` (print only the path), `--edit` (open in `$EDITOR`) |
 | `vm rebuild` | `--yes` |
 | `vm shell` | `--project PROJECT` (default: primary member), `--serial` |
@@ -99,11 +99,27 @@ Flags:
 | `vm unmount` | `--lazy` (lazy unmount via `fusermount -z` / `umount -l`) |
 | `vm delete` | `--yes`, `--delete-files` (also removes the VM directory and its clone and worktree workspaces) |
 
-Harness values for `--harness`: `shell` (default), `opencode`, `claude-code`,
-`codex`, `pi`, `prime-agent`, `aider`, `gemini-cli`.
+Harness values for `--harness`: `none` (default), `opencode`, `claude-code`,
+`codex`, `pi`, `prime-agent`, `aider`, `gemini-cli`. `shell` is not a harness
+value; the legacy spelling `--harness shell` is accepted as an alias for `none`
+and prints a hint. The shell is selected separately with `--shell bash|zsh|fish`;
+when omitted, `--harness` and `--shell` fall back to the global `harness` (default
+`none`) and `shell` (default `bash`).
+
+```bash
+hegn vm create my-app --harness opencode --shell zsh
+hegn vm create scratch --harness none
+```
 
 Notes:
 
+- `vm list` and `vm show` include the VM's `shell`. With `--json`, a VM without
+  a harness has `"harness": "none"` and `"shell"` is `"bash"`, `"zsh"` or
+  `"fish"`; human output prints `harness none` and the configured shell.
+- Changing a VM's `shell`, or picking up a newer cloud-init seed (currently seed
+  version 21), requires `hegn vm apply <vm>` or a restart on an existing VM.
+  Provisioning installs `zsh`/`fish` via apt and updates the login shell; a
+  rebuild is not required for a shell change.
 - `vm list` and `vm show` report `suspended` for a VM stopped by idle-suspend or
   quit-with-snapshot; `vm show` also prints the reason and suspend time.
 - `vm rebuild` stops a running VM first and loses tools installed in the guest.
@@ -266,6 +282,15 @@ Common rules:
   and do not boot a VM.
 - `open` creates a `agent/hegn-session-*` branch only when `auto_branch` is
   enabled in the config. `--no-branch` skips it for one run.
+- Before an interactive `attach`, `open`, `launch` or `vm shell` (SSH or
+  `--serial`), hegn checks the host dotfile for the VM's shell in `shell_dir`
+  (`~/.config/hegn/shell` by default; override `HEGN_SHELL_DIR`). If its content
+  changed since the last decision for that VM, hegn asks `y/N` before connecting;
+  the default is **No**. Declining remembers that content hash until the file
+  changes again. Non-interactive invocations do not prompt: they print a hint and
+  leave the change pending. Serial sessions upload over the SSH control TAP and
+  warn, continuing the serial session, when SSH is unreachable. See
+  [Shell and dotfiles](harnesses.md#shell-and-dotfiles).
 - Sessions over SSH run in parallel. Leave with `exit` or `Ctrl-D`.
 - An SSH transport failure is reported as an error with a hint to use
   `--serial` or `hegn vm apply`.
@@ -288,6 +313,21 @@ Flags:
 | `prune` | `--keep N` (default 50, minimum 1) |
 
 `logs prune` never deletes a log that a running VM is still writing.
+
+## Shell
+
+| Command | What it does |
+| --- | --- |
+| `hegn shell sync VM` | Copy the current shell dotfile to the guest immediately over SSH and record it as applied. |
+
+`VM` can be a VM name, a project name or a project path. The host source is
+`<shell_dir>/<dotfile>` (`~/.config/hegn/shell` by default; override
+`HEGN_SHELL_DIR`) and the target is the selected shell's dotfile in the effective
+SSH user's home: `bashrc` → `~/.bashrc`, `zshrc` → `~/.zshrc`, `config.fish` →
+`~/.config/fish/config.fish`. The VM must be running and reachable over SSH.
+Interactive `attach`, `open`, `launch` and `vm shell` already offer the same
+upload when the dotfile content changed; see
+[Shell and dotfiles](harnesses.md#shell-and-dotfiles).
 
 ## Snapshots
 
@@ -499,6 +539,9 @@ v2 equivalents and exit with `1`. See [Migrating to v2](migration-v2.md).
 stays parseable. With `--json`, hegn never prompts: commands that would ask
 require the explicit flag (`--vm`/`--solo`, `--yes`, `--delete-files` or
 `--keep-files`) and fail with a message naming it.
+
+`hegn vm show --json` and `hegn vm list --json` include `harness` (`"none"` when no
+agent is configured) and `shell` (`"bash"`, `"zsh"` or `"fish"`).
 
 `hegn project clone --json` uses the same keys for every outcome:
 

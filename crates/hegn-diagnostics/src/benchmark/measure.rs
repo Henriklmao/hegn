@@ -36,8 +36,8 @@ struct SessionFile {
     workspace: Option<PathBuf>,
     #[serde(default, alias = "instance", alias = "sandbox")]
     vm: Option<String>,
-    #[serde(default)]
-    harness: Option<String>,
+    #[serde(default, with = "hegn_config::harness_serde")]
+    harness: Option<hegn_config::Harness>,
     #[serde(default)]
     started_at: Option<DateTime<Utc>>,
     #[serde(default)]
@@ -134,7 +134,7 @@ fn measure_project(config: &Config, project: &str, json: bool) -> Result<i32> {
         return emit(report, json);
     }
 
-    let harness = project::read_meta(&path).harness.unwrap_or(config.harness);
+    let harness = project::read_meta(&path).harness.or(config.harness);
     let registry = VmRegistry::new(config.clone());
     let vm = registry.ensure_for_project(&path, harness)?;
     registry.manager(vm.clone())?.start()?;
@@ -162,13 +162,7 @@ fn measure_temporary(config: &Config, json: bool) -> Result<i32> {
         template.as_deref(),
         config.harness,
     )?;
-    let benchmark_vm = hegn_config::vm::VmConfig::from_config(config, &name, None);
-    let meta = project::ProjectMeta {
-        harness: Some(config.harness),
-        packages: packages_for(config, &benchmark_vm),
-        template: template.map(|path| path.display().to_string()),
-        ..project::ProjectMeta::default()
-    };
+    let meta = temporary_project_meta(config, &name, template);
     // `hegn.toml` is optional; never leave the throwaway project behind
     // because its metadata could not be written.
     if let Err(err) = project::write_meta(&path, &meta) {
@@ -258,15 +252,40 @@ fn measure_temporary(config: &Config, json: bool) -> Result<i32> {
     }
 }
 
+/// Build the metadata written for a throwaway benchmark project.
+///
+/// The benchmark VM is created with the configured harness, so its package
+/// list has to use the same resolved harness.
+fn temporary_project_meta(
+    config: &Config,
+    name: &str,
+    template: Option<PathBuf>,
+) -> project::ProjectMeta {
+    let benchmark_vm = hegn_config::vm::VmConfig::from_config(config, name, config.harness);
+    project::ProjectMeta {
+        harness: config.harness,
+        packages: packages_for(config, &benchmark_vm),
+        template: template.map(|path| path.display().to_string()),
+        ..project::ProjectMeta::default()
+    }
+}
+
 fn packages_for(config: &Config, vm: &hegn_config::vm::VmConfig) -> Vec<String> {
     hegn_agent::provision::ProvisionPlan::for_vm(config, vm)
         .map(|plan| plan.packages)
         .unwrap_or_else(|_| {
-            vm.harness
-                .packages()
+            let mut packages: Vec<String> = hegn_agent::provision::base_packages()
                 .iter()
-                .map(|p| p.to_string())
-                .collect()
+                .map(|package| package.to_string())
+                .collect();
+            let shell_packages = vm.shell.package().into_iter();
+            let harness_packages = vm.harness.map(|harness| harness.packages()).unwrap_or(&[]);
+            for package in shell_packages.chain(harness_packages.iter().copied()) {
+                if !packages.iter().any(|existing| existing == package) {
+                    packages.push(package.to_string());
+                }
+            }
+            packages
         })
 }
 
@@ -551,7 +570,7 @@ fn build_session(
             .unwrap_or_else(|| "default".to_string()),
         project: session.project.clone(),
         workspace: session.workspace.clone(),
-        harness: session.harness.clone(),
+        harness: session.harness.map(|harness| harness.label().to_string()),
         vcpus,
         memory_mib,
         guest_memory_bytes: u64::from(memory_mib) * MIB,
@@ -1048,7 +1067,90 @@ mod tests {
         assert_eq!(cost.uptime_secs, Some(0), "future timestamps clamp to zero");
         assert_eq!(cost.guest_memory_bytes, 512 * MIB);
         assert_eq!(cost.vcpus, 4);
+        assert_eq!(cost.harness, None);
         assert!(cost.processes.is_empty());
+    }
+
+    #[test]
+    fn session_file_parses_harness_and_maps_legacy_shell_to_none() {
+        let parse = |harness: Option<&str>| {
+            let mut value = serde_json::json!({
+                "project": "/projects/demo",
+                "vm": "demo",
+                "vm_pid": 0,
+            });
+            if let Some(harness) = harness {
+                value["harness"] = serde_json::Value::from(harness);
+            }
+            serde_json::from_value::<SessionFile>(value)
+                .unwrap()
+                .harness
+        };
+        assert_eq!(parse(Some("shell")), None);
+        assert_eq!(parse(Some("none")), None);
+        assert_eq!(parse(Some("")), None);
+        assert_eq!(parse(None), None);
+        assert_eq!(parse(Some("codex")), Some(hegn_config::Harness::Codex));
+    }
+
+    #[test]
+    fn packages_for_falls_back_to_base_shell_and_harness_packages() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            templates_dir: dir.path().join("templates"),
+            profiles_dir: dir.path().join("profiles"),
+            ..Config::default()
+        };
+        let mut vm = hegn_config::vm::VmConfig::from_config(&config, "bench", None);
+        vm.shell = hegn_config::Shell::Fish;
+        vm.harness = Some(hegn_config::Harness::Codex);
+        vm.extra_packages = vec!["bad package name".into()];
+        let packages = packages_for(&config, &vm);
+        assert!(packages.contains(&"git".to_string()), "{packages:?}");
+        assert!(packages.contains(&"fish".to_string()), "{packages:?}");
+        assert!(packages.contains(&"nodejs".to_string()), "{packages:?}");
+    }
+
+    #[test]
+    fn temporary_project_meta_packages_include_configured_harness() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            templates_dir: dir.path().join("templates"),
+            profiles_dir: dir.path().join("profiles"),
+            harness: Some(hegn_config::Harness::Codex),
+            ..Config::default()
+        };
+
+        let meta = temporary_project_meta(&config, "bench", None);
+        assert_eq!(meta.harness, Some(hegn_config::Harness::Codex));
+        assert!(
+            meta.packages.contains(&"git".to_string()),
+            "{:?}",
+            meta.packages
+        );
+        assert!(
+            meta.packages.contains(&"nodejs".to_string()),
+            "configured harness packages missing: {:?}",
+            meta.packages
+        );
+
+        // With no configured harness the metadata has no harness packages.
+        let config = Config {
+            harness: None,
+            ..config
+        };
+        let meta = temporary_project_meta(&config, "bench", None);
+        assert_eq!(meta.harness, None);
+        assert!(
+            meta.packages.contains(&"git".to_string()),
+            "{:?}",
+            meta.packages
+        );
+        assert!(
+            !meta.packages.contains(&"nodejs".to_string()),
+            "unexpected harness packages: {:?}",
+            meta.packages
+        );
     }
 
     #[test]

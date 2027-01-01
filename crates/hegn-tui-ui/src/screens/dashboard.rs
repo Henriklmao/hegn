@@ -396,7 +396,8 @@ mod tests {
     fn vm_summary(app: &App) -> hegn_vm::registry::VmSummary {
         hegn_vm::registry::VmSummary {
             name: "rust".into(),
-            harness: hegn_config::Harness::Opencode,
+            harness: Some(hegn_config::Harness::Opencode),
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 1,
             project: app.config.projects_root.join("demo"),

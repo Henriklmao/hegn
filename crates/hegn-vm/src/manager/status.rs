@@ -188,7 +188,6 @@ mod tests {
     use super::*;
     use crate::manager::SessionRecord;
     use crate::manager::test_support::{config_with_assets, manager, manager_for};
-    use hegn_config::Harness;
     use hegn_config::vm::VmConfig;
 
     fn write_session(manager: &VmManager, vm_pid: u32) {
@@ -198,7 +197,7 @@ mod tests {
             project: manager.paths().run_dir,
             workspace: std::path::PathBuf::new(),
             vm: manager.vm().name.clone(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid,
             vm_binary: None,
@@ -210,6 +209,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
     }

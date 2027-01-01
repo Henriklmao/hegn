@@ -18,7 +18,7 @@ pub(super) enum ScanMessage {
     Started {
         console: Box<dyn TerminalConsole>,
         branch: Option<Result<String, String>>,
-        harness: Harness,
+        harness: Option<Harness>,
         /// True when this action booted the VM instead of only attaching.
         started: bool,
     },
@@ -107,6 +107,11 @@ pub(super) enum ScanMessage {
         vm: String,
         line: String,
     },
+    /// A shell dotfile upload for `vm` finished (or failed to start).
+    ShellDotfileFinished {
+        vm: String,
+        result: Result<String, String>,
+    },
     /// The SSHFS mount is ready; the event loop opens the configured file manager.
     FileManagerReady {
         vm: String,
@@ -158,7 +163,7 @@ mod tests {
 
     #[test]
     fn every_scan_message_variant_can_be_constructed() {
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let messages = vec![
             ScanMessage::Projects(vec![project::Project {
                 name: "demo".into(),
@@ -171,7 +176,7 @@ mod tests {
                     project: PathBuf::from("/projects/demo"),
                 }),
                 branch: Some(Ok("hegn/session-1".into())),
-                harness: Harness::Opencode,
+                harness: Some(Harness::Opencode),
                 started: true,
             },
             ScanMessage::StartFailed("missing kernel".into()),
@@ -255,6 +260,10 @@ mod tests {
                 vm: "rust".into(),
                 line: "hegn-update: checking packages".into(),
             },
+            ScanMessage::ShellDotfileFinished {
+                vm: "rust".into(),
+                result: Ok("/root/.bashrc (bash)".into()),
+            },
             ScanMessage::FileManagerReady {
                 vm: "rust".into(),
                 mountpoint: PathBuf::from("/run/user/1000/hegn/mnt/rust"),
@@ -265,7 +274,7 @@ mod tests {
                 error: "sshfs failed to mount".into(),
             },
         ];
-        assert_eq!(messages.len(), 28);
+        assert_eq!(messages.len(), 29);
 
         if let ScanMessage::Started {
             console,
@@ -277,7 +286,7 @@ mod tests {
             assert_eq!(console.vm_name(), "fake");
             assert_eq!(console.label(), "fake · serial");
             assert!(matches!(branch, Some(Ok(name)) if name == "hegn/session-1"));
-            assert_eq!(*harness, Harness::Opencode);
+            assert_eq!(*harness, Some(Harness::Opencode));
             assert!(*started);
         } else {
             panic!("unexpected second message");
@@ -310,8 +319,9 @@ mod tests {
             matches!(&messages[23], ScanMessage::UpdateCheckFinished { .. }),
             matches!(&messages[24], ScanMessage::UpdateApplyFinished { .. }),
             matches!(&messages[25], ScanMessage::UpdateProgress { .. }),
-            matches!(&messages[26], ScanMessage::FileManagerReady { .. }),
-            matches!(&messages[27], ScanMessage::FileManagerFailed { .. }),
+            matches!(&messages[26], ScanMessage::ShellDotfileFinished { .. }),
+            matches!(&messages[27], ScanMessage::FileManagerReady { .. }),
+            matches!(&messages[28], ScanMessage::FileManagerFailed { .. }),
         ];
         assert!(variants.iter().all(|matched| *matched));
     }

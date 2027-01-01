@@ -29,6 +29,7 @@ Start with **Doctor**: press `!` in the TUI (then `s` → `y` to auto-fix) or ru
 | `ssh` / `ssh-keygen` missing | Install the OpenSSH client |
 | Stale `session.json` metadata | Re-run start/stop/restore; hegn archives stale files to `run/stale-<ts>/` automatically |
 | Root-owned `profile/bundle/files` | Next start replaces empty dirs automatically; non-empty prints the exact `sudo rm -rf` path |
+| `preset install finished but '...' is not on PATH` / apt failure | Check `network = "guarded"` and DNS; inspect `hegn logs show <name>` |
 
 ---
 
@@ -97,6 +98,69 @@ hegn vm apply <vm>   # or press A in the TUI (restarts VM and stops running agen
 Inside the guest, mounts live in a marked `/etc/fstab` block managed by `hegn-mounts.service`.
 Failed mounts log `hegn:` errors to the serial boot log and lower `mounts=<ok>/<total>` in
 `hegn-health`.
+
+---
+
+## Shell dotfile prompt or changed dotfile not installed
+
+Before an interactive attach (`hegn attach`, `hegn open`, `hegn launch`,
+`hegn vm shell`; SSH or `--serial`; CLI or TUI), hegn checks the host dotfile for
+the VM's current shell in `~/.config/hegn/shell/` (`bashrc`, `zshrc` or
+`config.fish`; override with `shell_dir` or `HEGN_SHELL_DIR`). If it exists and
+its content hash or target differs from the last decision, hegn prompts. The CLI
+prompt is `y/N` with default **No**; the TUI shows a shell-dotfile modal with
+**Apply** / **Skip**.
+
+- **Skip is remembered.** A skipped file is not asked again until its content
+  changes (new hash). State is stored per VM in
+  `~/.local/share/hegn/vms/<vm>/shell-dotfiles.json` (`0600`). Delete that file
+  (or run `hegn vm rebuild` / `hegn vm delete`) to prompt again.
+- **Apply manually:** `hegn shell sync <vm>` copies the current shell's dotfile
+  immediately and requires SSH. It is also the non-interactive way to apply a
+  pending file.
+- **Non-interactive attach:** hegn prints a hint and leaves the file pending
+  rather than blocking.
+- **Serial attach:** the upload runs over the control-TAP SSH channel. If SSH is
+  unreachable, hegn warns and continues the serial session; the file remains
+  pending. Retry when SSH works or run `hegn shell sync <vm>`.
+- **Upload failed:** the error is shown as a toast/dialog or CLI error and is not
+  recorded as `applied`; the next attach asks again. Check SSH connectivity and
+  `hegn doctor`.
+- **Changing `shell` in `vm.toml`:** the new shell has a different dotfile
+  (`bashrc` -> `~/.bashrc`, `zshrc` -> `~/.zshrc`, `config.fish` ->
+  `~/.config/fish/config.fish` in the effective SSH user's home). The next attach
+  asks for the new file; decisions are kept per shell.
+- **Source rejected:** the host file must be a regular file of at most 1 MiB; a
+  symlink to a regular file is allowed, directories/FIFOs/devices are rejected.
+  Put the file in `shell_dir` with the fixed name for the selected shell.
+
+---
+
+## Shell changed or zsh/fish missing
+
+`harness` is optional (`none` or an agent) and the login shell is selected
+separately with `shell = "bash" | "zsh" | "fish"` in `config.toml` and
+`vm.toml`.
+
+- **Existing VMs:** run `hegn vm apply <vm>` (or restart the VM) to regenerate
+  the cloud-init seed (v21) and re-run provisioning. This installs `zsh`/`fish`
+  when selected, sets the login shell for `root`, the effective SSH user and the
+  serial autologin user, and writes the fish snippets and PATH file. `hegn vm
+  apply` restarts the VM and stops running agents. `hegn open` waits for
+  provisioning before opening SSH.
+- **Shell package install fails:** `zsh`/`fish` are installed by apt on first
+  boot, so the VM needs `network = "guarded"` with working DNS during
+  provisioning. Check the serial log with `hegn logs list --vm <vm>` and
+  `hegn logs show <name>`.
+- **Legacy `harness = "shell"`:** in `config.toml`, `vm.toml`, `hegn.toml`/project
+  metadata and old session records it now reads as no harness (`none`). The CLI
+  accepts `--harness shell` as a deprecated alias for `--harness none` and prints
+  a hint; use `--shell bash|zsh|fish` to choose the login shell.
+- **`hegn vm shell <vm>`:** runs the configured harness, or a maintenance login
+  shell when the VM has no harness (or the `shell` launch selector is used).
+- **Serial login still bash:** the provisioner sets the login shell after
+  installing the package. Run `hegn vm apply <vm>` or restart the VM and wait for
+  provisioning to finish.
 
 ---
 

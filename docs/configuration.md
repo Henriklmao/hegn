@@ -6,7 +6,7 @@ silently.
 | File | Scope | How to edit |
 | --- | --- | --- |
 | `~/.config/hegn/config.toml` | Global defaults & launch settings | TUI `,` or `hegn config init` |
-| `<vms_dir>/<vm>/vm.toml` | One VM's harness, resources, network slot & policy | TUI `e` (VM pane/screen) or `hegn vm config <vm> --edit` |
+| `<vms_dir>/<vm>/vm.toml` | One VM's harness, shell, resources, network slot & policy | TUI `e` (VM pane/screen) or `hegn vm config <vm> --edit` |
 | `~/.config/hegn/profiles/<harness>.toml` | API keys, files & skills per harness | TUI `,` → **Profiles** or `hegn profile path <h> --edit` |
 | `~/.config/hegn/profiles/configs/<slug>.toml` | Extra or overridden toolchain configs | Hand-edited TOML (`hegn vm profiles`) |
 | `hegn.toml` in a project | Presentation preferences (`launch`, `integration`, `auto_start`) | TUI `P` or hand-edited |
@@ -45,7 +45,9 @@ On the **Profiles** page, pressing `Enter` on a `(missing)` harness creates a `0
 opens it in `$EDITOR`. The **Updates** page (`4`) edits the global `[updates]` policy; the VM
 editor shows the same update fields as optional overrides with an explicit **inherit** value.
 The **General** page's **Integration** group edits `file_manager`, `file_manager_mode` and
-`launch.herdr_agent_bridge` (global config only).
+`launch.herdr_agent_bridge` (global config only). The **General** page also edits the optional
+`harness`, the default `shell` and `shell_dir`; the VM editor edits the VM's `harness` and
+`shell`.
 
 ---
 
@@ -60,6 +62,7 @@ snapshots_dir   = "~/.local/share/hegn/snapshots"
 vms_dir         = "~/.local/share/hegn/vms"
 templates_dir   = "~/.config/hegn/templates"
 profiles_dir    = "~/.config/hegn/profiles"
+shell_dir       = "~/.config/hegn/shell"    # host dotfiles: bashrc, zshrc, config.fish
 
 cloud_hypervisor_bin = "cloud-hypervisor"   # or cloud-hypervisor-static
 virtiofsd_bin        = "virtiofsd"          # falls back to distro libexec paths
@@ -83,7 +86,8 @@ virtiofs_sandbox          = "namespace"     # "namespace" (recommended) | "chroo
 backend                   = "auto"          # "auto" | "cloud-hypervisor"
 cloud_init                = true            # NoCloud seed for cloud images
 guest_credential_hardening = false          # true: non-root console & ssh_user default = "hegn"
-harness                   = "shell"         # default for new VMs
+harness                   = "none"          # optional default for new VMs ("none" or an agent)
+shell                     = "bash"          # default login shell: "bash" | "zsh" | "fish"
 file_manager              = "auto"          # "auto" = xdg-open; or program + args (e.g. "yazi")
 file_manager_mode         = "auto"          # "auto" | "gui" | "tui"
 network                   = "guarded"       # "guarded" (web+DNS) | "off" (SSH control TAP only)
@@ -126,6 +130,19 @@ allow_major          = false                # true: allow major guest upgrades
 ```
 
 - `vms_dir` must be an absolute path without commas.
+- `harness` is optional: `"none"` or an omitted key means new VMs get no coding agent. The seven
+  agent presets (`opencode`, `claude-code`, `codex`, `pi`, `prime-agent`, `aider`,
+  `gemini-cli`) are described in [Harnesses](harnesses.md#harness-presets). `shell` is no longer a
+  harness value; legacy `harness = "shell"` still reads as `none` — rewrite it to `"none"`.
+- `shell` (default `"bash"`; values `"bash"`, `"zsh"`, `"fish"`) is the login shell seeded into new
+  VMs. Provisioning installs `zsh`/`fish` via apt and sets the login shell for the effective SSH
+  user, `root` and the serial-autologin user. Existing VMs pick up a shell change after
+  `hegn vm apply <vm>` or a restart.
+- `shell_dir` (default `~/.config/hegn/shell`, must be absolute) holds host shell dotfiles:
+  `bashrc` → `~/.bashrc`, `zshrc` → `~/.zshrc`, `config.fish` →
+  `~/.config/fish/config.fish`. Only the file for the VM's selected shell is copied into the
+  effective SSH user's home. Override with `HEGN_SHELL_DIR`; see
+  [Shell and dotfiles](harnesses.md#shell-and-dotfiles).
 - `suspend_on_idle` is opt-in (`false` by default). When enabled, a detached worker (`run/idle.pid`)
   suspends the VM with a restore checkpoint after `idle_timeout_secs` (default `900`, minimum `300`)
   with no established SSH connection to the guest and VMM host CPU at or below `idle_cpu_percent`
@@ -199,7 +216,8 @@ from `config.toml` at creation time and take effect per VM.
 ```toml
 version                = 2
 name                   = "dev"
-harness                = "opencode"
+harness                = "opencode"             # optional; "none" for no agent
+shell                  = "bash"                 # "bash" | "zsh" | "fish"
 vcpus                  = 8
 memory_mib             = 16384
 extra_packages         = ["rustup"]
@@ -224,7 +242,12 @@ created_at             = "2026-11-24T10:00:00Z"
 ```
 
 - **Apply changes:** Editing `vm.toml` applies on the next start; press `A` (or `hegn vm apply
-  <vm>`) to restart a running VM and re-run cloud-init/SSH setup.
+  <vm>`) to restart a running VM and re-run cloud-init/SSH setup. A changed `shell` or a new
+  cloud-init seed also requires this apply/restart on an existing VM.
+- **Harness and shell:** `harness` is optional; `"none"` or an omitted key means no coding agent,
+  and legacy `harness = "shell"` is read as `"none"`. `shell` (`"bash"`, `"zsh"`, `"fish"`) is
+  stored explicitly in `vm.toml` when the VM is created from the global default. Older `vm.toml`
+  files without `shell` load as `"bash"`.
 - **No project list here:** `vm.toml` never lists projects; membership is derived from
   `projects.toml`.
 - **`ssh_user`:** Defaults to `root`, or `hegn` when `guest_credential_hardening = true`.
@@ -241,8 +264,8 @@ created_at             = "2026-11-24T10:00:00Z"
 
 ### Toolchain configs (`profiles`)
 
-Additive to the VM's harness preset. Dependencies are resolved automatically (e.g. `svelte` pulls in
-`node`).
+Additive to the VM's optional harness profile (toolchain configs also work on a VM with no harness).
+Dependencies are resolved automatically (e.g. `svelte` pulls in `node`).
 
 | Slug | Label | Installs |
 | --- | --- | --- |
@@ -257,8 +280,9 @@ Additive to the VM's harness preset. Dependencies are resolved automatically (e.
 
 Extend any built-in or define custom slugs in `~/.config/hegn/profiles/configs/<slug>.toml` (e.g.
 `zig.toml`). List all configs and check for invalid files with `hegn vm profiles [--json]`.
-Changing `harness`, `profiles`, or `extra_packages` requires `hegn vm rebuild <vm>` (or manual
-guest install) to update an existing rootfs.
+Changing `shell` needs `hegn vm apply <vm>` or a restart, not a rebuild. Changing `harness`,
+`profiles`, or `extra_packages` requires `hegn vm rebuild <vm>` (or manual guest install) to
+update an existing rootfs.
 
 ---
 
@@ -302,6 +326,7 @@ Place `~/.config/hegn/templates/AGENTS.md` to seed every newly created project (
 | `HEGN_SNAPSHOTS_DIR` | `snapshots_dir` |
 | `HEGN_TEMPLATES_DIR` | `templates_dir` |
 | `HEGN_PROFILES_DIR` | `profiles_dir` |
+| `HEGN_SHELL_DIR` | `shell_dir` |
 | `HEGN_VMS_DIR` | `vms_dir` (`HEGN_INSTANCES_DIR` deprecated fallback) |
 | `HEGN_CLOUD_HYPERVISOR_BIN` | `cloud_hypervisor_bin` |
 | `HEGN_VIRTIOFSD_BIN` | `virtiofsd_bin` |

@@ -34,6 +34,9 @@ impl Config {
         if let Some(value) = path_var("HEGN_PROFILES_DIR") {
             self.profiles_dir = value;
         }
+        if let Some(value) = path_var("HEGN_SHELL_DIR") {
+            self.shell_dir = value;
+        }
         if let Some(value) = path_var("HEGN_CLOUD_HYPERVISOR_BIN") {
             self.cloud_hypervisor_bin = value;
         }
@@ -99,6 +102,7 @@ pub(super) const HEGN_ENV_VARS: &[&str] = &[
     "HEGN_INSTANCES_DIR",
     "HEGN_TEMPLATES_DIR",
     "HEGN_PROFILES_DIR",
+    "HEGN_SHELL_DIR",
     "HEGN_CLOUD_HYPERVISOR_BIN",
     "HEGN_VIRTIOFSD_BIN",
     "HEGN_KERNEL_IMAGE",
@@ -184,6 +188,7 @@ mod tests {
                 ("HEGN_VMS_DIR", "/tmp/hegn-env/vms"),
                 ("HEGN_TEMPLATES_DIR", "/tmp/hegn-env/templates"),
                 ("HEGN_PROFILES_DIR", "/tmp/hegn-env/profiles"),
+                ("HEGN_SHELL_DIR", "/tmp/hegn-env/shell"),
                 (
                     "HEGN_CLOUD_HYPERVISOR_BIN",
                     "/tmp/hegn-env/bin/cloud-hypervisor",
@@ -220,6 +225,7 @@ mod tests {
             PathBuf::from("/tmp/hegn-env/templates")
         );
         assert_eq!(config.profiles_dir, PathBuf::from("/tmp/hegn-env/profiles"));
+        assert_eq!(config.shell_dir, PathBuf::from("/tmp/hegn-env/shell"));
         assert_eq!(
             config.cloud_hypervisor_bin,
             PathBuf::from("/tmp/hegn-env/bin/cloud-hypervisor")

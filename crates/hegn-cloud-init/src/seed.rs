@@ -16,9 +16,9 @@ use fatfs::{FileSystem, FormatVolumeOptions, FsOptions};
 use hegn_agent::profile::ProfileShare;
 use hegn_agent::provision::ProvisionPlan;
 use hegn_agent::update::UpdatePlan;
-use hegn_config::LocalEndpoint;
 use hegn_config::validate::{safe_mount, safe_token};
 use hegn_config::vm::SshUser;
+use hegn_config::{Harness, LocalEndpoint};
 use hegn_network::NetworkLease;
 
 use super::network::{endpoint_env, network_config};
@@ -44,8 +44,10 @@ const SEED_BYTES: u64 = 4 * 1024 * 1024;
 /// plugin template and Claude hooks installer so resumed snapshots pick them
 /// up on the next cold boot. Version 20 also carries the `@opencode/cli`
 /// harness migration so snapshots from older seeds cold boot with the new
-/// provisioning script.
-pub const SEED_VERSION: u32 = 20;
+/// provisioning script. Version 21 splits the login shell from the optional
+/// harness, adds the shell login setup to the provisioner and renders the fish
+/// snippets under `/etc/fish/conf.d/`.
+pub const SEED_VERSION: u32 = 21;
 
 /// Guest identity rendered into the cloud-init seed.
 ///
@@ -187,7 +189,7 @@ pub fn write_seed(
         provision,
         update,
         profile,
-        endpoint_env.as_deref(),
+        endpoint_env.as_ref(),
         credential_hardening,
         instance_id,
         identity,
@@ -333,7 +335,14 @@ pub fn instance_id_with_generation(
         hasher.update(mount.guest_path.as_bytes());
         hasher.update([mount.read_only as u8]);
     }
-    hasher.update(provision.harness.label().as_bytes());
+    hasher.update(
+        provision
+            .harness
+            .map(Harness::label)
+            .unwrap_or("none")
+            .as_bytes(),
+    );
+    hasher.update(provision.shell.slug().as_bytes());
     hasher.update(provision.script().as_bytes());
     hasher.update(update.plan_id().as_bytes());
     hasher.update(update.script().as_bytes());
@@ -347,7 +356,9 @@ pub fn instance_id_with_generation(
         hasher.update(lease.control.control_network_config().as_bytes());
         if let Some(data) = &lease.data {
             hasher.update(data.guest_network_config().as_bytes());
-            hasher.update(endpoint_env(data, endpoints).as_bytes());
+            let env = endpoint_env(data, endpoints);
+            hasher.update(env.posix.as_bytes());
+            hasher.update(env.fish.as_bytes());
         }
     }
     let digest = hex::encode(hasher.finalize());
@@ -362,7 +373,7 @@ pub fn disk_arg(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hegn_config::Harness;
+    use hegn_config::Shell;
     use hegn_network::{
         Lease, NetworkLease, control_guest_ip, control_host_ip, control_mac, control_tap_name,
         guest_ip, host_ip, mac, tap_name,
@@ -412,7 +423,7 @@ mod tests {
         ]
     }
 
-    fn update_plan(harness: Harness) -> UpdatePlan {
+    fn update_plan(harness: Option<Harness>) -> UpdatePlan {
         let dir = tempfile::tempdir().unwrap();
         let temp_config = hegn_config::Config {
             profiles_dir: dir.path().join("profiles"),
@@ -470,14 +481,14 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         write_seed(
             &path,
             &mounts(),
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             Some(&lease()),
             &[],
@@ -547,7 +558,7 @@ mod tests {
 
     #[test]
     fn instance_id_tracks_the_control_slot_and_the_data_nic() {
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         let mounts = mounts();
         let first = network_lease(0, false);
         let same = network_lease(0, false);
@@ -558,7 +569,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             Some(&first),
             &[],
@@ -571,7 +582,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 Some(&same),
                 &[],
@@ -585,7 +596,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 Some(&other_slot),
                 &[],
@@ -600,7 +611,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 Some(&guarded),
                 &[],
@@ -615,14 +626,14 @@ mod tests {
     fn login_shell_enters_the_primary_project_only_from_home() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         write_seed(
             &path,
             &mounts(),
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             None,
             &[],
@@ -656,14 +667,14 @@ mod tests {
     fn health_counts_every_expected_mount() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         write_seed(
             &path,
             &mounts(),
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             None,
             &[],
@@ -695,7 +706,7 @@ mod tests {
     fn endpoints_are_exported_for_the_guest() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         let endpoints = vec![
             LocalEndpoint {
                 name: "ollama".into(),
@@ -712,7 +723,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             Some(&lease()),
             &endpoints,
@@ -737,13 +748,29 @@ mod tests {
             user_data.contains("export HEGN_ENDPOINT_LLM_LOCAL=\"http://10.213.0.1:1234\""),
             "{user_data}"
         );
+        assert!(
+            user_data.contains("/etc/fish/conf.d/hegn-endpoints.fish"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("set -gx HEGN_ENDPOINT_OLLAMA 'http://10.213.0.1:11434'"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("set -gx OLLAMA_HOST 'http://10.213.0.1:11434'"),
+            "{user_data}"
+        );
+        assert!(
+            user_data.contains("set -gx HEGN_ENDPOINT_LLM_LOCAL 'http://10.213.0.1:1234'"),
+            "{user_data}"
+        );
     }
 
     #[test]
     fn profile_share_mounts_and_applies_on_every_boot() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let profile = ProfileShare {
             bundle_dir: PathBuf::from("/tmp/profile-bundle"),
             manifest_id: "a".repeat(64),
@@ -754,7 +781,7 @@ mod tests {
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             Some(&profile),
             None,
             &[],
@@ -783,14 +810,14 @@ mod tests {
 
     #[test]
     fn instance_id_changes_with_membership_preset_and_network() {
-        let shell = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
-        let opencode = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let shell = ProvisionPlan::new(None, &[]).unwrap();
+        let opencode = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let one = mounts();
         let a = instance_id(
             &one,
             "/projects/parser",
             &shell,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             None,
             &[],
@@ -803,7 +830,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &shell,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 None,
                 &[],
@@ -817,7 +844,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &opencode,
-                &update_plan(Harness::Opencode),
+                &update_plan(Some(Harness::Opencode)),
                 None,
                 None,
                 &[],
@@ -831,7 +858,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &shell,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 Some(&lease()),
                 &[],
@@ -845,7 +872,7 @@ mod tests {
                 &one,
                 "/projects/parser",
                 &shell,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 None,
                 &[],
@@ -862,7 +889,7 @@ mod tests {
                 &two,
                 "/projects/parser",
                 &shell,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 None,
                 &[],
@@ -875,17 +902,49 @@ mod tests {
     }
 
     #[test]
+    fn instance_id_changes_with_the_shell() {
+        let bash = ProvisionPlan::new(None, &[]).unwrap();
+        let mut fish_plan = ProvisionPlan::new(None, &[]).unwrap();
+        assert_eq!(bash.shell, Shell::Bash);
+        fish_plan.shell = Shell::Fish;
+        let mounts = mounts();
+        let base = instance_id(
+            &mounts,
+            "/projects/parser",
+            &bash,
+            &update_plan(None),
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        );
+        let fish = instance_id(
+            &mounts,
+            "/projects/parser",
+            &fish_plan,
+            &update_plan(None),
+            None,
+            None,
+            &[],
+            false,
+            &identity(),
+        );
+        assert_ne!(base, fish, "the selected shell must re-run cloud-init");
+    }
+
+    #[test]
     fn off_network_writes_a_control_only_network_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         write_seed(
             &path,
             &mounts(),
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             Some(&network_lease(0, false)),
             &[],
@@ -909,7 +968,7 @@ mod tests {
         std::fs::write(&target, b"do not touch").unwrap();
         let link = dir.path().join("cloud-init.img");
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
 
         assert!(
             write_seed(
@@ -918,7 +977,7 @@ mod tests {
                 "/projects/parser",
                 "hegn-demo",
                 &plan,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 None,
                 &[],
@@ -934,7 +993,7 @@ mod tests {
     fn rejects_values_that_could_break_the_cloud_init_shell() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         for bad in ["bad tag", "workspace;reboot"] {
             let mounts = vec![MountSpec {
                 tag: bad.into(),
@@ -948,7 +1007,7 @@ mod tests {
                     "/projects/demo",
                     "hegn-demo",
                     &plan,
-                    &update_plan(Harness::Shell),
+                    &update_plan(None),
                     None,
                     None,
                     &[],
@@ -972,7 +1031,7 @@ mod tests {
                     bad,
                     "hegn-demo",
                     &plan,
-                    &update_plan(Harness::Shell),
+                    &update_plan(None),
                     None,
                     None,
                     &[],
@@ -989,7 +1048,7 @@ mod tests {
     fn rejects_an_empty_or_unmounted_primary() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         assert!(
             write_seed(
                 &path,
@@ -997,7 +1056,7 @@ mod tests {
                 "/projects/demo",
                 "hegn-demo",
                 &plan,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 None,
                 &[],
@@ -1013,7 +1072,7 @@ mod tests {
                 "/projects/elsewhere",
                 "hegn-demo",
                 &plan,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 None,
                 &[],
@@ -1030,14 +1089,14 @@ mod tests {
         let path = dir.path().join("cloud-init.img");
         std::fs::write(&path, vec![0u8; 1024]).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         write_seed(
             &path,
             &mounts(),
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             None,
             &[],
@@ -1057,7 +1116,7 @@ mod tests {
     fn write_seed_rejects_unsafe_instance_ids_before_creating_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         for bad in [
             "hegn demo",
             "hegn;reboot",
@@ -1072,7 +1131,7 @@ mod tests {
                     "/projects/parser",
                     bad,
                     &plan,
-                    &update_plan(Harness::Shell),
+                    &update_plan(None),
                     None,
                     None,
                     &[],
@@ -1088,13 +1147,13 @@ mod tests {
 
     #[test]
     fn instance_id_tracks_the_seed_generation() {
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mounts = mounts();
         let base = instance_id_with_generation(
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             None,
             None,
             &[],
@@ -1106,7 +1165,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             None,
             None,
             &[],
@@ -1118,7 +1177,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             None,
             None,
             &[],
@@ -1134,7 +1193,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
-                &update_plan(Harness::Opencode),
+                &update_plan(Some(Harness::Opencode)),
                 None,
                 None,
                 &[],
@@ -1147,10 +1206,10 @@ mod tests {
 
     #[test]
     fn instance_id_tracks_the_update_plan() {
-        let provision = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let provision = ProvisionPlan::new(None, &[]).unwrap();
         let mounts = mounts();
-        let shell = update_plan(Harness::Shell);
-        let codex = update_plan(Harness::Codex);
+        let shell = update_plan(None);
+        let codex = update_plan(Some(Harness::Codex));
         let base = instance_id(
             &mounts,
             "/projects/parser",
@@ -1211,7 +1270,7 @@ mod tests {
             &temp_config,
             &hegn_config::vm::VmConfig {
                 name: "demo".into(),
-                harness: Harness::Shell,
+                harness: None,
                 profiles: vec!["custom".into()],
                 ..Default::default()
             },
@@ -1237,13 +1296,13 @@ mod tests {
 
     #[test]
     fn instance_id_is_stable_and_tracks_profile_and_endpoints() {
-        let plan = ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         let mounts = mounts();
         let plain = instance_id(
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             None,
             None,
             &[],
@@ -1256,7 +1315,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
-                &update_plan(Harness::Opencode),
+                &update_plan(Some(Harness::Opencode)),
                 None,
                 None,
                 &[],
@@ -1277,7 +1336,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             Some(&profile),
             None,
             &[],
@@ -1291,7 +1350,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             None,
             Some(&lease),
             &[],
@@ -1306,7 +1365,7 @@ mod tests {
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Opencode),
+            &update_plan(Some(Harness::Opencode)),
             None,
             Some(&lease),
             &[endpoint],
@@ -1318,13 +1377,13 @@ mod tests {
 
     #[test]
     fn instance_id_tracks_the_ssh_identity_and_guest_identity() {
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         let mounts = mounts();
         let base = instance_id(
             &mounts,
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             None,
             &[],
@@ -1337,7 +1396,7 @@ mod tests {
                 &mounts,
                 "/projects/parser",
                 &plan,
-                &update_plan(Harness::Shell),
+                &update_plan(None),
                 None,
                 None,
                 &[],
@@ -1371,7 +1430,7 @@ mod tests {
                     &mounts,
                     "/projects/parser",
                     &plan,
-                    &update_plan(Harness::Shell),
+                    &update_plan(None),
                     None,
                     None,
                     &[],
@@ -1408,7 +1467,7 @@ mod tests {
     fn write_seed_refuses_an_unsafe_public_key_before_creating_the_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         for key in [
             "",
             "ssh-ed25519 AAAA\nssh-ed25519 BBBB",
@@ -1425,7 +1484,7 @@ mod tests {
                     "/projects/parser",
                     "hegn-demo",
                     &plan,
-                    &update_plan(Harness::Shell),
+                    &update_plan(None),
                     None,
                     None,
                     &[],
@@ -1440,14 +1499,14 @@ mod tests {
     }
 
     #[test]
-    fn seed_version_is_twenty_and_binds_the_instance_id() {
-        assert_eq!(SEED_VERSION, 20);
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+    fn seed_version_is_twenty_one_and_binds_the_instance_id() {
+        assert_eq!(SEED_VERSION, 21);
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         let id = instance_id(
             &mounts(),
             "/projects/parser",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             None,
             &[],
@@ -1464,14 +1523,14 @@ mod tests {
     fn the_written_seed_owns_the_fstab_block_and_has_no_workspace_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cloud-init.img");
-        let plan = ProvisionPlan::new(Harness::Shell, &[]).unwrap();
+        let plan = ProvisionPlan::new(None, &[]).unwrap();
         write_seed(
             &path,
             &mounts(),
             "/projects/parser",
             "hegn-demo",
             &plan,
-            &update_plan(Harness::Shell),
+            &update_plan(None),
             None,
             None,
             &[],

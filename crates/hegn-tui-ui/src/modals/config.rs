@@ -740,7 +740,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("▸ Harness") && !line.contains("shell")),
+                .any(|line| line.contains("▸ Harness") && !line.contains("none")),
             "the value moves below the label:\n{text}"
         );
         assert!(
@@ -762,7 +762,9 @@ mod tests {
         assert!(text.contains("global settings"), "{text}");
         assert!(text.contains("Runtime"), "{text}");
         assert!(text.contains("Harness"), "{text}");
-        assert!(text.contains("shell"), "{text}");
+        assert!(text.contains("Shell"), "{text}");
+        assert!(text.contains("none"), "{text}");
+        assert!(text.contains("Bash"), "{text}");
         assert!(!text.contains("OpenCode")); // only the current value is shown
         assert!(text.contains('‹'), "{text}");
         assert!(text.contains("Ctrl-S"), "{text}");
@@ -786,6 +788,26 @@ mod tests {
         let distinct = ys.len();
         ys.dedup();
         assert_eq!(ys.len(), distinct, "every settings row gets its own line");
+    }
+
+    #[test]
+    fn config_modal_scrolls_to_shell_dir() {
+        let (_dir, mut app) = app();
+        let path = app.config.state_dir.join("config.toml");
+        let mut form = hegn_tui_app::form::ConfigForm::global(app.config.clone(), path);
+        let row = hegn_tui_app::form::row_of(
+            hegn_tui_app::form::ConfigKind::Global,
+            ConfigField::ShellDir,
+        )
+        .unwrap();
+        assert!(form.select_row(row));
+        app.modal = Some(Modal::Config(form));
+        let (text, _) = render(&app);
+        assert!(text.contains("Shell dir"), "{text}");
+        assert!(
+            text.contains(&app.config.shell_dir.display().to_string()),
+            "{text}"
+        );
     }
 
     #[test]

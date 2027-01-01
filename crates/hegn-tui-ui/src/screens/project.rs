@@ -89,7 +89,13 @@ pub(crate) fn render_project_panel(frame: &mut Frame, app: &App, area: Rect) {
     let vm = app.project_vm_name(&project.path).unwrap_or("unassigned");
     let harness = app
         .project_vm(&project.path)
-        .map(|summary| summary.harness.label().to_string())
+        .map(|summary| {
+            summary
+                .harness
+                .map(hegn_config::Harness::label)
+                .unwrap_or("none")
+                .to_string()
+        })
         .unwrap_or_else(|| "—".to_string());
     let configs = app
         .project_vm(&project.path)

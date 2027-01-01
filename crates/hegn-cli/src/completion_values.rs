@@ -101,11 +101,15 @@ fn snapshot_names(config: &Config) -> Vec<String> {
         .collect()
 }
 
-/// Built-in harnesses plus any valid per-harness profile file the user added.
+/// `none`, the seven built-in harnesses, plus any valid per-harness profile
+/// file the user added. The legacy `shell` alias is not advertised.
 fn harness_names(config: &Config) -> Vec<String> {
-    let mut names: BTreeSet<String> = Harness::ALL
-        .iter()
-        .map(|harness| harness.slug().to_string())
+    let mut names: BTreeSet<String> = std::iter::once("none".to_string())
+        .chain(
+            Harness::ALL
+                .iter()
+                .map(|harness| harness.slug().to_string()),
+        )
         .collect();
     if let Ok(entries) = fs::read_dir(&config.profiles_dir) {
         for entry in entries.flatten() {
@@ -204,7 +208,11 @@ mod tests {
             harnesses.contains(&"claude-code".to_string()),
             "{harnesses:?}"
         );
-        assert!(harnesses.contains(&"shell".to_string()), "{harnesses:?}");
+        assert!(harnesses.contains(&"none".to_string()), "{harnesses:?}");
+        assert!(
+            !harnesses.contains(&"shell".to_string()),
+            "the legacy shell alias must not be advertised: {harnesses:?}"
+        );
 
         let profiles = collect_values(CompletionValueKind::Profiles, &config);
         assert!(profiles.contains(&"rust".to_string()), "{profiles:?}");

@@ -142,7 +142,7 @@ fn render_report(report: &BenchmarkReport) -> String {
         .unwrap();
     }
     for session in &report.sessions {
-        let harness = session.harness.as_deref().unwrap_or("unknown harness");
+        let harness = session.harness.as_deref().unwrap_or("none");
         writeln!(out, "\nVM        {} ({harness})", session.vm).unwrap();
         if let Some(project) = &session.project {
             writeln!(out, "Project   {}", project.display()).unwrap();
@@ -539,6 +539,12 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("disk total"), "{text}");
+
+        let mut no_harness = report.clone();
+        no_harness.sessions[0].harness = None;
+        let text = render_report(&no_harness);
+        assert!(text.contains("VM        demo (none)"), "{text}");
+        assert!(!text.contains("unknown harness"), "{text}");
 
         let mut without_legacy = report.clone();
         without_legacy.legacy_instances = None;

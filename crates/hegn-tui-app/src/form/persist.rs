@@ -65,11 +65,71 @@ mod tests {
         assert!(form.dirty());
         let applied = form.save().expect("save succeeds");
         match applied {
-            Applied::Global(config) => assert_eq!(config.harness, Harness::Opencode),
+            Applied::Global(config) => assert_eq!(config.harness, Some(Harness::Opencode)),
             Applied::Vm => panic!("expected a global config"),
         }
         assert!(!form.dirty());
-        assert_eq!(Config::load_from(&path).unwrap().harness, Harness::Opencode);
+        assert_eq!(
+            Config::load_from(&path).unwrap().harness,
+            Some(Harness::Opencode)
+        );
+    }
+
+    #[test]
+    fn saving_persists_shell_and_shell_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut form = ConfigForm::global(global_config(dir.path()), path.clone());
+        assert_eq!(form.value(ConfigField::Shell), "Bash");
+        assert_eq!(
+            form.value(ConfigField::ShellDir),
+            dir.path().join("shell").display().to_string()
+        );
+
+        select(&mut form, ConfigField::Shell);
+        form.adjust(1);
+        assert_eq!(form.value(ConfigField::Shell), "Zsh");
+
+        select(&mut form, ConfigField::ShellDir);
+        form.activate();
+        if let Some(edit) = form.edit.as_mut() {
+            edit.buffer = "/data/hegn/shell".into();
+        }
+        assert!(form.commit_edit());
+        assert_eq!(form.value(ConfigField::ShellDir), "/data/hegn/shell");
+        assert!(form.save().is_some());
+
+        let saved = Config::load_from(&path).unwrap();
+        assert_eq!(saved.shell, hegn_config::Shell::Zsh);
+        assert_eq!(
+            saved.shell_dir,
+            std::path::PathBuf::from("/data/hegn/shell")
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("shell = \"zsh\""), "{raw}");
+        assert!(raw.contains("shell_dir = \"/data/hegn/shell\""), "{raw}");
+    }
+
+    #[test]
+    fn saving_rejects_a_relative_shell_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let mut form = ConfigForm::global(global_config(dir.path()), path.clone());
+        select(&mut form, ConfigField::ShellDir);
+        form.activate();
+        if let Some(edit) = form.edit.as_mut() {
+            edit.buffer = "relative/shell".into();
+        }
+        assert!(form.commit_edit());
+        assert!(form.save().is_none());
+        assert!(
+            form.error
+                .as_ref()
+                .is_some_and(|error| error.contains("shell_dir")),
+            "{:?}",
+            form.error
+        );
+        assert!(!path.exists(), "an invalid shell_dir must not be written");
     }
 
     #[test]

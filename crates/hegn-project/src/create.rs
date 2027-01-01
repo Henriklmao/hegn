@@ -16,7 +16,7 @@ pub fn create_project(
     root: &Path,
     name: &str,
     template: Option<&Path>,
-    harness: hegn_config::Harness,
+    harness: Option<hegn_config::Harness>,
 ) -> Result<PathBuf> {
     let name = validate_project_name(name)?;
     let path = root.join(name);
@@ -31,7 +31,7 @@ pub fn create_project(
         path.join("README.md"),
         format!(
             "# {name}\n\nCreated with hegn. Harness: {}.\n",
-            harness.label()
+            harness.map(hegn_config::Harness::label).unwrap_or("none")
         ),
     )?;
 
@@ -71,12 +71,17 @@ mod tests {
     #[test]
     fn creates_project_skeleton_and_git_repo() {
         let root = tempfile::tempdir().unwrap();
-        let path =
-            create_project(root.path(), "demo", None, hegn_config::Harness::Opencode).unwrap();
+        let path = create_project(
+            root.path(),
+            "demo",
+            None,
+            Some(hegn_config::Harness::Opencode),
+        )
+        .unwrap();
         assert!(path.join("AGENTS.md").is_file());
         assert!(path.join("README.md").is_file());
         assert!(path.join(".git").exists());
-        assert!(create_project(root.path(), "demo", None, hegn_config::Harness::Shell).is_err());
+        assert!(create_project(root.path(), "demo", None, None).is_err());
     }
 
     #[test]
@@ -96,7 +101,7 @@ mod tests {
 
         for name in &bad {
             assert!(
-                create_project(root.path(), name, None, hegn_config::Harness::Shell).is_err(),
+                create_project(root.path(), name, None, None).is_err(),
                 "name {name:?} must be refused"
             );
         }
@@ -114,7 +119,7 @@ mod tests {
         let existing = root.path().join("demo");
         std::fs::create_dir_all(&existing).unwrap();
         std::fs::write(existing.join("README.md"), "keep me").unwrap();
-        let err = create_project(root.path(), "demo", None, hegn_config::Harness::Shell)
+        let err = create_project(root.path(), "demo", None, None)
             .unwrap_err()
             .to_string();
         assert!(err.contains("already exists"), "{err}");
@@ -124,9 +129,7 @@ mod tests {
         );
 
         std::fs::write(root.path().join("plain-file"), "keep").unwrap();
-        assert!(
-            create_project(root.path(), "plain-file", None, hegn_config::Harness::Shell).is_err()
-        );
+        assert!(create_project(root.path(), "plain-file", None, None).is_err());
         assert_eq!(
             std::fs::read_to_string(root.path().join("plain-file")).unwrap(),
             "keep"
@@ -134,7 +137,7 @@ mod tests {
 
         let link = root.path().join("linked");
         std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-        assert!(create_project(root.path(), "linked", None, hegn_config::Harness::Shell).is_err());
+        assert!(create_project(root.path(), "linked", None, None).is_err());
         assert!(
             std::fs::symlink_metadata(&link)
                 .unwrap()
@@ -146,7 +149,7 @@ mod tests {
         let broken = root.path().join("broken");
         let missing = root.path().join("missing-target");
         std::os::unix::fs::symlink(&missing, &broken).unwrap();
-        assert!(create_project(root.path(), "broken", None, hegn_config::Harness::Shell).is_err());
+        assert!(create_project(root.path(), "broken", None, None).is_err());
         assert!(
             std::fs::symlink_metadata(&broken)
                 .unwrap()
@@ -166,7 +169,7 @@ mod tests {
             root.path(),
             "templated",
             Some(&template),
-            hegn_config::Harness::Codex,
+            Some(hegn_config::Harness::Codex),
         )
         .unwrap();
         assert_eq!(
@@ -179,16 +182,12 @@ mod tests {
 
         // A missing template silently falls back to the built-in instructions.
         let missing = root.path().join("missing.md");
-        let path = create_project(
-            root.path(),
-            "defaulted",
-            Some(&missing),
-            hegn_config::Harness::Shell,
-        )
-        .unwrap();
+        let path = create_project(root.path(), "defaulted", Some(&missing), None).unwrap();
         assert_eq!(
             std::fs::read_to_string(path.join("AGENTS.md")).unwrap(),
             hegn_config::DEFAULT_AGENTS_MD
         );
+        let readme = std::fs::read_to_string(path.join("README.md")).unwrap();
+        assert!(readme.contains("Harness: none"), "{readme}");
     }
 }

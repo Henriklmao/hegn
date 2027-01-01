@@ -3,13 +3,26 @@
 use std::path::PathBuf;
 
 use hegn_config::Harness;
+use hegn_config::vm::SshUser;
 
 use super::PROFILE_GUEST_MOUNT;
 use super::PROFILE_VERSION;
 use super::model::ProfileSkill;
 
 /// The shell script installed in the guest to apply the profile bundle.
-pub fn apply_script() -> String {
+///
+/// The installed environment snippets can contain API keys from the profile,
+/// so they are readable only by root and the interactive login accounts: the
+/// effective SSH user and, when it differs, the serial-console login.
+pub fn apply_script(ssh_user: SshUser, serial_user: SshUser) -> String {
+    let (mode, group) = match (ssh_user, serial_user) {
+        (SshUser::Root, _) => ("0600", "root"),
+        (SshUser::Hegn, SshUser::Hegn | SshUser::Root) => ("0640", "hegn"),
+        (SshUser::Ubuntu, SshUser::Ubuntu | SshUser::Root) => ("0640", "ubuntu"),
+        // Hardening with `ssh_user = ubuntu` keeps the serial login on `hegn`;
+        // both admin accounts are members of the image's `sudo` group.
+        (SshUser::Hegn, SshUser::Ubuntu) | (SshUser::Ubuntu, SshUser::Hegn) => ("0640", "sudo"),
+    };
     format!(
         r#"#!/bin/bash
 set -euo pipefail
@@ -79,18 +92,27 @@ while IFS=$'\t' read -r kind bundle target mode; do
 done < "$PROFILE/manifest"
 if [ -f "$PROFILE/env.sh" ]; then
   if refuse_symlinked_parent /etc/profile.d/hegn-profile.sh; then
-    mkdir -p -- /etc/profile.d
-    install -m 0600 "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
+    if [ -L /etc/profile.d/hegn-profile.sh ]; then rm -f -- /etc/profile.d/hegn-profile.sh; fi
+    install -d -m 0755 -- /etc/profile.d
+    install -m {mode} -o root -g {group} "$PROFILE/env.sh" /etc/profile.d/hegn-profile.sh
+  fi
+fi
+if [ -f "$PROFILE/env.fish" ]; then
+  if refuse_symlinked_parent /etc/fish/conf.d/hegn-profile.fish; then
+    if [ -L /etc/fish/conf.d/hegn-profile.fish ]; then rm -f -- /etc/fish/conf.d/hegn-profile.fish; fi
+    install -d -m 0755 -- /etc/fish/conf.d
+    install -m {mode} -o root -g {group} "$PROFILE/env.fish" /etc/fish/conf.d/hegn-profile.fish
   fi
 fi
 "#,
-        mount = PROFILE_GUEST_MOUNT
+        mount = PROFILE_GUEST_MOUNT,
+        mode = mode,
+        group = group,
     )
 }
 
 pub(super) fn default_skills(harness: Harness) -> Vec<ProfileSkill> {
     let pairs: &[(&str, &str)] = match harness {
-        Harness::Shell => &[],
         Harness::Opencode => &[
             ("~/.config/opencode/skills", "/root/.config/opencode/skills"),
             ("~/.agents/skills", "/root/.agents/skills"),
@@ -182,7 +204,6 @@ fn harness_home(harness: Harness) -> &'static str {
         Harness::Pi => "~/.pi/agent",
         Harness::PrimeAgent => "~/.prime/agent",
         Harness::Aider => "~/.aider.conf.yml",
-        Harness::Shell => "~",
     }
 }
 
@@ -228,7 +249,6 @@ fn file_examples(harness: Harness) -> String {
                 "/root/.gemini/oauth_creds.json",
             ),
         ],
-        Harness::Shell => &[],
     };
     let mut out = String::new();
     for (source, target) in examples {
@@ -247,9 +267,6 @@ mod tests {
     #[test]
     fn templates_are_valid_and_contain_no_missing_files() {
         for harness in Harness::ALL {
-            if harness == Harness::Shell {
-                continue;
-            }
             let raw = template(harness);
             let profile: Profile = toml::from_str(&raw).unwrap();
             profile.validate().unwrap();
@@ -260,29 +277,68 @@ mod tests {
 
     #[test]
     fn apply_script_is_valid_bash() {
-        let script = apply_script();
-        let output = std::process::Command::new("bash")
-            .arg("-n")
-            .arg("-c")
-            .arg(&script)
-            .output()
-            .expect("bash is required for the profile apply script");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        // Defence in depth: every parent component is inspected before an
-        // install, and a planted link is reported rather than followed.
-        assert!(script.contains("refusing to install"), "{script}");
-        assert!(script.contains("[ -L \"$p\" ]"), "{script}");
-        assert!(script.contains("mkdir -p --"), "{script}");
-        assert_eq!(
-            script
-                .matches("refuse_symlinked_parent \"$target\"")
-                .count(),
-            3,
-            "file, directory and skill entries are all guarded: {script}"
-        );
+        for (ssh_user, serial_user, mode, group) in [
+            (SshUser::Root, SshUser::Root, "0600", "root"),
+            (SshUser::Root, SshUser::Hegn, "0600", "root"),
+            (SshUser::Hegn, SshUser::Hegn, "0640", "hegn"),
+            (SshUser::Hegn, SshUser::Root, "0640", "hegn"),
+            (SshUser::Ubuntu, SshUser::Root, "0640", "ubuntu"),
+            (SshUser::Ubuntu, SshUser::Ubuntu, "0640", "ubuntu"),
+            (SshUser::Ubuntu, SshUser::Hegn, "0640", "sudo"),
+            (SshUser::Hegn, SshUser::Ubuntu, "0640", "sudo"),
+        ] {
+            let script = apply_script(ssh_user, serial_user);
+            let output = std::process::Command::new("bash")
+                .arg("-n")
+                .arg("-c")
+                .arg(&script)
+                .output()
+                .expect("bash is required for the profile apply script");
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            // Defence in depth: every parent component is inspected before an
+            // install, and a planted link is reported rather than followed.
+            assert!(script.contains("refusing to install"), "{script}");
+            assert!(script.contains("[ -L \"$p\" ]"), "{script}");
+            assert!(script.contains("mkdir -p --"), "{script}");
+            assert_eq!(
+                script
+                    .matches("refuse_symlinked_parent \"$target\"")
+                    .count(),
+                3,
+                "file, directory and skill entries are all guarded: {script}"
+            );
+            for target in [
+                "/etc/profile.d/hegn-profile.sh",
+                "/etc/fish/conf.d/hegn-profile.fish",
+            ] {
+                assert!(
+                    script.contains(&format!(
+                        "if refuse_symlinked_parent {target}; then\n    if [ -L {target} ]; then rm -f -- {target}; fi"
+                    )),
+                    "the {target} environment snippet must guard its parent and unlink a planted target link: {script}"
+                );
+            }
+            assert!(
+                !script.lines().any(|line| {
+                    line.trim_start().starts_with("install -m 0644 ")
+                        && (line.contains("hegn-profile.sh") || line.contains("hegn-profile.fish"))
+                }),
+                "a 0644 environment snippet would expose secrets to every guest account: {script}"
+            );
+            for (source, target) in [
+                ("$PROFILE/env.sh", "/etc/profile.d/hegn-profile.sh"),
+                ("$PROFILE/env.fish", "/etc/fish/conf.d/hegn-profile.fish"),
+            ] {
+                let install = format!("install -m {mode} -o root -g {group} \"{source}\" {target}");
+                assert!(
+                    script.lines().any(|line| line.trim() == install),
+                    "{ssh_user:?}/{serial_user:?} must install {target} as {mode} root:{group}: {script}"
+                );
+            }
+        }
     }
 }

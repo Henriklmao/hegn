@@ -48,7 +48,13 @@ pub(crate) fn render_project_vm(frame: &mut Frame, app: &App, area: Rect, number
         _ => MUTED,
     };
     let harness = summary
-        .map(|summary| summary.harness.label().to_string())
+        .map(|summary| {
+            summary
+                .harness
+                .map(hegn_config::Harness::label)
+                .unwrap_or("none")
+                .to_string()
+        })
         .unwrap_or_else(|| "—".to_string());
     let members = summary.map(|summary| summary.members).unwrap_or(0);
     let mount = app
@@ -132,7 +138,8 @@ mod tests {
         app.refresh_project_entries();
         app.vms = vec![hegn_vm::registry::VmSummary {
             name: "rust".into(),
-            harness: hegn_config::Harness::Opencode,
+            harness: Some(hegn_config::Harness::Opencode),
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 2,
             project: path.clone(),
@@ -226,7 +233,8 @@ mod tests {
         app.selected = 0;
         app.vms = vec![VmSummary {
             name: "main".into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
+            shell: hegn_config::Shell::Bash,
             primary: Some("disp".into()),
             members: 1,
             project: canonical.clone(),

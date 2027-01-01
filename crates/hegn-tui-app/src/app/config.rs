@@ -530,7 +530,12 @@ mod tests {
         match &app.modal {
             Some(Modal::Config(form)) => {
                 assert_eq!(form.kind, ConfigKind::Global);
-                assert_eq!(form.value(ConfigField::Harness), "shell");
+                assert_eq!(form.value(ConfigField::Harness), "none");
+                assert_eq!(form.value(ConfigField::Shell), "Bash");
+                assert_eq!(
+                    form.value(ConfigField::ShellDir),
+                    app.config.shell_dir.display().to_string()
+                );
                 assert!(form.selected_field().is_some());
             }
             other => panic!("expected global settings, got {other:?}"),
@@ -545,7 +550,7 @@ mod tests {
         app.attached_vm = Some("demo".into());
         let stored = hegn_config::vm::VmConfig {
             name: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             primary: Some("demo".into()),
             ..hegn_config::vm::VmConfig::default()
         };
@@ -584,7 +589,7 @@ mod tests {
             .save(&hegn_config::vm::VmConfig::from_config(
                 &app.config,
                 "two",
-                Some(Harness::Shell),
+                Some(Harness::Opencode),
             ))
             .unwrap();
         app.attached_vm = Some("two".into());
@@ -592,7 +597,9 @@ mod tests {
         match &app.modal {
             Some(Modal::Config(form)) => {
                 assert_eq!(form.kind, ConfigKind::Vm);
-                assert_eq!(form.value(ConfigField::Harness), "shell");
+                assert_eq!(form.value(ConfigField::Harness), "OpenCode");
+                assert_eq!(form.value(ConfigField::Shell), "Bash");
+                assert_eq!(form.value(ConfigField::ShellDir), "—");
             }
             other => panic!("expected VM settings, got {other:?}"),
         }
@@ -606,7 +613,7 @@ mod tests {
             .save(&hegn_config::vm::VmConfig::from_config(
                 &app.config,
                 "rust",
-                Some(Harness::Shell),
+                Some(Harness::Opencode),
             ))
             .unwrap();
         app.attached_vm = None;
@@ -679,8 +686,11 @@ mod tests {
         let effects = app.handle_key(key(KeyCode::Char('s')));
 
         assert!(effects.is_empty(), "only a moved projects root rescans");
-        assert_eq!(app.config.harness, Harness::Opencode);
-        assert_eq!(Config::load_from(&path).unwrap().harness, Harness::Opencode);
+        assert_eq!(app.config.harness, Some(Harness::Opencode));
+        assert_eq!(
+            Config::load_from(&path).unwrap().harness,
+            Some(Harness::Opencode)
+        );
         assert!(matches!(
             &app.modal,
             Some(Modal::Config(form))
@@ -702,7 +712,7 @@ mod tests {
         hegn_config::vm::VmStore::new(&app.config)
             .save(&hegn_config::vm::VmConfig {
                 name: "demo".into(),
-                harness: Harness::Shell,
+                harness: None,
                 vcpus: 2,
                 memory_mib: 2048,
                 primary: Some("demo".into()),
@@ -715,7 +725,8 @@ mod tests {
         app.focus = Focus::Vm;
 
         app.handle_action(ActionId::VmConfig);
-        app.handle_key(key(KeyCode::Down)); // Harness -> vCPUs
+        app.handle_key(key(KeyCode::Down)); // Harness -> Shell
+        app.handle_key(key(KeyCode::Down)); // Shell -> vCPUs
         app.handle_key(key(KeyCode::Right));
         assert!(matches!(
             &app.modal,
@@ -816,6 +827,6 @@ mod tests {
         let effects = app.handle_key(key(KeyCode::Esc));
         assert!(effects.is_empty());
         assert!(app.modal.is_none());
-        assert_eq!(app.config.harness, Harness::Shell);
+        assert_eq!(app.config.harness, None);
     }
 }

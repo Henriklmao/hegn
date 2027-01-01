@@ -154,7 +154,6 @@ pub(crate) struct RenderHits {
 #[cfg(test)]
 mod tests {
     use crate::test_support::*;
-    use hegn_config::Harness;
     use hegn_tui_app::app::{
         AddProjectForm, AddTab, ConfirmAction, ConfirmPrompt, CreateVmForm, HelpState, Modal,
         PaletteState,
@@ -200,7 +199,12 @@ mod tests {
             let _ = render_sized(&app, width, height);
             app.modal = Some(Modal::AddProject(AddProjectForm::new(AddTab::New)));
             let _ = render_sized(&app, width, height);
-            app.modal = Some(Modal::CreateVm(CreateVmForm::new(Harness::Shell, 2, 2048)));
+            app.modal = Some(Modal::CreateVm(CreateVmForm::new(
+                None,
+                hegn_config::Shell::Bash,
+                2,
+                2048,
+            )));
             let _ = render_sized(&app, width, height);
             app.modal = Some(Modal::Config(ConfigForm::global(
                 app.config.clone(),
@@ -227,7 +231,8 @@ mod stage4_tests {
             if screen == Screen::Vm {
                 app.vms = vec![hegn_vm::registry::VmSummary {
                     name: "rust".into(),
-                    harness: hegn_config::Harness::Shell,
+                    harness: None,
+                    shell: hegn_config::Shell::Bash,
                     primary: None,
                     members: 0,
                     project: app.config.projects_root.join("demo"),

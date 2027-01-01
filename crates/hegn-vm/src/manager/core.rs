@@ -8,6 +8,7 @@
 //! long-lived TUI cannot boot stale membership.
 
 use std::fs::{self, File, OpenOptions};
+use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -347,6 +348,27 @@ impl VmManager {
     /// or snapshot-restored VM already finished both, so waiting for them
     /// would block attach for minutes on a log that can never contain them.
     fn wait_for_ssh(&self, report: &VmReport, fresh_boot: bool) -> Result<()> {
+        // Only a cold boot rotates guest host keys; an already-running or
+        // snapshot-resumed VM keeps its pinned `known_hosts` entry.
+        self.wait_for_ssh_with(
+            report.serial_log.as_deref(),
+            SshWaitMode::from_fresh_boot(fresh_boot),
+        )
+    }
+
+    /// Probe SSH, optionally waiting for cloud-init and clearing pinned host
+    /// keys around each probe.
+    ///
+    /// Only a cold boot rotates the guest host key (cloud-init regenerates it
+    /// in the seed's runcmd), so only a cold boot may refresh `known_hosts`.
+    /// A VM that was already running or restored from a snapshot must keep its
+    /// pinned host key untouched.
+    fn wait_for_ssh_with(&self, serial_log: Option<&Path>, mode: SshWaitMode) -> Result<()> {
+        let SshWaitMode {
+            wait_for_cloud_init: fresh_boot,
+            refresh_known_hosts,
+            wait_provision,
+        } = mode;
         if !self.config.cloud_init {
             return Ok(());
         }
@@ -371,7 +393,7 @@ impl VmManager {
         // Cloud-init rotates the guest host keys near the end of its run. Wait
         // for that marker before probing SSH; a missing or unreadable log is
         // not fatal, the SSH timeout below still applies.
-        if fresh_boot && let Some(log) = &report.serial_log {
+        if fresh_boot && let Some(log) = serial_log {
             let deadline = Instant::now() + Duration::from_secs(180);
             while Instant::now() < deadline {
                 if cloud_init_finished(log) {
@@ -387,33 +409,48 @@ impl VmManager {
             }
         }
 
-        identity.remove_known_hosts().with_context(|| {
-            format!(
-                "failed to clear the SSH host key cache for VM '{}'",
-                self.vm.name
-            )
-        })?;
-        let deadline = Instant::now() + Duration::from_secs(120);
-        let mut last: Option<String> = None;
-        while Instant::now() < deadline {
-            // `accept-new` cannot replace an existing entry. Clearing the
-            // cache before each probe also covers a host-key rotation that
-            // happens between two probes.
+        if refresh_known_hosts {
             identity.remove_known_hosts().with_context(|| {
                 format!(
                     "failed to clear the SSH host key cache for VM '{}'",
                     self.vm.name
                 )
             })?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(120);
+        let mut last: Option<String> = None;
+        while Instant::now() < deadline {
+            if !self.is_running() {
+                if refresh_known_hosts {
+                    identity.remove_known_hosts().ok();
+                }
+                bail!("VM '{}' exited while waiting for SSH", self.vm.name);
+            }
+            if refresh_known_hosts {
+                // `accept-new` cannot replace an existing entry. Clearing the
+                // cache before each probe also covers a host-key rotation that
+                // happens between two probes.
+                identity.remove_known_hosts().with_context(|| {
+                    format!(
+                        "failed to clear the SSH host key cache for VM '{}'",
+                        self.vm.name
+                    )
+                })?;
+            }
             match target.wait_ready(Duration::from_secs(5)) {
                 Ok(()) => {
-                    identity.remove_known_hosts().with_context(|| {
-                        format!(
-                            "failed to clear the SSH host key cache for VM '{}'",
-                            self.vm.name
-                        )
-                    })?;
-                    if fresh_boot && let Some(log) = &report.serial_log {
+                    if refresh_known_hosts {
+                        identity.remove_known_hosts().with_context(|| {
+                            format!(
+                                "failed to clear the SSH host key cache for VM '{}'",
+                                self.vm.name
+                            )
+                        })?;
+                    }
+                    if fresh_boot
+                        && wait_provision
+                        && let Some(log) = serial_log
+                    {
                         self.wait_for_provision(log)?;
                     }
                     return Ok(());
@@ -431,9 +468,11 @@ impl VmManager {
                 }
             }
         }
-        identity.remove_known_hosts().ok();
+        if refresh_known_hosts {
+            identity.remove_known_hosts().ok();
+        }
         bail!(
-            "VM '{}' restarted, but SSH did not become ready: {}. Use 'hegn attach --vm {} --serial' \
+            "VM '{}' is running, but SSH did not become ready: {}. Use 'hegn attach --vm {} --serial' \
              if the guest did not boot.",
             self.vm.name,
             last.as_deref().unwrap_or("no probe completed"),
@@ -499,18 +538,132 @@ impl VmManager {
     /// that races `vm apply` waits for the lock and reuses the boot it won.
     pub fn ensure_ssh_ready(&self) -> Result<()> {
         if self.is_running() {
-            let report = self.status()?;
-            return self.wait_for_ssh(&report, false);
+            let (serial_log, mode) = self.existing_ssh_wait_mode(true);
+            return self.wait_for_ssh_with(serial_log.as_deref(), mode);
         }
         let outcome = self.start_for_attach()?;
         if outcome.resumed {
-            return self.wait_for_ssh(&outcome.report, false);
+            // `start_for_attach` reports `resumed` both for snapshot restores
+            // and for an existing boot it reused after waiting on the lock;
+            // only the session record and serial log tell those apart.
+            let (serial_log, mode) = self.existing_ssh_wait_mode(true);
+            return self.wait_for_ssh_with(serial_log.as_deref(), mode);
         }
         self.wait_for_guest_ssh(&outcome.report)
+    }
+
+    /// Wait mode for a VM another operation already started or restored.
+    ///
+    /// Reads the session record once so `resumed` and the serial log describe
+    /// the same boot. Already-running, snapshot-restored and indeterminate
+    /// sessions preserve pinned host keys; only a cold boot whose log proves
+    /// cloud-init has not finished yet waits for the rotation and refreshes
+    /// `known_hosts`.
+    fn existing_ssh_wait_mode(&self, wait_provision: bool) -> (Option<PathBuf>, SshWaitMode) {
+        let session = self.session();
+        let resumed = session.as_ref().is_some_and(|record| record.resumed);
+        let serial_log = session.and_then(|record| record.serial_log);
+        let boot_finished = serial_log.as_deref().and_then(serial_log_boot_finished);
+        let mode = match ssh_wait_policy(resumed, boot_finished) {
+            SshWaitPolicy::PreserveKnownHosts => SshWaitMode::steady(),
+            SshWaitPolicy::ColdBootRefresh => SshWaitMode::cold_boot(wait_provision),
+        };
+        (serial_log, mode)
+    }
+
+    /// Wait until a VM that another worker is starting accepts SSH connections.
+    ///
+    /// Unlike [`Self::ensure_ssh_ready`], this never boots a stopped VM: a
+    /// worker waiting for an attach-started VM must not race the attach that
+    /// owns the boot and its progress. `timeout` bounds only the wait for the
+    /// VM to be running; once it runs, a cold boot may add up to 180s waiting
+    /// for cloud-init and the SSH probe adds its own 120s deadline. Pinned host
+    /// keys are preserved for a VM that was already running, for a
+    /// snapshot-resumed VM (`session.json` `resumed`) and when the boot state
+    /// cannot be determined; they are refreshed only when the session log
+    /// proves a cold boot that has not finished cloud-init yet. Returns an
+    /// error when the VM is still not running at `timeout` or exits before SSH
+    /// becomes ready.
+    pub fn wait_for_ssh_running(&self, timeout: Duration) -> Result<()> {
+        if !self.is_running() {
+            let deadline = Instant::now() + timeout;
+            while !self.is_running() {
+                if Instant::now() >= deadline {
+                    bail!("VM '{}' is not running", self.vm.name);
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+        }
+        // The resumed attach owns a cold boot: wait for cloud-init to rotate
+        // the host keys before probing, but do not wait for the first-boot
+        // harness provisioning that belongs to the attach.
+        let (serial_log, mode) = self.existing_ssh_wait_mode(false);
+        self.wait_for_ssh_with(serial_log.as_deref(), mode)
+    }
+}
+
+/// How an SSH readiness wait treats cloud-init, pinned host keys and the
+/// first-boot provisioner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SshWaitMode {
+    wait_for_cloud_init: bool,
+    refresh_known_hosts: bool,
+    wait_provision: bool,
+}
+
+impl SshWaitMode {
+    /// An already running or snapshot-resumed VM: never touch `known_hosts`
+    /// (matching `hegn shell sync`).
+    fn steady() -> Self {
+        Self {
+            wait_for_cloud_init: false,
+            refresh_known_hosts: false,
+            wait_provision: false,
+        }
+    }
+
+    /// A cold boot that owns host-key rotation. Provisioning is awaited only
+    /// by the attach path, not by the background shell dotfile upload.
+    fn cold_boot(wait_provision: bool) -> Self {
+        Self {
+            wait_for_cloud_init: true,
+            refresh_known_hosts: true,
+            wait_provision,
+        }
+    }
+
+    /// Existing attach/start paths wait for provisioning only on a cold boot.
+    fn from_fresh_boot(fresh_boot: bool) -> Self {
+        if fresh_boot {
+            Self::cold_boot(true)
+        } else {
+            Self::steady()
+        }
+    }
+}
+
+/// How the non-booting SSH wait treats the per-VM pinned host keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SshWaitPolicy {
+    /// Running, snapshot-resumed or indeterminate session: never touch
+    /// `known_hosts` (matching `hegn shell sync`).
+    PreserveKnownHosts,
+    /// A cold boot whose cloud-init has not finished yet: wait for the marker
+    /// and refresh the rotated host keys before probing.
+    ColdBootRefresh,
+}
+
+fn ssh_wait_policy(resumed: bool, boot_finished: Option<bool>) -> SshWaitPolicy {
+    if resumed || boot_finished != Some(false) {
+        SshWaitPolicy::PreserveKnownHosts
+    } else {
+        SshWaitPolicy::ColdBootRefresh
     }
 }
 
 /// True when the serial log shows cloud-init's final stage.
+///
+/// Polled while a cold boot is starting, so it stays a bounded tail read.
 fn cloud_init_finished(path: &Path) -> bool {
     let Ok(bytes) = tail_bytes(path, 2000) else {
         return false;
@@ -518,6 +671,93 @@ fn cloud_init_finished(path: &Path) -> bool {
     let text = String::from_utf8_lossy(&bytes);
     text.lines()
         .any(|line| line.contains("Cloud-init") && line.contains("finished at"))
+}
+
+/// How far into a session serial log the boot-state scan looks.
+///
+/// The relay keeps the newest 4 MiB when it rotates a huge log, so a marker
+/// beyond this window is treated as indeterminate instead of guessing. Cloud
+/// init prints its marker near the start of a boot, well inside the window.
+const MAX_BOOT_MARKER_SCAN_BYTES: u64 = 3 * 1024 * 1024;
+/// Longest serial line inspected for the boot marker; longer lines cannot be
+/// the cloud-init summary and are discarded without buffering them.
+const MAX_BOOT_MARKER_LINE_BYTES: usize = 64 * 1024;
+
+/// Bounded, symlink-safe scan of the current session log for cloud-init's
+/// final-stage marker.
+///
+/// Returns `None` when the log is missing, unreadable, not a regular file, or
+/// larger than the scan window without the marker (boot state cannot be
+/// determined and callers must preserve pinned host keys), `Some(true)` when
+/// the marker appears in the inspected prefix (a settled boot), and
+/// `Some(false)` when the whole log fits the window but has no marker yet (a
+/// cold boot that is still running cloud-init).
+fn serial_log_boot_finished(path: &Path) -> Option<bool> {
+    let mut file = OpenOptions::new()
+        .read(true)
+        // O_NONBLOCK keeps a swapped-in FIFO from hanging this probe;
+        // O_NOFOLLOW refuses a symlink like the session log tail reader does.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    let len = metadata.len();
+    let limit = len.min(MAX_BOOT_MARKER_SCAN_BYTES);
+    let mut remaining = limit;
+    let mut buf = [0u8; 8192];
+    let mut line = Vec::new();
+    let mut line_overflow = false;
+    let mut found = false;
+    'scan: while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let read = match file.read(&mut buf[..want]) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        };
+        remaining -= read as u64;
+        for &byte in &buf[..read] {
+            if byte == b'\n' {
+                if !line_overflow && line_has_boot_marker(&line) {
+                    found = true;
+                    break 'scan;
+                }
+                line.clear();
+                line_overflow = false;
+            } else if !line_overflow {
+                if line.len() >= MAX_BOOT_MARKER_LINE_BYTES {
+                    line.clear();
+                    line_overflow = true;
+                } else {
+                    line.push(byte);
+                }
+            }
+        }
+    }
+    if found || (!line_overflow && line_has_boot_marker(&line)) {
+        return Some(true);
+    }
+    if len > limit {
+        // The marker could be past the scan window or dropped by log rotation.
+        return None;
+    }
+    Some(false)
+}
+
+fn line_has_boot_marker(line: &[u8]) -> bool {
+    contains_bytes(line, b"Cloud-init") && contains_bytes(line, b"finished at")
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
 }
 
 enum ProvisionState {
@@ -555,7 +795,6 @@ mod tests {
 
     use super::*;
     use crate::manager::test_support::{config_with_assets, manager};
-    use hegn_config::Harness;
     use hegn_config::vm::VmConfig;
     use hegn_session::ssh::SshIdentity;
 
@@ -604,6 +843,180 @@ mod tests {
     }
 
     #[test]
+    fn ssh_wait_policy_preserves_pins_unless_a_cold_boot_is_still_in_cloud_init() {
+        assert_eq!(
+            ssh_wait_policy(true, Some(false)),
+            SshWaitPolicy::PreserveKnownHosts,
+            "snapshot restores keep the pinned host key even without a cloud-init marker"
+        );
+        assert_eq!(
+            ssh_wait_policy(false, Some(true)),
+            SshWaitPolicy::PreserveKnownHosts,
+            "a settled boot keeps its pinned host key"
+        );
+        assert_eq!(
+            ssh_wait_policy(false, None),
+            SshWaitPolicy::PreserveKnownHosts,
+            "a missing, unreadable or rotated log must not trigger a pin refresh"
+        );
+        assert_eq!(
+            ssh_wait_policy(false, Some(false)),
+            SshWaitPolicy::ColdBootRefresh,
+            "a cold boot still in cloud-init refreshes the rotated host key"
+        );
+    }
+
+    #[test]
+    fn ssh_wait_mode_only_refreshes_pins_for_cold_boots() {
+        assert_eq!(
+            SshWaitMode::from_fresh_boot(false),
+            SshWaitMode {
+                wait_for_cloud_init: false,
+                refresh_known_hosts: false,
+                wait_provision: false,
+            },
+            "an already running or resumed attach must preserve pinned host keys"
+        );
+        assert_eq!(
+            SshWaitMode::from_fresh_boot(true),
+            SshWaitMode {
+                wait_for_cloud_init: true,
+                refresh_known_hosts: true,
+                wait_provision: true,
+            },
+            "a cold boot waits for cloud-init and provisioning and refreshes rotated host keys"
+        );
+        assert_eq!(
+            SshWaitMode::cold_boot(false),
+            SshWaitMode {
+                wait_for_cloud_init: true,
+                refresh_known_hosts: true,
+                wait_provision: false,
+            },
+            "the background upload must not wait for harness provisioning"
+        );
+    }
+
+    #[test]
+    fn serial_log_boot_finished_scans_bounded_and_safe() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("serial.log");
+        assert_eq!(serial_log_boot_finished(&log), None, "missing log");
+
+        std::fs::write(&log, b"").unwrap();
+        assert_eq!(
+            serial_log_boot_finished(&log),
+            Some(false),
+            "an empty log is a boot that has not finished cloud-init"
+        );
+        std::fs::write(&log, b"booting\nstill in cloud-init\n").unwrap();
+        assert_eq!(serial_log_boot_finished(&log), Some(false));
+        assert_eq!(
+            serial_log_boot_finished(dir.path()),
+            None,
+            "a directory is not a regular log file"
+        );
+        let link = dir.path().join("serial-link.log");
+        symlink(&log, &link).unwrap();
+        assert_eq!(
+            serial_log_boot_finished(&link),
+            None,
+            "symlinks must never be followed"
+        );
+        let fifo = dir.path().join("serial.fifo");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `fifo_c` is a valid NUL-terminated path in the test dir.
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            serial_log_boot_finished(&fifo),
+            None,
+            "a FIFO must be rejected without blocking"
+        );
+
+        // The marker is found outside a short tail, and a giant line before it
+        // is capped instead of buffered.
+        let mut text = String::new();
+        text.push_str(&"x".repeat(MAX_BOOT_MARKER_LINE_BYTES + 100));
+        text.push('\n');
+        for i in 0..400 {
+            text.push_str(&format!(
+                "boot line {i} padding padding padding padding padding\n"
+            ));
+        }
+        text.push_str(
+            "Cloud-init v. 25.1 finished at Thu, 31 Dec 2026 00:00:00 +0000. Datasource DataSourceNoCloud\n",
+        );
+        for i in 0..200 {
+            text.push_str(&format!("later line {i}\n"));
+        }
+        std::fs::write(&log, text).unwrap();
+        assert_eq!(
+            serial_log_boot_finished(&log),
+            Some(true),
+            "the marker must be found even when it is not in the log tail"
+        );
+
+        // A marker split across the 8 KiB read chunk boundary and one on a
+        // final unterminated line must both be found.
+        let split = dir.path().join("split.log");
+        let mut data = vec![b'a'; 8180];
+        data.extend_from_slice(b" Cloud-init finished at\n");
+        std::fs::write(&split, data).unwrap();
+        assert_eq!(serial_log_boot_finished(&split), Some(true));
+        std::fs::write(&split, b"Cloud-init finished at").unwrap();
+        assert_eq!(serial_log_boot_finished(&split), Some(true));
+
+        // A log exactly at the scan window boundary without the marker proves
+        // an unfinished boot; one byte more is indeterminate.
+        let at_limit = dir.path().join("at-limit.log");
+        let mut data = vec![b'y'; MAX_BOOT_MARKER_SCAN_BYTES as usize];
+        for byte in data.iter_mut().step_by(400) {
+            *byte = b'\n';
+        }
+        std::fs::write(&at_limit, data).unwrap();
+        assert_eq!(serial_log_boot_finished(&at_limit), Some(false));
+
+        // A log larger than the scan window without the marker (for example a
+        // rotated log whose boot prefix is gone) is indeterminate, never a
+        // cold-boot verdict.
+        let huge = dir.path().join("huge.log");
+        let mut data = vec![b'x'; MAX_BOOT_MARKER_SCAN_BYTES as usize + 1024];
+        for byte in data.iter_mut().step_by(500) {
+            *byte = b'\n';
+        }
+        std::fs::write(&huge, data).unwrap();
+        assert_eq!(serial_log_boot_finished(&huge), None);
+
+        // A marker in the inspected prefix still wins for a huge log.
+        let big_marked = dir.path().join("big-marked.log");
+        let mut data = Vec::new();
+        data.extend_from_slice(b"Cloud-init v. 25.1 finished at Thu, 31 Dec 2026 00:00:00 +0000\n");
+        data.extend(std::iter::repeat_n(
+            b'z',
+            MAX_BOOT_MARKER_SCAN_BYTES as usize + 1024,
+        ));
+        std::fs::write(&big_marked, data).unwrap();
+        assert_eq!(serial_log_boot_finished(&big_marked), Some(true));
+    }
+
+    #[test]
+    fn wait_for_ssh_running_refuses_to_boot_a_stopped_vm() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = config_with_assets(dir.path());
+        let manager = manager(config, dir.path());
+        let error = manager
+            .wait_for_ssh_running(Duration::ZERO)
+            .expect_err("a stopped VM must not be started by the non-booting wait");
+        assert!(error.to_string().contains("is not running"), "{error:#}");
+        assert!(
+            !manager.is_running(),
+            "the wait must not boot the VM itself"
+        );
+    }
+
+    #[test]
     fn running_state_ignores_a_forged_vm_binary() {
         let dir = tempfile::tempdir().unwrap();
         let mut config = config_with_assets(dir.path());
@@ -617,7 +1030,7 @@ mod tests {
             project: dir.path().join("project"),
             workspace: dir.path().join("project"),
             vm: "demo".into(),
-            harness: Harness::Shell,
+            harness: None,
             started_at: Utc::now(),
             vm_pid: std::process::id(),
             vm_binary: Some(PathBuf::from("/definitely/missing/cloud-hypervisor")),
@@ -629,6 +1042,7 @@ mod tests {
             membership: Vec::new(),
             guest_ip: None,
             ssh_user: None,
+            resumed: false,
         };
         std::fs::write(&paths.session, serde_json::to_string(&record).unwrap()).unwrap();
         assert!(

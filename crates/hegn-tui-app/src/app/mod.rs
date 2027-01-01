@@ -27,6 +27,7 @@ mod project;
 mod provision;
 mod quit;
 mod security;
+mod shell_dotfile;
 mod snapshots;
 mod state;
 mod terminal;

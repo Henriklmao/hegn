@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand};
 
 use hegn_agent::update::UpdateCategory;
-use hegn_config::Harness;
 use hegn_config::launch::Integration;
+use hegn_config::{Harness, Shell};
 use hegn_session::logs::DEFAULT_KEEP;
 
 #[derive(Debug, Parser)]
@@ -177,6 +177,11 @@ pub enum Commands {
     Update {
         #[command(subcommand)]
         command: UpdateCommands,
+    },
+    /// Manage the host shell dotfile of a VM.
+    Shell {
+        #[command(subcommand)]
+        command: ShellCommands,
     },
     /// Configure or inspect the host-enforced guest network guard.
     Network {
@@ -389,6 +394,55 @@ pub enum ForkModeArg {
     Worktree,
 }
 
+/// CLI mirror of the optional [`Harness`] with the legacy `shell` alias.
+///
+/// `--harness none` selects no harness explicitly; `--harness shell` remains a
+/// deprecated alias for it so existing scripts keep working. The login shell is
+/// chosen separately with `--shell`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum HarnessArg {
+    /// No coding-agent harness (default).
+    None,
+    /// Deprecated alias for `none`; use `--shell` to pick the login shell.
+    Shell,
+    Opencode,
+    ClaudeCode,
+    Codex,
+    Pi,
+    PrimeAgent,
+    Aider,
+    GeminiCli,
+}
+
+impl HarnessArg {
+    pub fn is_legacy_shell(self) -> bool {
+        matches!(self, Self::Shell)
+    }
+
+    /// Convert an explicit flag value into the resolved optional harness.
+    ///
+    /// The outer `Option` mirrors the flag's presence: an explicit value is
+    /// always `Some`, with `None` inside for `--harness none` and the legacy
+    /// `shell` alias.
+    pub fn harness_option(self) -> Option<Option<Harness>> {
+        Some(match self {
+            Self::None | Self::Shell => None,
+            Self::Opencode => Some(Harness::Opencode),
+            Self::ClaudeCode => Some(Harness::ClaudeCode),
+            Self::Codex => Some(Harness::Codex),
+            Self::Pi => Some(Harness::Pi),
+            Self::PrimeAgent => Some(Harness::PrimeAgent),
+            Self::Aider => Some(Harness::Aider),
+            Self::GeminiCli => Some(Harness::GeminiCli),
+        })
+    }
+
+    /// Resolve an explicit flag value to the effective harness.
+    pub fn into_harness(self) -> Option<Harness> {
+        self.harness_option().flatten()
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum VmCommands {
     /// List every VM, its state and exported member count.
@@ -397,9 +451,12 @@ pub enum VmCommands {
     /// Create a VM profile without booting it.
     Create {
         name: String,
-        /// Harness tool profile installed into this VM.
+        /// Harness tool profile installed into this VM (`none` for no agent).
         #[arg(long, value_enum)]
-        harness: Option<Harness>,
+        harness: Option<HarnessArg>,
+        /// Login shell installed in the VM (defaults to config.shell).
+        #[arg(long, value_enum)]
+        shell: Option<Shell>,
         /// Number of virtual CPUs (1–32).
         #[arg(long, value_name = "N")]
         vcpus: Option<u8>,
@@ -513,7 +570,7 @@ pub enum LegacyMappingCommands {
         #[arg(long)]
         name: Option<String>,
         #[arg(long, value_enum)]
-        harness: Option<Harness>,
+        harness: Option<HarnessArg>,
         /// Copy the project into the VM instead of exporting it directly.
         #[arg(long)]
         clone: bool,
@@ -529,7 +586,7 @@ pub enum LegacyMappingCommands {
         #[arg(long, default_value_t = 1)]
         count: usize,
         #[arg(long, value_enum)]
-        harness: Option<Harness>,
+        harness: Option<HarnessArg>,
         /// Only create the clones; do not boot them.
         #[arg(long)]
         no_start: bool,
@@ -539,7 +596,7 @@ pub enum LegacyMappingCommands {
         /// VM name, project name or project path.
         name: String,
         #[arg(long, value_enum)]
-        harness: Option<Harness>,
+        harness: Option<HarnessArg>,
         /// Start a temporary clone instead of the project itself.
         #[arg(long)]
         clone: bool,
@@ -792,6 +849,15 @@ impl From<UpdateCategoryArg> for UpdateCategory {
             UpdateCategoryArg::Toolchains => Self::Toolchains,
         }
     }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ShellCommands {
+    /// Copy the current shell dotfile to the guest over SSH and record it as applied.
+    Sync {
+        /// VM name, project name or project path.
+        name: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1139,7 +1205,68 @@ mod tests {
         match cli.command {
             Some(Commands::Vm {
                 command: VmCommands::Create { harness, .. },
-            }) => assert_eq!(harness, Some(Harness::Opencode)),
+            }) => assert_eq!(harness, Some(HarnessArg::Opencode)),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn harness_accepts_none_and_legacy_shell_and_shell_selects_login_shell() {
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "vm",
+            "create",
+            "x",
+            "--harness",
+            "none",
+            "--shell",
+            "zsh",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command: VmCommands::Create { harness, shell, .. },
+            }) => {
+                assert_eq!(harness, Some(HarnessArg::None));
+                assert_eq!(harness.unwrap().harness_option(), Some(None));
+                assert_eq!(shell, Some(Shell::Zsh));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from(["hegn", "vm", "create", "x", "--harness", "shell"]).unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command: VmCommands::Create { harness, .. },
+            }) => {
+                let harness = harness.expect("--harness shell parses");
+                assert_eq!(harness, HarnessArg::Shell);
+                assert!(harness.is_legacy_shell());
+                assert_eq!(harness.harness_option(), Some(None));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "hegn",
+            "vm",
+            "create",
+            "x",
+            "--harness",
+            "claude-code",
+            "--shell",
+            "fish",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Vm {
+                command: VmCommands::Create { harness, shell, .. },
+            }) => {
+                let harness = harness.expect("--harness claude-code parses");
+                assert_eq!(harness.harness_option(), Some(Some(Harness::ClaudeCode)));
+                assert!(!harness.is_legacy_shell());
+                assert_eq!(shell, Some(Shell::Fish));
+            }
             other => panic!("unexpected {other:?}"),
         }
     }
@@ -1262,6 +1389,9 @@ mod tests {
         );
         assert!(
             Cli::try_parse_from(["hegn", "vm", "create", "demo", "--harness", "unknown"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["hegn", "vm", "create", "demo", "--shell", "unknown"]).is_err()
         );
         // Harness and packages belong to `hegn vm create`; project creation
         // rejects the old project-level flags.
@@ -1455,6 +1585,17 @@ mod tests {
     }
 
     #[test]
+    fn parses_shell_sync_vm_selector() {
+        let cli = Cli::try_parse_from(["hegn", "shell", "sync", "demo"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Shell {
+                command: ShellCommands::Sync { name }
+            }) if name == "demo"
+        ));
+    }
+
+    #[test]
     fn parses_the_vm_control_plane() {
         let cli = Cli::try_parse_from(["hegn", "vm", "ls"]).unwrap();
         assert!(matches!(
@@ -1487,6 +1628,7 @@ mod tests {
                     VmCommands::Create {
                         name,
                         harness,
+                        shell,
                         vcpus,
                         memory,
                         packages,
@@ -1494,7 +1636,8 @@ mod tests {
                     },
             }) => {
                 assert_eq!(name, "rust");
-                assert_eq!(harness, Some(Harness::Opencode));
+                assert_eq!(harness, Some(HarnessArg::Opencode));
+                assert!(shell.is_none());
                 assert_eq!(vcpus, Some(8));
                 assert_eq!(memory, Some(16_384));
                 assert_eq!(

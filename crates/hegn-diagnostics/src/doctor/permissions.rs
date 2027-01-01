@@ -220,6 +220,7 @@ fn roots(config: &Config) -> Vec<PathBuf> {
         config.vms_dir.clone(),
         config.templates_dir.clone(),
         config.profiles_dir.clone(),
+        config.shell_dir.clone(),
         config.kernel_image.clone(),
         config.rootfs_image.clone(),
     ];
@@ -562,6 +563,7 @@ mod tests {
             vms_dir: dir.join("vms"),
             templates_dir: dir.join("templates"),
             profiles_dir: dir.join("config/hegn/profiles"),
+            shell_dir: dir.join("config/hegn/shell"),
             kernel_image: dir.join("images/kernel"),
             rootfs_image: dir.join("images/rootfs"),
             ..Config::default()
@@ -570,6 +572,27 @@ mod tests {
 
     fn unprivileged() -> bool {
         (unsafe { libc::geteuid() }) != 0
+    }
+
+    #[test]
+    fn shell_dir_is_audited_even_outside_the_config_parent() {
+        if !unprivileged() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = config(dir.path());
+        config.shell_dir = dir.path().join("separate/shell");
+        fs::create_dir_all(&config.shell_dir).unwrap();
+        let path = config.shell_dir.join("bashrc");
+        fs::write(&path, "export TEST=1\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let found = audit(&config);
+        assert!(
+            found.problems.iter().any(|problem| problem.path == path),
+            "{found:?}"
+        );
+        assert!(found.detail().contains("bashrc"), "{}", found.detail());
     }
 
     #[test]

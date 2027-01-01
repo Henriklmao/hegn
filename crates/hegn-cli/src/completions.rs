@@ -20,8 +20,7 @@ pub use hegn_completions::{
     existing_install_path, is_installed, status_all, user_install_path,
 };
 
-use super::args::{Cli, CompletionValueKind};
-use hegn_config::Harness;
+use super::args::{Cli, CompletionValueKind, HarnessArg};
 
 /// Generate the completion script for `shell` from the `hegn` CLI definition.
 pub fn generate(shell: CompletionShell) -> String {
@@ -129,7 +128,11 @@ fn arg_path_kind(arg: &Arg) -> PathKind {
 
 /// Dynamic values for a command path and argument.
 fn dynamic_kind(path: &[String], arg: &Arg) -> Option<CompletionValueKind> {
-    if arg.get_value_parser().type_id() == std::any::TypeId::of::<Harness>() {
+    let value_type = arg.get_value_parser().type_id();
+    // Only `HarnessArg` accepts the optional `none` value; plain `Harness`
+    // arguments (profile show/path) use their static ValueEnum candidates so
+    // completion never advertises a value clap rejects.
+    if value_type == std::any::TypeId::of::<HarnessArg>() {
         return Some(CompletionValueKind::Harnesses);
     }
 
@@ -144,6 +147,7 @@ fn dynamic_kind(path: &[String], arg: &Arg) -> Option<CompletionValueKind> {
             let second = path.get(1).map(String::as_str);
             match (first, second) {
                 ("vm", Some(sub)) if sub != "create" => return Some(CompletionValueKind::Vms),
+                ("shell", Some("sync")) => return Some(CompletionValueKind::Selectors),
                 ("snapshot", Some("restore" | "delete" | "show")) => {
                     return Some(CompletionValueKind::Snapshots);
                 }
@@ -1391,6 +1395,15 @@ mod tests {
             dynamic_kind(&["vm".to_string(), "create".to_string()], harness),
             Some(CompletionValueKind::Harnesses)
         );
+        let shell = vm_create
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("shell"))
+            .expect("vm create --shell");
+        assert_eq!(
+            dynamic_kind(&["vm".to_string(), "create".to_string()], shell),
+            None,
+            "--shell uses static ValueEnum candidates"
+        );
         let profile = vm_create
             .get_arguments()
             .find(|arg| arg.get_long() == Some("profile"))
@@ -1398,6 +1411,33 @@ mod tests {
         assert_eq!(
             dynamic_kind(&["vm".to_string(), "create".to_string()], profile),
             Some(CompletionValueKind::Profiles)
+        );
+
+        let profile_cmd = cmd.find_subcommand("profile").expect("profile");
+        let show = profile_cmd.find_subcommand("show").expect("profile show");
+        let profile_harness = show
+            .get_arguments()
+            .find(|arg| arg.get_id().as_str() == "harness")
+            .expect("profile show harness");
+        assert_eq!(
+            dynamic_kind(
+                &["profile".to_string(), "show".to_string()],
+                profile_harness
+            ),
+            None,
+            "plain Harness arguments use static agent candidates without none"
+        );
+        let profile_candidates: Vec<String> = arg_possible_values(profile_harness)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(
+            profile_candidates.contains(&"opencode".to_string()),
+            "{profile_candidates:?}"
+        );
+        assert!(
+            !profile_candidates.contains(&"none".to_string()),
+            "{profile_candidates:?}"
         );
     }
 

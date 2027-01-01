@@ -31,9 +31,10 @@ pub use self::tools::resolve_qemu_img;
 pub use self::tools::{
     CLOUD_HYPERVISOR_FALLBACKS, CLOUD_HYPERVISOR_STATIC, QEMU_IMG_FALLBACKS, VIRTIOFSD_FALLBACKS,
 };
+pub use self::types::harness_serde;
 pub use self::types::{
     BackendKind, FileManagerMode, Harness, LocalEndpoint, NetworkMode, QuitAction, RootfsFormat,
-    SecurityMode, VirtiofsSandbox,
+    SecurityMode, Shell, VirtiofsSandbox,
 };
 pub use self::updates::{BackupMode, EffectiveUpdates, UpdateConfig, UpdateMode, VmUpdates};
 pub use self::validate::{
@@ -128,8 +129,16 @@ pub struct Config {
     pub max_projects_per_vm: u32,
     pub virtiofs_sandbox: VirtiofsSandbox,
     pub backend: BackendKind,
-    /// Harness launched when a project is opened.
-    pub harness: Harness,
+    /// Optional harness launched when a project is opened. `None` means no
+    /// coding agent is installed or launched.
+    #[serde(default, with = "harness_serde")]
+    pub harness: Option<Harness>,
+    /// Default login shell for new VMs and the shell whose dotfile is synced
+    /// from `shell_dir`.
+    pub shell: Shell,
+    /// Directory holding the host shell dotfiles (`bashrc`, `zshrc`,
+    /// `config.fish`). Defaults to `~/.config/hegn/shell`.
+    pub shell_dir: PathBuf,
     /// File manager used to open a VM's mounted filesystem. `"auto"` (the
     /// default) means `xdg-open`; any other value is a program name plus
     /// optional arguments, analogous to `$EDITOR`.
@@ -183,7 +192,8 @@ impl Config {
     /// exercised in CI without touching the user's real directories:
     /// `HEGN_PROJECTS_ROOT`, `HEGN_STATE_DIR`, `HEGN_SNAPSHOTS_DIR`,
     /// `HEGN_VMS_DIR` (with the deprecated `HEGN_INSTANCES_DIR` fallback),
-    /// `HEGN_TEMPLATES_DIR`, `HEGN_CLOUD_HYPERVISOR_BIN`, `HEGN_VIRTIOFSD_BIN`,
+    /// `HEGN_TEMPLATES_DIR`, `HEGN_PROFILES_DIR`, `HEGN_SHELL_DIR`,
+    /// `HEGN_CLOUD_HYPERVISOR_BIN`, `HEGN_VIRTIOFSD_BIN`,
     /// `HEGN_KERNEL_IMAGE`, `HEGN_ROOTFS_IMAGE` and `HEGN_FILE_MANAGER`.
     ///
     /// Deprecated keys (`instances_dir`, `shared_tag`, `guest_mount`) still
@@ -267,6 +277,7 @@ impl Config {
             ("snapshots_dir", &self.snapshots_dir),
             ("vms_dir", &self.vms_dir),
             ("profiles_dir", &self.profiles_dir),
+            ("shell_dir", &self.shell_dir),
             ("templates_dir", &self.templates_dir),
             ("projects_root", &self.projects_root),
         ] {
@@ -277,6 +288,7 @@ impl Config {
             &self.snapshots_dir,
             &self.vms_dir,
             &self.profiles_dir,
+            &self.shell_dir,
         ] {
             fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
@@ -564,11 +576,64 @@ root_device = "/dev/vda"
         config.validate().unwrap();
         assert_eq!(config.vcpus, 4);
         assert_eq!(config.memory_mib, 4096);
-        assert_eq!(config.harness, Harness::Opencode);
+        assert_eq!(config.harness, Some(Harness::Opencode));
         assert_eq!(config.backend, BackendKind::CloudHypervisor);
         assert_eq!(config.rootfs_format, RootfsFormat::Raw);
         assert_eq!(config.root_device, "/dev/vda");
         assert_eq!(config.projects_root, Config::default().projects_root);
+    }
+
+    #[test]
+    fn legacy_shell_and_none_harness_values_load_as_none() {
+        for raw in [
+            "harness = \"shell\"\n",
+            "harness = \"none\"\n",
+            "harness = \"\"\n",
+            "vcpus = 4\n",
+        ] {
+            let (_dir, path) = temp_config(raw);
+            let config = Config::load_from(&path).unwrap();
+            assert_eq!(config.harness, None, "{raw:?}");
+            config.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn harness_serializes_none_and_named_agents() {
+        let mut config = Config::default();
+        let raw = toml::to_string_pretty(&config).unwrap();
+        assert!(raw.contains("harness = \"none\""), "{raw}");
+        assert!(raw.contains("shell = \"bash\""), "{raw}");
+        assert!(raw.contains("shell_dir = "), "{raw}");
+
+        config.harness = Some(Harness::Codex);
+        let raw = toml::to_string_pretty(&config).unwrap();
+        assert!(raw.contains("harness = \"codex\""), "{raw}");
+        let parsed: Config = toml::from_str(&raw).unwrap();
+        assert_eq!(parsed.harness, Some(Harness::Codex));
+        assert_eq!(parsed, config);
+    }
+
+    #[test]
+    fn old_config_without_shell_fields_uses_bash_and_default_shell_dir() {
+        let (_dir, path) = temp_config("vcpus = 4\n");
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.shell, Shell::Bash);
+        assert_eq!(config.shell_dir, Config::default().shell_dir);
+        assert!(config.shell_dir.ends_with("hegn/shell"));
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn shell_and_shell_dir_parse_from_toml() {
+        let (_dir, path) = temp_config(
+            "shell = \"fish\"\nshell_dir = \"/data/hegn/shell\"\nharness = \"claude-code\"\n",
+        );
+        let config = Config::load_from(&path).unwrap();
+        assert_eq!(config.shell, Shell::Fish);
+        assert_eq!(config.shell_dir, PathBuf::from("/data/hegn/shell"));
+        assert_eq!(config.harness, Some(Harness::ClaudeCode));
+        config.validate().unwrap();
     }
 
     #[test]
@@ -618,22 +683,26 @@ quit_action = "suspend"
         config.vms_dir = dir.path().join("vms");
         config.templates_dir = dir.path().join("templates");
         config.profiles_dir = dir.path().join("profiles");
+        config.shell_dir = dir.path().join("shell");
         config.projects_root = dir.path().join("projects");
         config.ensure_dirs().unwrap();
-        assert_eq!(
-            fs::metadata(&config.profiles_dir)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        assert!(
-            config
-                .protected_paths()
-                .iter()
-                .any(|path| path == &config.profiles_dir)
-        );
+        for path in [
+            config.profiles_dir.clone(),
+            config.shell_dir.clone(),
+            config.state_dir.clone(),
+            config.snapshots_dir.clone(),
+            config.vms_dir.clone(),
+        ] {
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o700,
+                "{} must be private",
+                path.display()
+            );
+        }
+        let protected = config.protected_paths();
+        assert!(protected.iter().any(|path| path == &config.profiles_dir));
+        assert!(protected.iter().any(|path| path == &config.shell_dir));
     }
 
     #[test]
@@ -699,12 +768,14 @@ quit_action = "suspend"
         config.vms_dir = dir.path().join("vms");
         config.templates_dir = dir.path().join("templates");
         config.profiles_dir = dir.path().join("profiles");
+        config.shell_dir = dir.path().join("shell");
         config.projects_root = dir.path().join("projects");
         config.ensure_dirs().unwrap();
         for path in [
             config.logs_dir(),
             config.state_dir.clone(),
             config.snapshots_dir.clone(),
+            config.shell_dir.clone(),
         ] {
             let mode = fs::metadata(path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700);
@@ -725,6 +796,7 @@ quit_action = "suspend"
         config.vms_dir = dir.path().join("vms");
         config.templates_dir = dir.path().join("templates");
         config.profiles_dir = dir.path().join("profiles");
+        config.shell_dir = dir.path().join("shell");
         config.projects_root = dir.path().join("projects");
         let err = config.ensure_dirs().unwrap_err().to_string();
         assert!(err.contains("symlinked"), "{err}");
@@ -745,6 +817,7 @@ quit_action = "suspend"
             config.vms_dir = dir.path().join("vms");
             config.templates_dir = dir.path().join("templates");
             config.profiles_dir = dir.path().join("profiles");
+            config.shell_dir = dir.path().join("shell");
             config.projects_root = dir.path().join("projects");
             let expected = format!("refusing symlinked {setting} {}", link.display());
             if setting == "templates_dir" {
@@ -834,7 +907,7 @@ quit_action = "suspend"
         let path = dir.path().join("hegn/config.toml");
         let mut config = Config::default();
         config.projects_root = dir.path().join("projects");
-        config.harness = Harness::Codex;
+        config.harness = Some(Harness::Codex);
         config.save_to(&path).unwrap();
         let loaded = Config::load_from(&path).unwrap();
         assert_eq!(loaded, config);

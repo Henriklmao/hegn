@@ -170,7 +170,8 @@ mod tests {
         app.projects[0].path = path.clone();
         app.vms = vec![hegn_vm::registry::VmSummary {
             name: "rust".into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 2,
             project: path.clone(),

@@ -198,7 +198,8 @@ mod tests {
     fn summary(app: &App) -> VmSummary {
         VmSummary {
             name: "rust".into(),
-            harness: Harness::Opencode,
+            harness: Some(Harness::Opencode),
+            shell: hegn_config::Shell::Bash,
             primary: Some("parser".into()),
             members: 2,
             project: PathBuf::from("/projects/parser"),

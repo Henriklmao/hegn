@@ -50,14 +50,80 @@ impl RootfsFormat {
     }
 }
 
-/// A coding harness that can be launched inside the VM.
+/// Login shell installed in the VM and used for SSH and serial sessions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lowercase")]
+pub enum Shell {
+    #[default]
+    Bash,
+    Zsh,
+    Fish,
+}
+
+impl Shell {
+    pub const ALL: [Self; 3] = [Self::Bash, Self::Zsh, Self::Fish];
+
+    /// Stable TOML/CLI spelling.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Self::Bash => "bash",
+            Self::Zsh => "zsh",
+            Self::Fish => "fish",
+        }
+    }
+
+    /// Human-readable label for settings UIs.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bash => "Bash",
+            Self::Zsh => "Zsh",
+            Self::Fish => "Fish",
+        }
+    }
+
+    /// apt package needed for this shell, if it is not installed by default.
+    pub fn package(self) -> Option<&'static str> {
+        match self {
+            Self::Bash => None,
+            Self::Zsh => Some("zsh"),
+            Self::Fish => Some("fish"),
+        }
+    }
+
+    /// Absolute path of the shell binary in the guest.
+    pub fn login_path(self) -> &'static str {
+        match self {
+            Self::Bash => "/bin/bash",
+            Self::Zsh => "/usr/bin/zsh",
+            Self::Fish => "/usr/bin/fish",
+        }
+    }
+
+    /// File name of the shell's startup dotfile in `shell_dir`.
+    pub fn dotfile(self) -> &'static str {
+        match self {
+            Self::Bash => "bashrc",
+            Self::Zsh => "zshrc",
+            Self::Fish => "config.fish",
+        }
+    }
+
+    /// Destination of the dotfile relative to the guest user's home directory.
+    pub fn guest_rc_path(self) -> &'static str {
+        match self {
+            Self::Bash => ".bashrc",
+            Self::Zsh => ".zshrc",
+            Self::Fish => ".config/fish/config.fish",
+        }
+    }
+}
+
+/// A coding harness that can be launched inside the VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 #[value(rename_all = "kebab-case")]
 pub enum Harness {
-    /// The user's login shell. Good for manual exploration.
-    #[default]
-    Shell,
     Opencode,
     ClaudeCode,
     Codex,
@@ -68,8 +134,7 @@ pub enum Harness {
 }
 
 impl Harness {
-    pub const ALL: [Self; 8] = [
-        Self::Shell,
+    pub const ALL: [Self; 7] = [
         Self::Opencode,
         Self::ClaudeCode,
         Self::Codex,
@@ -82,7 +147,6 @@ impl Harness {
     /// Stable file-name fragment for per-harness profile templates.
     pub fn slug(self) -> &'static str {
         match self {
-            Self::Shell => "shell",
             Self::Opencode => "opencode",
             Self::ClaudeCode => "claude-code",
             Self::Codex => "codex",
@@ -96,7 +160,6 @@ impl Harness {
     /// The executable that is launched for this harness.
     pub fn command(self) -> &'static str {
         match self {
-            Self::Shell => "shell",
             Self::Opencode => "opencode",
             Self::ClaudeCode => "claude",
             Self::Codex => "codex",
@@ -109,7 +172,6 @@ impl Harness {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Shell => "shell",
             Self::Opencode => "OpenCode",
             Self::ClaudeCode => "Claude Code",
             Self::Codex => "Codex",
@@ -124,17 +186,7 @@ impl Harness {
     /// preset starts from the same base tool set and then adds the runtime the
     /// harness actually needs; `extra_packages` is unioned on top.
     pub fn packages(self) -> &'static [&'static str] {
-        const BASE: &[&str] = &[
-            "git",
-            "curl",
-            "ca-certificates",
-            "ripgrep",
-            "fd-find",
-            "less",
-            "jq",
-        ];
         match self {
-            Self::Shell => BASE,
             Self::Opencode | Self::ClaudeCode | Self::Codex | Self::Pi | Self::GeminiCli => &[
                 "git",
                 "curl",
@@ -178,7 +230,6 @@ impl Harness {
     /// Short description used by the create form and CLI output.
     pub fn preset_summary(self) -> &'static str {
         match self {
-            Self::Shell => "base CLI tools",
             Self::Opencode => "Node 22 + OpenCode CLI",
             Self::ClaudeCode => "Node 22 + Claude Code CLI",
             Self::Codex => "Node 22 + Codex CLI",
@@ -202,7 +253,6 @@ impl Harness {
     /// names never become shell fragments.
     pub fn install_commands(self) -> &'static [&'static str] {
         match self {
-            Self::Shell => &[],
             // `--force` makes a repeat run (e.g. after `hegn vm apply`
             // re-provisions the existing rootfs) replace an already installed
             // global binary instead of failing with npm's EEXIST error.
@@ -230,6 +280,73 @@ impl Harness {
                 &["npm install --global --force --no-fund --no-audit @google/gemini-cli"]
             }
         }
+    }
+}
+
+/// Serde adapter for `Option<Harness>` fields.
+///
+/// Serializes `Some(harness)` as its kebab-case slug and `None` as `"none"`.
+/// When deserializing, the legacy value `"shell"` (and `""`) maps to `None` so
+/// existing configurations keep loading after the shell moved into its own
+/// setting. Works for any self-describing serde format, including TOML and
+/// JSON.
+pub mod harness_serde {
+    use super::Harness;
+    use serde::Serializer;
+    use serde::de::{self, Deserializer, Visitor};
+    use std::fmt;
+
+    pub fn serialize<S>(value: &Option<Harness>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match value {
+            Some(harness) => serializer.serialize_str(harness.slug()),
+            None => serializer.serialize_str("none"),
+        }
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<Harness>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct HarnessVisitor;
+
+        impl<'de> Visitor<'de> for HarnessVisitor {
+            type Value = Option<Harness>;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a harness name or \"none\"")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: de::Error,
+            {
+                match value {
+                    "none" | "shell" | "" => return Ok(None),
+                    _ => {}
+                }
+                for harness in Harness::ALL {
+                    if harness.slug() == value {
+                        return Ok(Some(harness));
+                    }
+                }
+                const ALLOWED: &[&str] = &[
+                    "none",
+                    "opencode",
+                    "claude-code",
+                    "codex",
+                    "pi",
+                    "prime-agent",
+                    "aider",
+                    "gemini-cli",
+                ];
+                Err(E::unknown_variant(value, ALLOWED))
+            }
+        }
+
+        deserializer.deserialize_str(HarnessVisitor)
     }
 }
 
@@ -462,6 +579,130 @@ mod tests {
             joined.contains("rm -f /var/lib/hegn/prime-agent.sh"),
             "{joined}"
         );
+    }
+
+    #[test]
+    fn shell_defaults_to_bash_and_exposes_paths() {
+        assert_eq!(Shell::default(), Shell::Bash);
+        assert_eq!(Shell::ALL.len(), 3);
+
+        let cases = [
+            (
+                Shell::Bash,
+                "bash",
+                "Bash",
+                None,
+                "/bin/bash",
+                "bashrc",
+                ".bashrc",
+            ),
+            (
+                Shell::Zsh,
+                "zsh",
+                "Zsh",
+                Some("zsh"),
+                "/usr/bin/zsh",
+                "zshrc",
+                ".zshrc",
+            ),
+            (
+                Shell::Fish,
+                "fish",
+                "Fish",
+                Some("fish"),
+                "/usr/bin/fish",
+                "config.fish",
+                ".config/fish/config.fish",
+            ),
+        ];
+        for (shell, slug, label, package, login_path, dotfile, guest_rc) in cases {
+            assert_eq!(shell.slug(), slug);
+            assert_eq!(shell.label(), label);
+            assert_eq!(shell.package(), package);
+            assert_eq!(shell.login_path(), login_path);
+            assert_eq!(shell.dotfile(), dotfile);
+            assert_eq!(shell.guest_rc_path(), guest_rc);
+        }
+    }
+
+    /// TOML documents are tables, so a bare enum value needs a wrapper key.
+    #[derive(Debug, Deserialize, Serialize)]
+    struct ShellWrapper {
+        #[serde(default)]
+        shell: Shell,
+    }
+
+    #[test]
+    fn shell_serde_defaults_to_bash_and_roundtrips_lowercase() {
+        let parsed: ShellWrapper = toml::from_str("").unwrap();
+        assert_eq!(parsed.shell, Shell::Bash);
+
+        for shell in Shell::ALL {
+            let raw = format!("shell = \"{}\"", shell.slug());
+            let parsed: ShellWrapper = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.shell, shell);
+            assert_eq!(
+                toml::to_string(&ShellWrapper { shell }).unwrap().trim(),
+                raw
+            );
+        }
+        let err = toml::from_str::<ShellWrapper>("shell = \"tcsh\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant"), "{err}");
+    }
+
+    /// Wrapper mirroring the `Option<Harness>` fields in the configuration.
+    #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
+    struct HarnessWrapper {
+        #[serde(default, with = "harness_serde")]
+        harness: Option<Harness>,
+    }
+
+    #[test]
+    fn harness_serde_roundtrips_agents_and_none() {
+        let empty: HarnessWrapper = toml::from_str("").unwrap();
+        assert_eq!(empty.harness, None);
+
+        let none: HarnessWrapper = toml::from_str("harness = \"none\"").unwrap();
+        assert_eq!(none.harness, None);
+        assert_eq!(
+            toml::to_string(&HarnessWrapper { harness: None })
+                .unwrap()
+                .trim(),
+            "harness = \"none\""
+        );
+
+        for harness in Harness::ALL {
+            let raw = format!("harness = \"{}\"", harness.slug());
+            let parsed: HarnessWrapper = toml::from_str(&raw).unwrap();
+            assert_eq!(parsed.harness, Some(harness));
+            assert_eq!(
+                toml::to_string(&HarnessWrapper {
+                    harness: Some(harness)
+                })
+                .unwrap()
+                .trim(),
+                raw
+            );
+        }
+    }
+
+    #[test]
+    fn harness_serde_maps_legacy_shell_and_empty_to_none() {
+        for legacy in ["shell", ""] {
+            let parsed: HarnessWrapper =
+                toml::from_str(&format!("harness = \"{legacy}\"")).unwrap();
+            assert_eq!(parsed.harness, None, "{legacy:?}");
+        }
+
+        let err = toml::from_str::<HarnessWrapper>("harness = \"bogus\"")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown variant"), "{err}");
+        for allowed in ["none", "opencode", "claude-code", "gemini-cli"] {
+            assert!(err.contains(allowed), "{err}");
+        }
     }
 
     /// TOML documents are tables, so a bare enum value needs a wrapper key.

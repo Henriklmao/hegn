@@ -19,10 +19,10 @@ must keep, and how it fails. User documentation starts at
   optional checkpoint/idle/shutdown/update workers (`__autosnapshot`,
   `__idlewatch`, `__shutdown-checkpoint`, `__updatewatch`) and `ssh` (one per
   interactive session).
-- **State:** config in `~/.config/hegn/`; private project registry and serial
-  logs in `~/.local/state/hegn/`; VMs, snapshots and images in
-  `~/.local/share/hegn/`. Runtime sockets live in `<vm>/run/` (mode `0700`).
-  Details in [§3](#3-runtime-topology).
+- **State:** config, profiles and shell dotfiles in `~/.config/hegn/`; private
+  project registry and serial logs in `~/.local/state/hegn/`; VMs, snapshots and
+  images in `~/.local/share/hegn/`. Runtime sockets live in `<vm>/run/` (mode
+  `0700`). Details in [§3](#3-runtime-topology).
 - **Access:** `hegn attach` (and `hegn open`) use SSH over a per-VM control
   TAP. `--serial` selects the serial console, which is the boot, provisioning
   and recovery channel. There is no automatic fallback between the two.
@@ -43,8 +43,10 @@ must keep, and how it fails. User documentation starts at
 | One sandboxed virtiofsd per project | `crates/hegn-vm/src/virtiofs/` |
 | Host network guard (TAPs, nftables) | `crates/hegn-network/src/` |
 | Snapshot metadata and boot fingerprint | `crates/hegn-session/src/snapshot/`, `crates/hegn-vm/src/manager/snapshot.rs` |
-| SSH attach | `crates/hegn-session/src/ssh/` |
+| SSH attach and shell dotfile upload | `crates/hegn-session/src/ssh/` (`SshTarget::upload_shell_dotfile`) |
+| Shell-neutral guest commands | `crates/hegn-session/src/shell.rs` |
 | Serial relay, logs, attach bar, console | `crates/hegn-session/src/relay/`, `crates/hegn-session/src/logs/`, `crates/hegn-session/src/attach_bar/`, `crates/hegn-vm/src/console/` |
+| Shell selection, dotfile state and sync | `crates/hegn-config/src/types.rs` (`Shell`), `crates/hegn-agent/src/shell_dotfiles.rs` |
 | Harness profiles and skills | `crates/hegn-agent/src/profile/` |
 | Guest provisioning script | `crates/hegn-agent/src/provision/` |
 | Guest update plan, protocol, helper script | `crates/hegn-agent/src/update/` (`model.rs`, `protocol.rs`, `control.rs`, `plan.rs`, `script.rs`) |
@@ -96,9 +98,11 @@ HOST (Linux, KVM)
     │    ├─ crates/hegn-config/src/pins.rs   pinned kernel/rootfs, SHA-256
     │    ├─ crates/hegn-images/              asset status, download, verify, rootfs growth
     │    ├─ crates/hegn-session/src/relay/   detached serial relay + log
-    │    ├─ crates/hegn-session/src/ssh/     per-VM key, known_hosts, OpenSSH argv
+    │    ├─ crates/hegn-session/src/ssh/     per-VM key, known_hosts, OpenSSH argv, dotfile upload
+    │    ├─ crates/hegn-session/src/shell.rs shell-neutral guest commands
     │    ├─ crates/hegn-session/src/snapshot/ metadata, fingerprint, restore selection
-    │    ├─ crates/hegn-agent/src/profile/   harness profiles, skill copies
+    │    ├─ crates/hegn-agent/src/profile/   harness profiles, skill copies (env.sh, env.fish)
+    │    ├─ crates/hegn-agent/src/shell_dotfiles.rs  host shell dotfiles + per-VM state
     │    └─ crates/hegn-network/             control and data TAP pools, nftables
     └─ crates/hegn-diagnostics/src/doctor/   shared prerequisite checks and setup plan
 
@@ -170,7 +174,7 @@ lets the children outlive it. It forgets the `Child` handles only after
 | `console.sock` | Relay socket used by the TUI and `--serial` attach |
 | `virtiofs-<i>.sock`, `profile-virtiofs.sock` | vhost-user sockets per member and for the profile |
 | `*.pid` | Last known pids: VMM, relay, each virtiofsd, profile daemon, autosave, idle, update worker (`updatewatch.pid`) |
-| `session.json` | Session record (`guest_ip`, `ssh_user`, pids, start time) |
+| `session.json` | Session record (`guest_ip`, `ssh_user`, pids, start time, `resumed` for snapshot restores) |
 | `membership.json` | Members exported by this boot (tag, path, guest path, read-only, kind) |
 | `cloud-init.img` | NoCloud seed; public boot configuration only |
 | `cloud-hypervisor.log`, `console-relay.log`, `autosave.log`, `updatewatch.log` | Process stderr and VMM log |
@@ -200,16 +204,18 @@ after `vm stop`.
 | --- | --- | --- |
 | `~/.config/hegn/config.toml` | User config | user default |
 | `~/.config/hegn/profiles/` | Per-harness profile templates and `configs/<slug>.toml` | files `0600` |
+| `~/.config/hegn/shell/` | Host shell dotfiles: `bashrc`, `zshrc`, `config.fish` | dir `0700`; files user default |
 | `~/.config/hegn/templates/` | `AGENTS.md` templates | user default |
 | `~/.local/state/hegn/projects.toml` | Private project registry (membership, read-only, kind, lineage) | `0600`, lock beside it |
 | `~/.local/state/hegn/logs/` | Serial logs | `0700`, files `0600` |
 | `~/.local/state/hegn/state.json` | Recent and hidden projects | user default |
 | `~/.local/state/hegn/host-tools.json` | Cached read-only host tool update report | `0600`, read up to 256 KiB |
 | `~/.local/share/hegn/snapshots/` | Completed snapshots; `.staging/` is the only VMM write path | `0700`, files `0600` |
-| `~/.local/share/hegn/vms/<vm>/` | `vm.toml`, `run/`, `ssh/`, private rootfs, `backups/`, `updates.json`, `base-image.json`, `profile/bundle/`, `workspaces/` | `0700` |
+| `~/.local/share/hegn/vms/<vm>/` | `vm.toml`, `run/`, `ssh/`, private rootfs, `backups/`, `updates.json`, `base-image.json`, `shell-dotfiles.json`, `profile/bundle/`, `workspaces/` | `0700` |
 | `~/.local/share/hegn/vms/<vm>/backups/` | Pre-update reflink rootfs backups | dir `0700`, files `0600` |
 | `~/.local/share/hegn/vms/<vm>/updates.json` | Persisted update state, fingerprint, epoch and last apply | `0600`, read up to 256 KiB |
 | `~/.local/share/hegn/vms/<vm>/base-image.json` | Base image provenance record | `0600`, read up to 32 KiB |
+| `~/.local/share/hegn/vms/<vm>/shell-dotfiles.json` | Per-shell shell-dotfile decision state (hash, applied/skipped, user, target) | `0600`, atomic, symlink-safe |
 | `~/.local/share/hegn/vms/<vm>/profile/bundle/control/` | Guest update control files | dir `0700` |
 | `~/.local/share/hegn/vms/<vm>/ssh/` | Client key, public key, `known_hosts`; never exported | dir `0700`, key `0600` |
 | `~/.local/share/hegn/images/` | Kernel and rootfs | files `0600` |
@@ -227,7 +233,7 @@ Every path can be overridden in `config.toml` or by environment variables
 | `crates/hegn/` | Binary entry point and thin facade over the domain crates | Keeps the `hegn` binary and historic facade re-exports stable |
 | `crates/hegn-cli/` | Clap surface, per-command handlers, text/JSON output, completion script generation | Every TUI operation has a CLI form; hidden `instance` only prints the v2 mapping |
 | `crates/hegn-completions/` | Shell detection, install paths and completion install helpers | Script generation stays in `hegn-cli`; `hegn-tui` does not depend on the CLI |
-| `crates/hegn-config/` | Schema, defaults, env overrides, validation, presets, launch schema, update policy (`updates.rs`), pins + `PIN_HISTORY`, constants; the settings editor lives in `hegn-tui-app` | Unknown keys rejected; HTTPS URLs and 64-hex SHA-256 only; `updates.rs` validates `1..=720` intervals and `1..=5` backup retention; per-VM overrides inherit global values |
+| `crates/hegn-config/` | Schema, defaults, env overrides, validation, presets, launch schema, update policy (`updates.rs`), pins + `PIN_HISTORY`, constants; `Shell` enum with package/login-path/dotfile/guest-rc-path helpers; `harness_serde` for `Option<Harness>`; the settings editor lives in `hegn-tui-app` | Unknown keys rejected; HTTPS URLs and 64-hex SHA-256 only; legacy `harness = "shell"` and empty strings deserialize as `None`; `updates.rs` validates `1..=720` intervals and `1..=5` backup retention; per-VM overrides inherit global values |
 | `crates/hegn-project/` | Discovery, create, import, clone, fork, assign, delete, resolve, git summaries, session state | Registry is authoritative; import only creates a symlink; dangerous targets refused |
 | `crates/hegn-project/src/registry.rs` | Private `projects.toml` (version 2) | `0600`, `O_NOFOLLOW`, atomic writes, `flock`; unique names and paths; no nesting except a named worktree |
 | `crates/hegn-project/src/workspace.rs` | Clone and worktree forks | Clone is `git clone --local` under `vms/<vm>/workspaces/`; worktree must be a real member of its writable parent |
@@ -236,11 +242,12 @@ Every path can be overridden in `config.toml` or by environment variables
 | `crates/hegn-config/src/vm/` | `vm.toml` model (version 2) and `VmStore` | Name becomes a path component and is validated; `0600`, `O_NOFOLLOW`, atomic writes |
 | `crates/hegn-vm/src/manager/` | Lifecycle, lock, boot plan, membership manifest, session record, autosave, idle, repair, update orchestration/state/backups/worker | One lifecycle lock per VM plus separate `run/update.lock`; preflight before spawn; every error path kills all daemons; backups are reflink-only and private |
 | `crates/hegn-vm/src/hypervisor/` | Typed REST client over `/api/v1` | Frames by `Content-Length` or chunked encoding; bounded responses; pause, resume, info, snapshot only |
-| `crates/hegn-cloud-init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block, guest update helper install | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud; `SEED_VERSION` 20 binds update plan/helper into seed identity |
+| `crates/hegn-cloud-init/` | NoCloud seed, user-data, netplan, sshd drop-in, mount block, guest update helper install, POSIX and fish guest snippets | FAT volume `CIDATA`; public-key-only sshd; no private keys in the seed; mount failures are loud; `SEED_VERSION` 21 binds update plan/helper, selected shell and fish snippets into seed identity |
 | `crates/hegn-vm/src/virtiofs/` | virtiofsd argv and process construction | One daemon per member; directory canonicalized; always sandboxed; `--cache never` |
 | `crates/hegn-images/src/rootfs/` | Per-VM disk growth and provenance recording | Sparse raw growth; qcow2 virtual size grown in place; floor of 16 GiB; new copy writes `base-image.json` |
 | `crates/hegn-images/` | Streaming download, SHA-256 verify, install, asset status, provenance and pin-update planning | Pins live in `hegn-config`; HTTPS only; checksum before rename; 4 GiB cap; no overwrite without `--force`; pin update never touches customized values; config backups `0600` |
-| `crates/hegn-session/src/ssh/` | Per-VM OpenSSH identity and fixed client argv | `-F /dev/null`, `IdentitiesOnly`, per-VM `known_hosts`, `BatchMode`, no agent or TCP forwarding; no serial fallback |
+| `crates/hegn-session/src/ssh/` | Per-VM OpenSSH identity, fixed client argv and one-shot shell dotfile upload | `-F /dev/null`, `IdentitiesOnly`, per-VM `known_hosts`, `BatchMode`, no agent or TCP forwarding; no serial fallback; upload writes stdin through a static `/bin/sh` wrapper |
+| `crates/hegn-session/src/shell.rs` | Shell-neutral guest command helpers (`guarded_cd`, `cwd_command`, `session_command`, `dotfile_upload_command`) | POSIX syntax for bash/zsh, fish syntax for fish; paths quoted with `hegn-shared` helpers; upload wrapper contains no single quotes or backslashes |
 | `crates/hegn-vm/src/console/` | Serial transport over the relay socket, attach bar wiring | Verifies VMM and relay before attaching; `--no-bar` for full-screen guests |
 | `crates/hegn-session/src/attach_bar/` | Status-bar overlay and output gate | Clamps DECSTBM; never splits an escape sequence or UTF-8 character |
 | `crates/hegn-session/src/relay/` | Detached serial relay | Sole VMM serial client; append-only log; bounded buffers; refuses to replace non-socket paths |
@@ -248,14 +255,15 @@ Every path can be overridden in `config.toml` or by environment variables
 | `crates/hegn-session/src/snapshot/` | Snapshot metadata, boot fingerprint, restore selection | Sanitized names; atomic metadata; legacy snapshots never restored or pruned |
 | `crates/hegn-project/src/state/` | Recent and hidden-project persistence | Atomic tmp + rename |
 | `crates/hegn-session/src/terminal/` | ANSI-aware scrollback for the embedded view | Strips CSI/OSC; caps line bytes and scrollback |
-| `crates/hegn-agent/src/profile/` | Harness profiles, toolchain configs, `update` command lists, always-attached bundle, skill sync | Source, target, mode, env and update commands validated (`<=64`, single line, `<=1024` bytes); skills seeded once per VM; sync-back skips symlinks; bundle always has real `0700` `control/` |
+| `crates/hegn-agent/src/profile/` | Optional harness profiles, toolchain configs, `update` command lists, always-attached bundle (`env.sh`, `env.fish`), skill sync | Source, target, mode, env and update commands validated (`<=64`, single line, `<=1024` bytes); `None` harness resolves `Profile::default()` without a harness layer; skills seeded once per VM; sync-back skips symlinks; bundle always has real `0700` `control/` |
+| `crates/hegn-agent/src/shell_dotfiles.rs` | Host shell dotfile selection, bounded read, SHA-256 hash, per-VM decision state and prompt eligibility | Only the selected shell's dotfile; 1 MiB cap; symlink to regular file allowed, non-regular rejected; state `0600` atomic symlink-safe; skipped hash remembered until content changes |
 | `crates/hegn-agent/src/update/` | Guest update model, wire protocol, host `DirFd` control channel, deterministic plan and generated helper script/unit | Only static plan values enter the script; requests carry enums/ids only; results bounded to 64 KiB and strictly deserialized; stale ids ignored |
-| `crates/hegn-agent/src/provision/` | First-boot install plan, script, shared apt helpers (`helpers.rs`) | Static install commands; package names validated; versioned fingerprints gate re-provisioning; provisioning and update helper share DNS/apt/IPv4/lock functions |
+| `crates/hegn-agent/src/provision/` | First-boot install plan, script, shared apt helpers (`helpers.rs`), `base_packages()`, login-shell setup | Static install commands; package names validated; base packages independent of harness/shell; shell package and shell slug in fingerprints; `PROVISION_STATE_VERSION` 4; versioned fingerprints gate re-provisioning; provisioning and update helper share DNS/apt/IPv4/lock functions |
 | `crates/hegn-agent/src/launch/` | Named agent commands and terminal integrations | External commands run in the guest over SSH; `auto` prefers herdr, then tmux |
 | `crates/hegn-diagnostics/src/doctor/` | Host checks and automatic setup plan (CLI and TUI) | Required vs optional checks; setup is idempotent and touches only hegn-owned state |
 | `crates/hegn-diagnostics/src/host_tools.rs` | Read-only local host tool version/package update inspection and cache (`host-tools.json`) | No root, no network sync, no installs; doctor reports cached updates as informational only |
 | `crates/hegn-diagnostics/src/benchmark/` | Measured host cost (RSS, disk, snapshot estimate) | Deletes only its own `hegn-benchmark-*` projects |
-| `crates/hegn-tui-app/src/app/` | State machine, modals, keys, mouse, effects, update modal/badges (`updates.rs`); `form/` is the settings editor | Pure state transitions; side effects returned as `Effect`; update modal closes record `prompted_fingerprint` |
+| `crates/hegn-tui-app/src/app/` | State machine, modals (updates, `ShellDotfile`), keys, mouse, effects, update modal/badges (`updates.rs`); `form/` is the settings editor | Pure state transitions; side effects returned as `Effect`; update modal closes record `prompted_fingerprint`; shell-dotfile choice resumes the held attach |
 | `crates/hegn-tui-ui/` | Ratatui renderer | Pure; returns hit rectangles; modals tested with `TestBackend` |
 | `crates/hegn-tui/` | Terminal guard, event loop, background jobs | Restores the terminal on every exit path; scans and downloads run off the UI thread |
 | `crates/hegn-shared/` | fs, process, path, text and numeric helpers | No domain imports, so there are no cycles |
@@ -284,8 +292,10 @@ Every path can be overridden in `config.toml` or by environment variables
    stops and reports their pid.
 6. Create the session log, then give the VM a private rootfs (reflink or copy),
    grown to the 16 GiB floor.
-7. Materialize the harness profile into `<vm>/profile/bundle/`, including a real
-   `0700` `control/` directory; the profile share is always attached (see §5.6).
+7. Materialize the profile bundle (`Profile::default()` without a harness layer
+   when `vm.harness` is `None`) into `<vm>/profile/bundle/`, including `env.sh`,
+   `env.fish` and a real `0700` `control/` directory; the profile share is always
+   attached (see §5.6).
 8. If the newest autosave's boot fingerprint matches, restore it; otherwise log
    why and cold boot.
 9. Ensure the per-VM SSH identity (`ssh/id_ed25519`, regenerated if corrupt).
@@ -297,8 +307,11 @@ Every path can be overridden in `config.toml` or by environment variables
     the harness preset oneshot, the generated `/usr/local/sbin/hegn-update`
     helper and `hegn-update.service` unit, control and data netplan (static, by
     MAC), the public-key-only sshd drop-in, and the authorized key for
-    `ssh_user`. The update plan id and helper script are part of the seed
-    identity (`SEED_VERSION` 20). Member mounts live in one marked `/etc/fstab`
+    `ssh_user`. The seed also renders the POSIX `/etc/profile.d` and fish
+    `/etc/fish/conf.d` snippets (workspace, identity, endpoints) and embeds the
+    provisioner with the selected login shell. The update plan id, helper script,
+    selected shell and fish snippets are part of the seed identity
+    (`SEED_VERSION` 21). Member mounts live in one marked `/etc/fstab`
     block that `hegn-mounts.service` rewrites on every boot; it also drops any
     other virtiofs row below the guest projects base and remounts every member
     from the current plan so stale tags or modes cannot survive.
@@ -331,14 +344,25 @@ record cannot be written, the VM is torn down rather than left unmanageable.
   VM without a `suspended.json` marker. An attach that races a lifecycle
   operation (for example `hegn vm apply`) waits for `run/hegn.lock` and reuses
   the boot that operation started instead of failing with the lock error.
+- **Shell dotfile check.** Before any interactive attach (`attach`, `open`,
+  `launch`, `vm shell`; SSH and `--serial`; CLI and TUI), hegn compares the host
+  dotfile for the VM's current shell in `shell_dir` with
+  `<vm>/shell-dotfiles.json`. A first-seen or changed file prompts (`y/N` default
+  No in the CLI; `Modal::ShellDotfile` with Apply/Skip in the TUI). Apply uploads
+  over SSH via `SshTarget::upload_shell_dotfile`; Skip records the hash as
+  skipped. Non-interactive runs print a hint and leave it pending. On `--serial`,
+  the upload uses the control-TAP SSH channel; an unreachable SSH warns and lets
+  the serial session continue. `hegn shell sync <vm>` applies manually.
 - **SSH (default).** Requires a running VM, `guest_ip` and `ssh_user` in
   `session.json`, the `ssh` binary and the per-VM key. The target is
   `<ssh_user>@<guest_ip>:22` with a fixed argv: `-F /dev/null`,
   `IdentitiesOnly=yes`, the per-VM `known_hosts`, `StrictHostKeyChecking=accept-new`,
   `BatchMode=yes`, `ForwardAgent=no`, public-key only. `--command` runs through
-  SSH exec in the guest project directory. A missing mount prints one
-  `hegn: <path> is not available` line and the session continues from the
-  current directory. Each attach gets its own PTY. The remote exit status is
+  SSH exec in the guest project directory. The remote `cd` guard and interactive
+  login handoff are generated for the VM's shell (POSIX for bash/zsh, fish
+  syntax for fish); command text is passed through unchanged. A missing mount
+  prints one `hegn: <path> is not available` line and the session continues from
+  the current directory. Each attach gets its own PTY. The remote exit status is
   propagated; SSH's own failure (255) is reported as a hegn error with a hint.
 - **Serial (`--serial`).** Verifies the relay pid and its command line, warns on
   membership drift (until `hegn vm apply`), and connects to `console.sock`. The
@@ -383,7 +407,7 @@ read-only, kind), vCPUs, memory, rootfs path and format, `network_index`, profil
 share presence, `seed_version`, `network_mode`, `seed_generation`, `ssh_user`,
 a hash of the client public key, and `update_epoch` from `updates.json` **only
 when greater than zero** (epoch `0` stays bit-identical to legacy snapshots).
-The profile share is always present, and `SEED_VERSION` 20 changes seed identity,
+The profile share is always present, and `SEED_VERSION` 21 changes seed identity,
 so upgrades may invalidate pre-update snapshots once (cold boot).
 
 **Automatic resume** selects the newest autosave whose fingerprint matches. Any
@@ -474,11 +498,13 @@ NTP.
 ### 5.6 Harness profiles and skills
 
 1. `hegn config init` and `hegn doctor --fix` write one `0600` template per
-   harness into `profiles/`. Existing files are never overwritten.
-2. On start, `crates/hegn-agent/src/profile/` loads `profiles/<harness>.toml`,
-   resolves `vm.profiles` (built-in presets plus `profiles/configs/<slug>.toml`,
-   with `requires` ordered topologically), validates every package, source, target,
-   mode, env and `update` command, and materializes `<vm>/profile/bundle/`.
+   agent harness into `profiles/`. Existing files are never overwritten.
+2. On start, `crates/hegn-agent/src/profile/` loads `profiles/<harness>.toml`
+   when `vm.harness` is `Some`, or `Profile::default()` without a harness layer
+   when it is `None`, resolves `vm.profiles` (built-in presets plus
+   `profiles/configs/<slug>.toml`, with `requires` ordered topologically),
+   validates every package, source, target, mode, env and `update` command, and
+   materializes `<vm>/profile/bundle/`.
    Packages union; environment keys override; update commands append deduplicated;
    file and skill targets that conflict keep the earlier source and warn. The
    bundle always carries a real `0700` `control/` directory.
@@ -486,28 +512,113 @@ NTP.
    when its per-VM copy does not exist, so guest-created skills survive reboots.
    A root-owned leftover bundle from `sudo` is replaced when empty; otherwise the
    error names the exact `sudo rm -rf` to run.
-4. The bundle has a tab-separated `manifest`, an `env.sh` and the copies. The
-   host-side mapping stays outside the exported directory.
+4. The bundle has a tab-separated `manifest`, an `env.sh`, an `env.fish` and the
+   copies. The host-side mapping stays outside the exported directory.
 5. A second `virtiofsd` exports only `bundle/` at `/run/hegn/profile` and is
    always started, even for an empty profile, so the update control channel is
    reachable. The guest script `/usr/local/sbin/hegn-apply-profile` runs on
-   every boot, before the install marker check.
+   every boot, before the install marker check; it installs `env.sh` as
+   `/etc/profile.d/hegn-profile.sh` and `env.fish` as
+   `/etc/fish/conf.d/hegn-profile.fish` behind the symlinked-parent guard and a
+   final-symlink unlink, with `0600 root:root` for a root SSH user and `0640
+   root:<ssh_user>` otherwise, or `0640 root:sudo` when hardening makes the
+   serial login `hegn` differ from `ssh_user = "ubuntu"` (both admin accounts
+   are in the image's `sudo` group; directories are created `0755`).
 6. The provisioner (`crates/hegn-agent/src/provision/`) grows the root
    filesystem, waits for DNS, retries `apt-get`, installs toolchain configs in a
    `toolchains` stage, and emits `hegn-progress:` JSON lines on the serial
-   console. Two versioned markers
-   gate re-provisioning. The package marker covers the package list, config
-   slugs, install command bodies and `PROVISION_STATE_VERSION`. The toolchain
-   marker covers the toolchain inputs alone, so a package-only change does not
-   re-download rustup, uv or npm. A changed seed identity (for example after
-   `hegn vm apply`) re-runs the harness installer on the existing rootfs; the
-   npm harness commands pass `--force` so replacing an existing global binary
-   succeeds instead of failing with `EEXIST`.
+   console. Base packages (`git`, `curl`, `ca-certificates`, `ripgrep`,
+   `fd-find`, `less`, `jq`) come from `base_packages()` independent of harness
+   and shell; selecting `zsh` or `fish` adds its apt package. Two versioned
+   markers gate re-provisioning (`PROVISION_STATE_VERSION` is 4). The package
+   marker covers the package list, config slugs, install command bodies, the
+   harness, the selected shell and `PROVISION_STATE_VERSION`. The toolchain
+   marker covers the toolchain inputs and the shell slug alone, so a package-only
+   change does not re-download rustup, uv or npm. A marker-only upgrade from an
+   older hegn without a package marker takes the offline shortcut only for
+   `bash`, and only when every requested package is installed (`dpkg-query`)
+   and the requested harness binary exists; it runs before the seed-identity
+   cleanup and refreshes the provision marker with the current id. Plans with
+   toolchain configs, and VMs using `zsh` or `fish`, run the normal package
+   install and `usermod` steps first so the shell and requested plan are
+   actually installed. A changed seed
+   identity (for example after `hegn vm apply`) re-runs the harness installer on
+   the existing rootfs; the npm harness commands pass `--force` so replacing an
+   existing global binary succeeds instead of failing with `EEXIST`.
 7. `hegn skills sync` merges host changes into the VM copy. `hegn skills
    sync-back` copies changed regular files to the host source. It refuses
    symlinks, special files and a live VM (unless `--force`).
 
-### 5.7 Images
+### 5.7 Login shell, fish snippets and shell dotfiles
+
+- **Login shell.** `Config` has `harness: Option<Harness>`, `shell: Shell` and
+  `shell_dir: PathBuf`; `VmConfig` has `harness: Option<Harness>` and
+  `shell: Shell`, and `VmConfig::from_config` persists the resolved shell
+  explicitly in `vm.toml`. `vm.shell` is `bash` (default), `zsh` or `fish`,
+  independent of the optional `vm.harness`. `Shell` in `hegn-config` centralizes
+  the apt package, login path, host dotfile name and guest rc path; `shell_dir`
+  is wired through `paths.rs`, `env.rs` (`HEGN_SHELL_DIR`), `validate.rs`
+  (absolute), `protected_paths()`, `ensure_dirs()` (`0700`) and `doctor`. After
+  `apt_install` and before the early "already provisioned" exit, the provisioner runs
+  one `usermod -s <login_path> <user>` invocation per deduplicated login user:
+  `root`, the effective SSH user and the serial autologin user (`hegn` with
+  credential hardening, otherwise `root`), so the serial console does not fall
+  back to bash. Cloud-init keeps the `hegn` user at `/bin/bash` until
+  provisioning has installed the package. The selected shell slug is part of
+  both package and profile hashes, so switching shells re-runs the provisioner
+  and toolchain stage.
+- **Guest snippets.** POSIX snippets remain in `/etc/profile.d` for bash and zsh
+  (Ubuntu/Debian zsh loads `/etc/profile.d/*.sh` via `/etc/zsh/zprofile`). Fish
+  variants live under `/etc/fish/conf.d/`: `hegn-workspace.fish` (enter the
+  primary mount only in interactive fish, only from `$HOME`, and only when
+  `mountpoint -q` succeeds, so non-interactive `fish -c` commands never change
+  directory), `99-hegn-identity.fish`
+  (`HEGN_VM`/`HEGN_PROJECT`/`HEGN_HARNESS`/`HEGN_WORKSPACE` plus a guarded
+  `fish_prompt` wrapper that calls the original prompt first to preserve its
+  exit status and keeps the default prompt), `hegn-endpoints.fish`
+  (`HEGN_ENDPOINT_*` and `OLLAMA_HOST`, quoted with `fish_quote_always`) and
+  `hegn-path.fish` (`/root/.local/bin` and `/usr/local/bin` prepended). The
+  provisioner writes `hegn-path.fish` before the early exit so existing VMs gain
+  it on seed upgrade. `env.fish` is written beside `env.sh` in the profile bundle
+  using fish-safe quoting and installed as `/etc/fish/conf.d/hegn-profile.fish`.
+  POSIX and fish quoting helpers live in `hegn-shared::text` and are tested for
+  quotes, backslashes, whitespace, `$` and fish `%` process expansion.
+- **Shell dotfiles.** `hegn-agent::shell_dotfiles` reads the selected shell's
+  source from `shell_dir` (`~/.config/hegn/shell/` by default): `bashrc`,
+  `zshrc` or `config.fish`, bounded to 1 MiB, with a SHA-256 content hash. The
+  target is relative to the effective SSH user's home (`~/.bashrc`, `~/.zshrc`,
+  `~/.config/fish/config.fish`). Per-VM state lives in
+  `<vm>/shell-dotfiles.json` (`0600`, atomic, symlink-safe) per shell and target
+  with the last decided hash, `applied`/`skipped` and target user/path; rebuild
+  and delete reset it. `pending_change` is true when the source exists and its
+  hash or target differs from the last decision, including the first attach.
+  CLI attach paths prompt `y/N` (default No), record Skip, leave non-interactive
+  calls pending with a hint, and upload with `SshTarget::upload_shell_dotfile`
+  (stdin over one-shot SSH through the static `/bin/sh -c` wrapper with the
+  absolute `SshUser::home()` target embedded, never guest `$HOME`; `mktemp`
+  creates an exclusive `0600` temp file in the target directory, `chmod 600`
+  precedes the write, failures remove it and success uses atomic `mv -fT`; a
+  directory target fails cleanly and a symlink is replaced itself). Captured
+  SSH stderr (readiness probes and uploads) is bounded to 8 KiB, fully drained,
+  capped again after lossy decoding and sanitized before it reaches the host
+  terminal. A confirmed upload checks that the re-read source hash, shell, user
+  and target still match the approved pending change (reloading `vm.toml` after
+  the wait), failing closed without uploading or writing state. The TUI uses the
+  `Modal::ShellDotfile` confirmation modal (Apply/Skip, scrollable on small
+  terminals) and resumes the held attach immediately on decision while a
+  background upload job waits for the attach-started VM to accept SSH without
+  booting a VM itself. SSH readiness waits preserve pinned host keys for an
+  already-running or snapshot-restored VM (`session.json` `resumed`) and when
+  the bounded, symlink-safe 3 MiB boot-marker scan of the current session log is
+  indeterminate (missing, non-regular, unreadable or marker outside the
+  window); only a cold boot whose log proves cloud-init has not finished waits
+  for its host-key rotation before refreshing `known_hosts`. A failed upload is
+  not recorded as `applied`.
+  Serial attach uses the same prompt and uploads over the control-TAP SSH
+  channel, warning and continuing serial if SSH is unreachable.
+  `hegn shell sync <vm>` applies the current shell's dotfile immediately.
+
+### 5.8 Images
 
 `hegn images download`: read the pinned URL and SHA-256; skip existing files
 unless `--force`; stream into a private `.<name>.part-<pid>-<nanos>` sibling while
@@ -530,7 +641,7 @@ non-regular configs, rewrites atomically, and prints that comments may be lost;
 `--check` writes nothing. Missing images are downloaded/verified unless
 `--no-download`. It never rebuilds VMs; provenance makes them report outdated.
 
-### 5.8 Doctor
+### 5.9 Doctor
 
 `doctor::run` performs cheap, blocking checks and returns required and optional
 results. Required checks include Cloud Hypervisor, virtiofsd, `ssh`,
@@ -562,7 +673,7 @@ download and verify images, and configure the network through `pkexec` (or
 reboot. Repairs refuse system trees (`/etc`, `/usr`, `/var/lib`, `/root`, …) and
 any ancestor that is not owned by the user or root.
 
-### 5.9 Automatic updates
+### 5.10 Automatic updates
 
 **Policy and state.** `hegn-config/src/updates.rs` defines the global
 `[updates]` table (`mode`, `check_interval_hours`, `prompt_on_attach`, `backup`,
@@ -582,7 +693,7 @@ non-empty `update` commands; a stable `plan_id` hashes the plan. `plan.rs` /
 `hegn-update.service` (`0644`, enabled after provisioning, poll every 2 s,
 `Restart=always`). Only validated plan values are interpolated. Cloud-init
 installs them and binds the plan id/script into the seed identity
-(`SEED_VERSION` 20), so changing the plan or updating hegn makes the next cold
+(`SEED_VERSION` 21), so changing the plan or updating hegn makes the next cold
 boot / `vm apply` re-provision the helper. `hegn-agent/src/provision/helpers.rs`
 shares DNS/IPv4/apt lock/retry helpers between provisioning and updates. The
 helper keeps volatile state (lock, freeze watchdog pid, recent request ids) in
@@ -733,6 +844,24 @@ These are product requirements, not implementation details.
     held for the whole apply/rollback (including stop/restart) and idle/autosave
     workers skip while it is held; `update_epoch` invalidates pre-update
     snapshots without changing epoch-0 fingerprints.
+24. **Shell dotfiles cross the guest boundary as bounded data only.** The host
+    source must be a regular file under `shell_dir` (a symlink to a regular file
+    is followed; non-regular files are rejected), read with a 1 MiB cap and
+    SHA-256 hashed. Prompts default to No; skipped hashes are remembered in
+    `0600` atomic symlink-safe `<vm>/shell-dotfiles.json`, reset on rebuild and
+    delete (before membership and network mutation). Upload uses a static
+    shell-independent `/bin/sh -c` wrapper with no single quotes or backslashes,
+    creating an exclusive `0600` temp file with `umask 077`/`mktemp`, setting
+    `chmod 0600` before writing, cleaning up on failure and atomically replacing
+    the target with `mv -fT` in the effective SSH user's home over the existing
+    per-VM control-TAP SSH identity; the target user must match the effective
+    SSH user. No sandbox, seccomp, Landlock, SSH argv or virtiofsd rule is
+    weakened.
+25. **Legacy harness values migrate without widening.** `harness = "shell"` and
+    empty harness values deserialize as `None` in `config.toml`, `vm.toml`,
+    project metadata and session records; the login shell is a separate `Shell`
+    enum (`bash`/`zsh`/`fish`). The CLI keeps `--harness shell` as an alias for
+    `none` with a hint.
 
 ### 6.1 Network guard
 
@@ -851,6 +980,13 @@ qcow2 image uses `/dev/vda1`).
   `hegn __updatewatch --vm <name>` worker for non-`off` modes when cloud-init is
   enabled; it exits on stop/delete/off and uses the serial `hegn-update:`
   progress lines for the modal/toasts.
+- **Shell dotfiles.** Attach paths check the pending shell dotfile before
+  opening a session. A changed host file opens the `Modal::ShellDotfile` modal
+  (source, shell, target; **Apply** / **Skip**); the choice is recorded and the
+  held attach resumes immediately. Apply runs the upload as a background
+  effect/job while the resumed attach owns any VM boot, provisioning progress and
+  auto-launch; a failure surfaces as a toast/error dialog and does not record
+  `applied`, so the next attach asks again.
 - **Generation guards.** Only one SSH attach runs at a time. A repeated `Enter` for
   the same VM reports that one is in progress. A result for a superseded target is
   dropped. Moving to another project or VM cancels the queued attach.
@@ -886,6 +1022,7 @@ qcow2 image uses `/dev/vda1`).
 | Set VM primary | VM screen | `hegn vm primary` |
 | Start / stop / apply VM | `s` / `S` / VM screen | `hegn vm start` / `stop` / `apply` |
 | VM members and shell | VM screen | `hegn vm projects`, `hegn vm shell` |
+| Sync shell dotfile | shell dotfile prompt (Apply / Skip) | `hegn shell sync <vm>` |
 | Create / edit VM | create and edit VM modals | `hegn vm create`, `hegn vm config` |
 | Toolchain configs | create-VM form; VM tools pane | `hegn vm create --profile`, `hegn vm profiles` |
 | Snapshots | snapshot panel | `hegn snapshot list/create/restore/delete/show` |
@@ -920,6 +1057,11 @@ session has a CLI form.
 | Session record cannot be written | VM and daemons killed; run files and new log removed |
 | Second lifecycle call on the same VM | Fails on `flock` with a retry hint; `apply` and attach wait and reuse the boot |
 | Membership changed while running | Attach warns; `hegn vm apply` restarts |
+| Pending shell dotfile on a non-interactive attach | Prints one hint line; nothing uploaded; remains pending |
+| Shell dotfile upload fails | Error/toast; not recorded as `applied`; next attach asks again |
+| Serial attach and SSH unreachable during dotfile upload | Warning; serial session continues; dotfile remains pending |
+| Legacy `harness = "shell"` | Loads as no harness (`none`); CLI `--harness shell` is an alias with a hint |
+| Provisioning cannot install zsh/fish | Provision fails like other apt errors; `network = "guarded"` with DNS is required |
 | Auto-resume fingerprint mismatch | Skip the checkpoint; cold boot; log the reason |
 | Manual restore fingerprint mismatch | Refused; changed fields named; no `--force` |
 | Snapshot from an older domain, or without the control NIC | Not resumed; manual restore refused |
@@ -1178,6 +1320,12 @@ the history stays readable.
   assumes the same `state_dir` and `snapshots_dir` and fails closed otherwise.
 - **Writable shared rootfs.** Guest changes persist and are shared by every project
   in that VM. Use a per-VM `rootfs_image` when projects need different toolchains.
+- **Shell packages need first-boot network.** `zsh` and `fish` are installed by
+  apt during provisioning, so `network = "guarded"` with working DNS is required
+  until provisioning completes; `network = "off"` cannot install them.
+- **Shell dotfile upload needs SSH.** On a serial attach with unreachable SSH,
+  hegn warns and continues serial without uploading; retry once SSH works or run
+  `hegn shell sync <vm>`.
 - **CI image refresh opens a PR.** It does not auto-merge.
 
 ---
@@ -1194,29 +1342,33 @@ crates/
   hegn-shared/        lightweight fs, process, path, text and numeric helpers (std, dirs, libc)
   hegn-config/        schema, defaults, env, validate, presets (toolchains), deprecated keys,
                       launch schema (launch.rs), updates.rs (update policy), pins.rs (current
-                      pins + PIN_HISTORY), constants.rs
-                      vm/ vm.toml model and store (optional [updates] overrides)
+                      pins + PIN_HISTORY), constants.rs, types.rs (Shell, Option<Harness>,
+                      harness_serde), shell_dir in paths/validate
+                      vm/ vm.toml model and store (harness Option, shell, optional [updates])
   hegn-security/      tirith-core integration, workspace guardrails, shell scanner
   hegn-project/       create, import, clone, discovery, scan, assign, delete, fork, resolve
                       registry.rs (private membership), workspace.rs (clone/worktree)
                       state/ recent and hidden-project persistence
   hegn-session/       logs/ store, tail, sanitize, prune
                       relay/ detached serial relay (server, args)
-                      ssh/ per-VM identity, known_hosts, client argv, title
+                      ssh/ per-VM identity, known_hosts, client argv, title, dotfile upload
+                      shell.rs shell-neutral guest commands and upload wrapper
                       snapshot/ snapshot metadata store and model
                       attach_bar/ status bar and output gate
                       terminal/ ANSI-aware scrollback and key encoding
   hegn-agent/         launch/ named commands and integrations (tmux, herdr)
-                      profile/ harness profiles, toolchain configs (incl. update), bundle,
-                               skill sync, control dir
-                      provision/ install plans, first-boot script, helpers.rs (shared apt)
+                      profile/ optional harness profiles, toolchain configs (incl. update),
+                               bundle (env.sh, env.fish), skill sync, control dir
+                      provision/ install plans, first-boot script, login shell setup,
+                                 helpers.rs (shared apt), base_packages()
+                      shell_dotfiles.rs host shell dotfiles, hash and per-VM state
                       update/ model, protocol, control (DirFd), plan, generated helper script
   hegn-network/       control and data TAP pools, addressing, firewall, marker,
                       privilege, script, service (boot unit)
   hegn-images/        asset status, download, verify; provenance.rs (base-image.json),
                       update.rs (pin planning/rewrite); rootfs/ sparse raw and qcow2 growth
-  hegn-cloud-init/    NoCloud seed (SEED_VERSION 20, update helper + plan binding),
-                      user-data, netplan, network config
+  hegn-cloud-init/    NoCloud seed (SEED_VERSION 21, update helper + plan + shell binding),
+                      user-data, fish snippets, netplan, network config
   hegn-vm/            manager/ lifecycle: start, stop, plan, args, session, membership,
                       snapshot, autosave, idle, repair, cleanup, paths, process,
                       update, update_state, backup, update_lock, update_worker

@@ -65,6 +65,7 @@ pub(super) fn setup_actions_with(
             || !config.vms_dir.is_dir()
             || !config.templates_dir.is_dir()
             || !config.profiles_dir.is_dir()
+            || !config.shell_dir.is_dir()
             || !config.logs_dir().is_dir(),
         init_config: !Config::config_path().exists(),
         init_profiles: hegn_agent::profile::ProfileStore::new(config).needs_templates(),

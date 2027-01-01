@@ -180,7 +180,8 @@ mod tests {
         std::fs::create_dir_all(&path).unwrap();
         app.vms = vec![hegn_vm::registry::VmSummary {
             name: name.into(),
-            harness: hegn_config::Harness::Shell,
+            harness: None,
+            shell: hegn_config::Shell::Bash,
             primary: Some("demo".into()),
             members: 1,
             project: path.clone(),

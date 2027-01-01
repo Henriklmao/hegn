@@ -221,7 +221,6 @@ pub fn registered_entry(config: &Config, selector: &str) -> Result<Option<Projec
 #[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
-    use hegn_config::Harness;
 
     fn test_config(dir: &Path) -> Config {
         let mut config = Config::default();
@@ -251,7 +250,7 @@ mod tests {
 
     fn save_vm(config: &Config, name: &str) {
         VmStore::new(config)
-            .save(&VmConfig::from_config(config, name, Some(Harness::Shell)))
+            .save(&VmConfig::from_config(config, name, None))
             .unwrap();
     }
 

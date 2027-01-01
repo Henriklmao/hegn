@@ -70,6 +70,7 @@ impl Config {
             ("vms_dir", &self.vms_dir),
             ("templates_dir", &self.templates_dir),
             ("profiles_dir", &self.profiles_dir),
+            ("shell_dir", &self.shell_dir),
         ] {
             if path.as_os_str().is_empty() || !path.is_absolute() {
                 bail!("{name} must be an absolute path");
@@ -625,13 +626,14 @@ mod tests {
     #[test]
     fn relative_directory_settings_are_rejected() {
         type Set = fn(&mut Config, PathBuf);
-        let cases: [(&str, Set); 6] = [
+        let cases: [(&str, Set); 7] = [
             ("projects_root", |config, path| config.projects_root = path),
             ("state_dir", |config, path| config.state_dir = path),
             ("snapshots_dir", |config, path| config.snapshots_dir = path),
             ("vms_dir", |config, path| config.vms_dir = path),
             ("templates_dir", |config, path| config.templates_dir = path),
             ("profiles_dir", |config, path| config.profiles_dir = path),
+            ("shell_dir", |config, path| config.shell_dir = path),
         ];
         for (name, set) in cases {
             let mut config = Config::default();
@@ -655,6 +657,11 @@ mod tests {
         config.state_dir = PathBuf::new();
         let err = config.validate().unwrap_err().to_string();
         assert_eq!(err, "state_dir must be an absolute path");
+
+        // shell_dir accepts an explicitly configured absolute directory.
+        let mut config = Config::default();
+        config.shell_dir = PathBuf::from("/data/hegn/shell");
+        assert!(config.validate().is_ok());
     }
 
     #[test]

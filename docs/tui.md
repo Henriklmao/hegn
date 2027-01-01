@@ -189,6 +189,25 @@ the worker exits when the VM stops or is deleted. After upgrading hegn, restart
 a running VM (or `hegn vm apply <vm>`) so cloud-init installs the current guest
 helper.
 
+### Shell dotfile
+
+Before an attach or project VM start, if the host dotfile for the VM's shell
+(`~/.config/hegn/shell/<bashrc|zshrc|config.fish>` or `shell_dir`) changed since
+the last decision, the **Shell dotfile** modal shows the source path, shell and
+guest target.
+
+| Key | Action |
+| --- | --- |
+| `y` or `a` | Apply: upload over SSH in the background and record `applied` |
+| `n`, `s` or `Esc` | Skip: remember the current content hash as `skipped` |
+| `j`/`k`, `↑`/`↓`, `PgDn`/`PgUp` | Scroll long dotfiles on small terminals |
+
+The held attach resumes immediately after the decision; an Apply upload runs
+in the background (the attach owns any VM boot and its provisioning progress).
+A failed upload shows an error toast, does not record `applied`, and the next
+attach asks again. Once skipped, the same content is not asked again until the
+file changes. See [Shell dotfiles](sessions-and-logs.md#shell-dotfiles).
+
 ### Quit prompt
 
 When you quit while a running VM is targeted, the TUI follows that VM's

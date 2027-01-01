@@ -94,6 +94,7 @@ impl App {
             update_states: BTreeMap::new(),
             update_busy: BTreeSet::new(),
             pending_update_attach: None,
+            pending_shell_dotfile_attach: None,
             download: None,
             provision: None,
             pending_launch: None,
@@ -1693,7 +1694,7 @@ mod tests {
             .save(&hegn_config::vm::VmConfig::from_config(
                 &app.config,
                 "rust",
-                Some(Harness::Shell),
+                None,
             ))
             .unwrap();
         assign_fake_project(&mut app, &project, "rust");
@@ -1925,7 +1926,7 @@ mod tests {
         std::fs::create_dir_all(&demo).unwrap();
         let mut summary = fake_vm(&app, "rust", demo.clone());
         summary.members = 2;
-        summary.harness = hegn_config::Harness::Opencode;
+        summary.harness = Some(hegn_config::Harness::Opencode);
         summary.state = "running".into();
         app.vms = vec![summary];
         assign_fake_project(&mut app, &demo, "rust");
@@ -1983,17 +1984,27 @@ mod tests {
         assert!(app.wait_indicators().is_empty());
         assert!(!app.needs_animation_tick());
 
-        app.queue_auto_launch("rust", Harness::Opencode, Path::new("/missing/demo"), true);
+        app.queue_auto_launch(
+            "rust",
+            Some(Harness::Opencode),
+            Path::new("/missing/demo"),
+            true,
+        );
         app.config.launch.auto_start = true;
         app.config.launch.default = Some("opencode".into());
-        app.queue_auto_launch("rust", Harness::Opencode, Path::new("/missing/demo"), true);
+        app.queue_auto_launch(
+            "rust",
+            Some(Harness::Opencode),
+            Path::new("/missing/demo"),
+            true,
+        );
         assert!(app.needs_animation_tick());
         assert!(
             app.wait_indicators()
                 .iter()
                 .any(|item| item.label.contains("waiting to launch"))
         );
-        let plan = hegn_agent::provision::ProvisionPlan::new(Harness::Opencode, &[]).unwrap();
+        let plan = hegn_agent::provision::ProvisionPlan::new(Some(Harness::Opencode), &[]).unwrap();
         app.set_provision_progress(hegn_agent::provision::ProvisionProgress::new(&plan));
         assert!(
             !app.wait_indicators()
