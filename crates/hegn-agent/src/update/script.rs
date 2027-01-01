@@ -1266,10 +1266,14 @@ mod tests {
             let output = std::process::Command::new("bash")
                 .arg("-c")
                 .arg(format!(
-                    "set -eu; source {}; harness_current",
+                    // The generated script prepends /usr/local/bin to PATH;
+                    // restore the fake-bin-first PATH after sourcing so a
+                    // runner npm cannot shadow the fake one.
+                    "set -eu; source {}; PATH=\"$FAKE_NPM_PATH\"; export PATH; harness_current",
                     defs_path.display()
                 ))
                 .env("PATH", &path)
+                .env("FAKE_NPM_PATH", &path)
                 .env("FAKE_NPM_LIST", listing)
                 .output()
                 .unwrap();
